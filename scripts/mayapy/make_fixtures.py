@@ -22,7 +22,9 @@ import sys
 import maya.standalone
 
 maya.standalone.initialize(name="python")
+import maya.api.OpenMaya as om  # noqa: E402
 import maya.cmds as cmds  # noqa: E402
+import maya.mel as mel  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 VERSION = cmds.about(version=True).split()[0]
@@ -342,6 +344,90 @@ cmds.dagPose(posed, save=True, name="posedPose")
 cmds.setAttr("defaultResolution.w", 1280)
 cmds.currentTime(7.5)
 save("units")
+
+# flags: keyable and channel box, which Maya keeps exclusive, on numbers,
+# compounds, strings, matrices and multis
+cmds.file(new=True, force=True)
+cb_on_keyable = cmds.createNode("transform", name="cbOnKeyable")
+cmds.setAttr(cb_on_keyable + ".tx", channelBox=True)
+cmds.setAttr(cb_on_keyable + ".r", channelBox=True)
+cmds.setAttr(cb_on_keyable + ".s", keyable=False)
+keyable_on_cb = cmds.createNode("transform", name="keyableOnCb")
+cmds.setAttr(keyable_on_cb + ".ro", channelBox=True)
+cmds.setAttr(keyable_on_cb + ".ro", keyable=True)
+notes = cmds.createNode("transform", name="notes")
+for name, keyable, value, flags in [
+    ("noteK", False, "k", {"keyable": True}),
+    ("noteCb", False, "cb", {"channelBox": True}),
+    ("noteDef", True, "def", {}),
+    ("noteDefOff", True, "off", {"keyable": False}),
+    ("noteEmptyK", False, None, {"keyable": True}),
+]:
+    cmds.addAttr(notes, longName=name, dataType="string", keyable=keyable)
+    if value is not None:
+        cmds.setAttr(notes + "." + name, value, type="string")
+    if flags:
+        cmds.setAttr(notes + "." + name, **flags)
+matrices = cmds.createNode("transform", name="matrices")
+cmds.addAttr(matrices, longName="matK", dataType="matrix")
+cmds.setAttr(matrices + ".matK", matrix, type="matrix")
+cmds.setAttr(matrices + ".matK", keyable=True)
+multis = cmds.createNode("transform", name="multis")
+cmds.addAttr(multis, longName="mltK", attributeType="double", multi=True)
+cmds.setAttr(multis + ".mltK[0]", 1)
+cmds.setAttr(multis + ".mltK[1]", 2)
+cmds.setAttr(multis + ".mltK", keyable=True)
+cmds.setAttr(multis + ".mltK[1]", channelBox=True)
+save("flags")
+
+# geometry: one node per typed geometry value, in metres so that points
+# change with the unit
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="m")
+cmds.curve(
+    name="curve", degree=3, point=[(0, 0, 0), (1, 2, 0), (2, -1, 0.5), (3, 0, 1)]
+)
+cmds.circle(name="circle", radius=0.5, constructionHistory=False)
+cmds.nurbsPlane(name="surface", patchesU=2, patchesV=1, constructionHistory=False)
+latticed = cmds.polyCube(name="latticed", constructionHistory=False)[0]
+cmds.lattice(latticed, divisions=(2, 3, 2), name="cage")
+cmds.move(0, 0.1, 0, "cageLattice.pt[0][0][0]", relative=True)
+creased = cmds.polyCube(name="creased", constructionHistory=False)[0]
+cmds.polyCrease(creased + ".e[0:3]", value=2.0)
+cmds.polyCrease(creased + ".vtx[0:1]", vertexValue=1.5)
+cmds.delete(creased, constructionHistory=True)
+holder = cmds.createNode("network", name="meshHolder")
+cmds.addAttr(holder, longName="meshData", shortName="md", dataType="mesh")
+cmds.connectAttr(creased + "Shape.outMesh", holder + ".md")
+cmds.dgeval(holder + ".md")
+cmds.disconnectAttr(creased + "Shape.outMesh", holder + ".md")
+# Colour sets longer than one `.ma` statement, which `.mb` keeps with 3
+# numbers per colour when RGB and 1 when alpha
+coloured = cmds.polySphere(name="coloured", constructionHistory=False)[0]
+selection = om.MSelectionList()
+selection.add(coloured)
+coloured_mesh = om.MFnMesh(selection.getDagPath(0))
+vertices = list(range(coloured_mesh.numVertices))
+for color_set, representation in (
+    ("rgbSet", om.MFnMesh.kRGB),
+    ("alphaSet", om.MFnMesh.kAlpha),
+):
+    coloured_mesh.createColorSet(color_set, False, rep=representation)
+    coloured_mesh.setCurrentColorSetName(color_set)
+    colours = [
+        om.MColor((i % 10 / 10.0, i % 7 / 7.0, i % 5 / 5.0, i % 3 / 3.0))
+        for i in vertices
+    ]
+    coloured_mesh.setVertexColors(colours, vertices, rep=representation)
+# A mesh value with no UV set, which only MEL text makes: a shape keeps map1
+holder = cmds.createNode("network", name="noUvHolder")
+cmds.addAttr(holder, longName="meshData", shortName="md", dataType="mesh")
+mel.eval(
+    'setAttr "noUvHolder.md" -type "mesh" "verts" 3 0 0 0 1 0 0 0 1 0'
+    ' "edges" 3 0 1 1 1 2 1 2 0 1 "faces" 1 3 0 1 2'
+    ' "creaseEdges" 1 1 2 "e" 1 0 "cr" 1 0.5;'
+)
+save("geometry")
 
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
