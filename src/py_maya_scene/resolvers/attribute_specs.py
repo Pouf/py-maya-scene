@@ -7,7 +7,11 @@ import json
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from ..data.attribute_specs import ATTRIBUTE_SPEC_CHANGES, ATTRIBUTE_SPECS
+from ..data.attribute_specs import (
+    ATTRIBUTE_SPEC_CHANGES,
+    ATTRIBUTE_SPECS,
+    ATTRIBUTE_SPECS_ABSENT,
+)
 from .file_attributes import type_chain
 
 if TYPE_CHECKING:
@@ -18,6 +22,9 @@ NUMBER_KINDS = frozenset(
     "bool byte char short long int64 float double linear flinear angle fangle "
     "time enum".split()
 )
+# Number kinds of 32-bit floats, and of whole numbers
+FLOAT_KINDS = frozenset(("float", "flinear", "fangle"))
+INT_KINDS = frozenset(("byte", "char", "short", "long", "int64", "enum"))
 
 
 class AttributeSpec(NamedTuple):
@@ -29,7 +36,9 @@ class AttributeSpec(NamedTuple):
     `default` is in internal units, centimetres, radians and seconds. It is
     the value a new node of the type starts with. `internal` attributes are kept
     by the node itself, so the elements of an internal multi the file does not
-    store (mesh vertices, animation key tangents) are not known.
+    store (mesh vertices, animation key tangents) are not known. `minimum` and
+    `maximum` are the hard limits in internal units, `fields` the values an
+    enum has a name for. Maya resets a file value beyond them to 0.
     """
 
     short_name: str
@@ -42,12 +51,18 @@ class AttributeSpec(NamedTuple):
     channel_box: bool
     storable: bool
     internal: bool = False
+    minimum: float | None = None
+    maximum: float | None = None
+    fields: tuple[int, ...] | None = None
 
 
 def _parse(text: str | None) -> dict[str, AttributeSpec]:
     specs = {}
     if text:
-        for short_name, kind, parent, children, default, flags in json.loads(text):
+        for entry in json.loads(text):
+            short_name, kind, parent, children, default, flags = entry[:6]
+            # Limits and enum fields, left out when the attribute has none
+            minimum, maximum, fields = (entry[6:] + [None, None, None])[:3]
             specs[short_name] = AttributeSpec(
                 short_name,
                 kind,
@@ -59,6 +74,9 @@ def _parse(text: str | None) -> dict[str, AttributeSpec]:
                 "c" in flags,
                 "s" in flags,
                 "i" in flags,
+                minimum,
+                maximum,
+                None if fields is None else tuple(fields),
             )
     return specs
 
@@ -68,6 +86,10 @@ def _declared(node_type: str, changes: str | None) -> dict[str, AttributeSpec]:
     specs = _parse(ATTRIBUTE_SPECS.get(node_type))
     if changes is not None:
         specs.update(_parse(ATTRIBUTE_SPEC_CHANGES[changes].get(node_type)))
+        # Attributes added by a later Maya, which make an older Maya refuse the file
+        absent = ATTRIBUTE_SPECS_ABSENT.get(changes, {}).get(node_type, "")
+        for short_name in absent.split():
+            specs.pop(short_name, None)
     return specs
 
 
