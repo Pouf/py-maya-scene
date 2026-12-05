@@ -24,16 +24,17 @@ Everything below works the same on `.mb` and `.ma` (Maya 2018 to 2025), through 
 * Renaming nodes (`node.name = "new"`, `node.rename(...)`): parents, connections, relationships, instances, reference edits and the `externalContentTable` that name the node or its descendants are rewritten the way Maya writes them, and a transform's shapes follow like with `maya.cmds.rename`; checked against renames done by Maya 2018, 2022 and 2024. Optionally (`in_strings=True`) also node names in string attributes and in expression / script node MEL, which Maya leaves alone
 * The `externalContentTable` follows remaps, renames and edited path values (CRC included)
 * `.mb` only: putting every name and string through a function (`scene.replace_strings(fn)`), like a text replace over a `.ma` file: node names, namespaces, reference nodes, the nodes named by connections and reference edits, string values, reference paths and `fileInfo`. Attribute names and Maya's default nodes are kept everywhere. Maya opens the result as the original with the names replaced, reference edits included
+* Converting between `.mb` and `.ma` (`scene.convert("ma")`), record for record: nodes and their UUIDs, attribute values and flags, added attributes, aliases, connections, references and their edits, meshes, NURBS curves and untrimmed surfaces, lattices, component lists and skin weights. Nodes of third-party plugins convert once `py_maya_scene.add_node_types()` is given a dump of the plugin's node types, made in Maya by `scripts/mayapy/dump_schema.py`. Checked by opening converted fixtures, probe scenes and production library files in Maya and comparing every attribute and the geometry with the source
 * Saving atomically: `save(path)` refuses to overwrite, `save_in_place()` overwrites the parsed file
 * `maya-inspect`: chunk tree and chunk statistics of a `.mb` file
 
 ### Not supported (yet)
 * Renaming reference nodes and default nodes
 * `replace_strings` on `.ma` files
-* Mesh geometry, NURBS, component lists and values Maya computes are kept as stored but not decoded
+* Mesh geometry, NURBS, component lists and values Maya computes are converted but not given as attribute values
+* Converting trimmed NURBS surfaces, mesh values with holes from `.ma` and plugin data (Yeti)
 
 ### Planned
-* Converting between `.ma` and `.mb`
 * A `maya.cmds`-like API on a scene file
 
 ## Installation
