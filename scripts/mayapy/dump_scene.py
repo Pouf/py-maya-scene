@@ -36,7 +36,8 @@ def path_values(node):
     return values
 
 
-# Default nodes the `units` fixture edits; its other nodes are the ones it creates
+# Default nodes the `units` fixture edits. Its other nodes, and those of
+# `flags`, are the ones the fixture creates
 EDITED_DEFAULT_NODES = ["defaultResolution", "time1"]
 
 
@@ -100,7 +101,7 @@ def dump(path):
         ],
         "paths": sorted(v for n in nodes for v in path_values(n)),
     }
-    if os.path.basename(path).startswith("units."):
+    if os.path.basename(path).startswith(("units.", "flags.")):
         defaults = set(cmds.ls(defaultNodes=True)) | set(cmds.ls(readOnly=True))
         created = [n for n in nodes if n.split("|")[-1] not in defaults]
         data["values"] = {n: plug_values(n) for n in created + EDITED_DEFAULT_NODES}
