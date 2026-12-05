@@ -130,3 +130,31 @@ scene.save_in_place()  # overwrites the parsed file, atomically
 ```
 
 The format stays the one the scene was parsed from.
+
+## Convert
+
+```python
+scene = py_maya_scene.parse("asset.mb")
+scene.convert("ma").save("asset.ma")
+```
+
+`convert()` gives a new scene in the other format, with no file until it is
+saved. What it refuses is listed in [Known Limitations](limitations.md).
+
+A `.ma` file names the node types of a plugin but not their type ids, and
+neither format says what kind of number their attributes hold. For plugins
+Maya does not ship, dump their node types once, from a Maya where they load:
+
+```sh
+mayapy scripts/mayapy/dump_schema.py build/schema myDeformer myNodes
+```
+
+then add the dump before converting:
+
+```python
+py_maya_scene.add_node_types("build/schema/maya2022_plugins.json")
+py_maya_scene.parse("rig.ma").convert("mb").save("rig.mb")
+```
+
+The added types also give attribute values, file path attributes and
+long attribute names for the nodes of these plugins.
