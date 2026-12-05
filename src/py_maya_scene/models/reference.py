@@ -27,10 +27,17 @@ class Reference:
 
     @path.setter
     def path(self, value: str) -> None:
-        if not isinstance(value, str):
-            raise TypeError(f"path must be a str, not {type(value).__name__}")
+        self._check_path(value)
         self.scene._before_edit()
         self._record.set_path(value)
+
+    def _check_path(self, value: str) -> None:
+        if not isinstance(value, str):
+            raise TypeError(f"path must be a str, not {type(value).__name__}")
+        # Maya crashes opening a file with an empty reference path
+        if not value:
+            raise ValueError("a reference path cannot be empty")
+        self.scene._storage.check_text(value, True)
 
     @property
     def namespace(self) -> str:

@@ -100,6 +100,18 @@ def test_content_table_crcs_follow(tmp_path: Path) -> None:
         assert row._tokens[3] == str(path_crc(row.path))
 
 
+@pytest.mark.parametrize("new", ["", "a b", "1abc", "a|b"])
+def test_names_rename_refuses(new: str) -> None:
+    """A node name `rename` refuses is refused before anything is written:
+    Maya drops nodes named `""` with their children and connections."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2024" / "names.mb")
+    before = scene._storage.to_bytes()
+    node = next(n for n in scene.nodes if n.is_dag and n.name not in DEFAULT_NODES)
+    with pytest.raises(ValueError):
+        scene.replace_strings(lambda text: new if text == node.name else text)
+    assert scene._storage.to_bytes() == before
+
+
 def test_ma_is_not_supported() -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / "names.ma")
     with pytest.raises(NotImplementedError):

@@ -32,6 +32,9 @@ _CENTIMETRES = {
     "mi": 160934.4,
 }
 _RADIANS = {"deg": math.pi / 180, "rad": 1.0}
+# Number kinds held in centimetres and in radians
+_LINEAR_KINDS = frozenset(("linear", "flinear"))
+_ANGLE_KINDS = frozenset(("angle", "fangle"))
 # Frames per second of the named time units, other ones are `<N>fps`
 _FPS = {
     "game": 15.0,
@@ -56,6 +59,15 @@ def short_unit_name(name: str) -> str:
             if name == long:
                 return short
     return name
+
+
+def scene_value(value: float, kind: str | None, size: float) -> float:
+    """`value` from internal units to the scene's, `size` being `Units.size(kind)`.
+    Maya multiplies lengths and angles by the inverse of their unit, which can
+    differ from a division in the last bit, and divides times."""
+    if kind == "time":
+        return value / size
+    return value * (1 / size)
 
 
 def frames_per_second(time_unit: str) -> float:
@@ -96,3 +108,14 @@ class Units(NamedTuple):
     @property
     def ticks_per_frame(self) -> float:
         return TICKS_PER_SECOND / frames_per_second(self.time)
+
+    def size(self, kind: str | None) -> float:
+        """Internal units (centimetres, radians, ticks) per scene unit of a
+        number of `kind`, 1 for kinds with no unit."""
+        if kind in _LINEAR_KINDS:
+            return self.centimetres
+        if kind in _ANGLE_KINDS:
+            return self.radians
+        if kind == "time":
+            return self.ticks_per_frame
+        return 1.0

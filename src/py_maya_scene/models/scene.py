@@ -7,7 +7,10 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple, Union
 
+from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import ReferenceEdit, ReferenceEdits
+from ..convert import to_ma, to_mb
+from ..data.node_types import DEFAULT_NODES
 from ..mel import number, string_setattr_arguments, string_setattr_value
 from ..metadata import ContentRow, ContentTable
 from ..resolvers.file_attributes import (
@@ -16,9 +19,12 @@ from ..resolvers.file_attributes import (
     file_attribute_short_name,
     type_chain,
 )
-from .attribute import Attribute, leaf_name
+from ..storage.ma import MaScene
+from ..storage.mb import MbScene
+from .attribute import Attribute
 from .node import Node
 from .reference import Reference
+from .rename import check_name
 
 if TYPE_CHECKING:
     from typing import Callable, Iterable, Mapping
@@ -346,27 +352,33 @@ class Scene:
 
         Covers everything `dependencies` lists. `remap` returns the new path,
         or None (or `p`) to keep it; it sees paths exactly as stored, with no
-        normalisation. See `dependencies` for `extra`.
+        normalisation. See `dependencies` for `extra`. A new path the file
+        cannot store is refused before anything is written.
         """
         changed = 0
+        references = []
         for reference in self._all_references:
             new = _remapped(remap, reference.path)
             if new != reference.path:
-                reference.path = new
+                reference._check_path(new)
+                references.append((reference, new))
                 changed += 1
+        values: list[tuple[Attribute, str | list[str]]] = []
         for attribute in self.file_attributes(extra):
             value = attribute.value
-            # Locked or connected, the stored path is replaced all the same
+            new_value: str | list[str]
             if isinstance(value, list):
-                new_values = [_remapped(remap, v) for v in value]
-                if new_values != value:
-                    attribute._store(new_values)
-                    changed += sum(a != b for a, b in zip(value, new_values))
+                new_value = [_remapped(remap, v) for v in value]
+                count = sum(a != b for a, b in zip(value, new_value))
             elif isinstance(value, str) and value:
                 new_value = _remapped(remap, value)
-                if new_value != value:
-                    attribute._store(new_value)
-                    changed += 1
+                count = int(new_value != value)
+            else:
+                continue
+            if count:
+                attribute._check_text(new_value)
+                values.append((attribute, new_value))
+                changed += count
         edited: dict[Attribute, ReferenceEdits] = {}
         for attribute, edits, edit, path in self._file_edits(extra):
             new_path = _remapped(remap, path)
@@ -374,6 +386,13 @@ class Scene:
                 edit.strings[2] = string_setattr_arguments(new_path)
                 edited[attribute] = edits
                 changed += 1
+        for attribute, edits in edited.items():
+            attribute._check_text(edits)
+        for reference, new in references:
+            reference.path = new
+        for attribute, new_value in values:
+            # Locked or connected, the stored path is replaced all the same
+            attribute._store(new_value)
         for attribute, edits in edited.items():
             attribute._store(edits)
         return changed
@@ -392,8 +411,25 @@ class Scene:
 
         Names stay consistent when `replace` changes a name the same way
         wherever it appears: on its own, in a DAG path (`|grp|name`), after
-        a namespace (`ns:name`).
+        a namespace (`ns:name`). A node name `rename` would refuse is refused
+        before anything is written.
         """
+        defaults = set(DEFAULT_NODES)
+        for node in self._nodes:
+            if node.is_default:
+                defaults.add(node.name)
+        seen = set()
+        for node in self._nodes:
+            names = [] if node.is_default else [node.name]
+            if node.parent_name is not None:
+                names.extend(node.parent_name.split("|"))
+            for name in names:
+                if not name or name in seen or name.lstrip(":") in defaults:
+                    continue
+                seen.add(name)
+                new = replace(name)
+                # A name in the root namespace may start with `:`
+                check_name(new.lstrip(":") if isinstance(new, str) else new)
         self._before_edit()
         changed = self._storage.replace_strings(replace)
         assert self._content is not None  # bound by _before_edit
@@ -418,6 +454,29 @@ class Scene:
         self._paths_cache.clear()
         self._extra_parents = None
         return changed + rows
+
+    def convert(self, file_type: str) -> Scene:
+        """This scene in the other format, `"ma"` or `"mb"`, as a new scene
+        with no file yet, to `save()`.
+
+        Records keep their order and values move between the formats' units.
+        Raises `NotImplementedError` on what conversion does not handle yet
+        (trimmed NURBS surfaces, plugin node types with no known type id) and
+        `ValueError` on what it cannot place exactly.
+        """
+        self._sync_content_table()
+        stem = self._path.stem if self._path is not None else "untitled"
+        storage = self._storage
+        converted: SceneStorage
+        if file_type == "ma" and isinstance(storage, MbScene):
+            converted = MaScene(to_ma(storage, f"{stem}.ma"))
+        elif file_type == "mb" and isinstance(storage, MaScene):
+            converted = MbScene(to_mb(storage))
+        elif file_type in ("ma", "mb"):
+            raise ValueError(f"the scene is already a .{file_type} scene")
+        else:
+            raise ValueError(f"unknown file type {file_type!r}, not ma or mb")
+        return Scene(converted, None)
 
     def save(self, path: str | Path) -> None:
         """Save to a new file; refuses to overwrite one (`FileExistsError`).
