@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 from ..binary.scene_chunks import AddedAttribute, DataValue, ReferenceEdits
+from ..metadata import path_crc
 from ..units import Units
 
 AttributeValue = Union[str, List[str], ReferenceEdits]
@@ -39,11 +40,14 @@ def file_type_for(path: str, current: str) -> str:
 
 
 class Plugin(NamedTuple):
-    """A required plugin (`requires`) and the node types the file uses from it."""
+    """A required plugin (`requires`) and the node types the file uses from it.
+    `requires` holds the MEL flags between `requires` and the plugin name as
+    the file stores them, each after a space (` -nodeType "aiOptions"`)."""
 
     name: str
     version: str
     node_types: list[str]
+    requires: str
 
 
 class AttributeRecord(ABC):
@@ -318,6 +322,14 @@ class SceneStorage(ABC):
 
     @abstractmethod
     def set_metadata(self, text: str) -> None: ...
+
+    def check_text(self, text: str, path: bool) -> None:
+        """Refuse a string the file cannot store. `path` for file paths, which
+        the externalContentTable keeps a CRC of in the code page."""
+        if "\x00" in text:
+            raise ValueError(f"{text!r} holds a NUL character")
+        if path:
+            path_crc(text, self.codepage)
 
     def replace_strings(self, replace: Callable[[str], str]) -> int:
         """Put names, paths and string values through `replace` (see

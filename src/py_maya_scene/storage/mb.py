@@ -5,8 +5,14 @@ from __future__ import annotations
 import io
 from typing import Callable, List, Sequence, cast
 
-from ..binary import Chunk, GroupChunk, extent, read_mb, write_mb
+from ..binary import Chunk, GroupChunk, read_mb, write_mb
 from ..binary.scene_chunks import (
+    CHANNEL_BOX_BIT,
+    COMPOUND_TAGS,
+    CREA_DAG,
+    CREA_TRANSFORM,
+    KEYABLE_BIT,
+    LOCKED_BIT,
     AddedAttribute,
     Crea,
     DataValue,
@@ -23,7 +29,7 @@ from ..binary.scene_chunks import (
     decode_metadata,
     decode_numbers,
     decode_plugin,
-    decode_reference,
+    decode_reference_chunk,
     decode_reference_edits,
     decode_relationship,
     decode_string,
@@ -36,20 +42,22 @@ from ..binary.scene_chunks import (
     encode_instance,
     encode_metadata,
     encode_number,
+    encode_numbers,
+    encode_reference_chunk,
     encode_reference_edits,
     encode_relationship,
     encode_string,
     encode_string_array,
     encode_text,
     encode_u32,
+    flag_byte,
     format_uuid,
+    is_data_tag,
+    is_size_record,
     join_attribute,
     number_offset,
-    reference_file_type,
-    replace_reference_file_type,
-    replace_reference_strings,
     split_attribute,
-    split_reference,
+    trailer_offset,
     type_id_of,
 )
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
@@ -82,26 +90,6 @@ _REPLACED_TAGS = _STRING_TAGS + (b"REFE",)
 # Kind 5 depends on its side: both ends referenced (0), or one (3, 4)
 _EDIT_ROLES = {0: "nn-", 1: "n---", 2: "n-v", 3: "pp-", 4: "n--", 8: "n-", 9: "n-"}
 _CONNECT_ROLES_BOTH, _CONNECT_ROLES_ONE = "npppp-", "npp-"
-# CREA flags set on DAG nodes and on transforms only (48k nodes checked
-# against the type hierarchy, fixtures and production files)
-_DAG_FLAG = 0x04
-_TRANSFORM_FLAG = 0x08
-# Attribute chunk flags, measured against `setAttr -l`, `-k` and `-cb`
-_LOCKED = 0x01
-_KEYABLE = 0x04
-_CHANNEL_BOX = 0x10
-# Tag of a value of each numeric compound kind
-_COMPOUND_TAGS = {
-    "double2": b"DBL2",
-    "double3": b"DBL3",
-    "double4": b"DBL4",
-    "float2": b"FLT2",
-    "float3": b"FLT3",
-    "long2": b"LNG2",
-    "long3": b"LNG3",
-    "short2": b"SRT2",
-    "compound": b"CMPD",
-}
 
 
 class MbAttribute(AttributeRecord):
@@ -149,18 +137,23 @@ class MbAttribute(AttributeRecord):
     @property
     def flags(self) -> RecordFlags:
         _, flags, _ = split_attribute(self._chunk.data)
-        return RecordFlags(
-            bool(flags & _LOCKED),
-            bool(flags & _KEYABLE),
-            bool(flags & _CHANNEL_BOX),
-        )
+        keyable: bool | None = bool(flags & KEYABLE_BIT)
+        channel_box: bool | None = bool(flags & CHANNEL_BOX_BIT)
+        if is_data_tag(self._chunk.tag):
+            # A data record can leave the keyable bit of a keyable attribute
+            # clear, as Maya 2022 does on aiImage `cs`, so only a set bit counts
+            keyable = keyable or None
+            channel_box = channel_box or None
+        return RecordFlags(bool(flags & LOCKED_BIT), keyable, channel_box)
 
     def set_flags(self, flags: RecordFlags) -> None:
         name, byte, raw = split_attribute(self._chunk.data)
+        # Maya keeps the lock off size records, in a flags record of its own
+        size_only = is_size_record(self._chunk.tag, byte, raw)
         for bit, state in (
-            (_LOCKED, flags.locked),
-            (_KEYABLE, flags.keyable),
-            (_CHANNEL_BOX, flags.channel_box),
+            (LOCKED_BIT, None if size_only else flags.locked),
+            (KEYABLE_BIT, flags.keyable),
+            (CHANNEL_BOX_BIT, flags.channel_box),
         ):
             if state is not None:
                 byte = byte | bit if state else byte & ~bit
@@ -245,11 +238,11 @@ class MbNode(NodeRecord):
 
     @property
     def is_dag(self) -> bool:
-        return not self.is_default and bool(self._crea().flags & _DAG_FLAG)
+        return not self.is_default and bool(self._crea().flags & CREA_DAG)
 
     @property
     def is_transform(self) -> bool:
-        return not self.is_default and bool(self._crea().flags & _TRANSFORM_FLAG)
+        return not self.is_default and bool(self._crea().flags & CREA_TRANSFORM)
 
     def attributes(self) -> list[AttributeRecord]:
         return [
@@ -287,24 +280,17 @@ class MbNode(NodeRecord):
         elif isinstance(value, str):
             tag, raw = b"STR ", encode_string(value)
         else:
-            found = b"DBLE" if kind in NUMBER_KINDS else _COMPOUND_TAGS.get(kind)
+            if kind in NUMBER_KINDS:
+                found: bytes | None = b"DBLE"
+            elif kind == "compound":
+                found = b"CMPD"
+            else:
+                found = COMPOUND_TAGS.get(kind)
             if found is None:
                 raise NotImplementedError(f"storing {kind} values")
             tag = found
-            parts = []
-            for position, number in enumerate(value):
-                number_kind = kinds[position % len(kinds)] if kinds else None
-                parts.append(encode_number(tag, number_kind, number))
-            raw = b"".join(parts)
-        # Maya sets 0x20 on nearly every attribute chunk, its meaning unknown
-        byte = 0x20
-        for bit, state in (
-            (_LOCKED, flags.locked),
-            (_KEYABLE, flags.keyable),
-            (_CHANNEL_BOX, flags.channel_box),
-        ):
-            if state:
-                byte |= bit
+            raw = encode_numbers(tag, value, kinds)
+        byte = flag_byte(flags.locked, flags.keyable, flags.channel_box)
         chunk = Chunk(tag, join_attribute(name, byte, raw))
         self._group.chunks.append(chunk)
         return MbAttribute(chunk)
@@ -319,7 +305,7 @@ class MbReference(ReferenceRecord):
 
     @property
     def path(self) -> str:
-        return decode_reference(self._chunk.data, True).path
+        return decode_reference_chunk(self._chunk.data, True).path
 
     def set_path(self, value: str) -> None:
         old = self.path
@@ -327,7 +313,8 @@ class MbReference(ReferenceRecord):
         if self.depth != 1:
             return
         frefs = self._storage._frefs
-        index = [decode_reference(c.data, False).node for c in frefs].index(self.node)
+        nodes = [decode_reference_chunk(c.data, False).node for c in frefs]
+        index = nodes.index(self.node)
         _store_reference_path(frefs[index], False, value)
         include = self._storage._trailer_chunk(b"INCL")
         paths = decode_includes(include.data)
@@ -339,23 +326,23 @@ class MbReference(ReferenceRecord):
 
     @property
     def namespace(self) -> str:
-        return decode_reference(self._chunk.data, True).namespace
+        return decode_reference_chunk(self._chunk.data, True).namespace
 
     @property
     def node(self) -> str:
-        return decode_reference(self._chunk.data, True).node
+        return decode_reference_chunk(self._chunk.data, True).node
 
     @property
     def depth(self) -> int:
-        return decode_reference(self._chunk.data, True).depth
+        return decode_reference_chunk(self._chunk.data, True).depth
 
     @property
     def deferred(self) -> bool:
-        return decode_reference(self._chunk.data, True).deferred
+        return decode_reference_chunk(self._chunk.data, True).deferred
 
     @property
     def file_type(self) -> str:
-        return reference_file_type(self._chunk.data)
+        return decode_reference_chunk(self._chunk.data, True).file_type
 
 
 class MbConnection(ConnectionRecord):
@@ -435,13 +422,21 @@ class MbScene(SceneStorage):
         self._root = read_mb(data)
         groups = [c for c in self._root.chunks if isinstance(c, GroupChunk)]
         heads = [g for g in groups if g.form_type == b"HEAD"]
+        if not heads:
+            raise ValueError("no header group")
+        node_groups = [
+            g for g in groups if g.tag == b"FOR8" and g.form_type not in _NOT_NODES
+        ]
+        references = [g for g in groups if g.form_type in (b"FREF", b"FRDI")]
+        for group in node_groups + references:
+            if not group.chunks or not isinstance(group.chunks[0], Chunk):
+                raise ValueError(f"group {group.form_type!r} with no first chunk")
+        for group in references:
+            decode_reference_chunk(_only_chunk(group).data, group.form_type == b"FRDI")
         self._header, self._trailer = heads[0], heads[-1]
         self._frefs = [_only_chunk(g) for g in groups if g.form_type == b"FREF"]
         self._references: list[ReferenceRecord] = [
             MbReference(_only_chunk(g), self) for g in groups if g.form_type == b"FRDI"
-        ]
-        node_groups = [
-            g for g in groups if g.tag == b"FOR8" and g.form_type not in _NOT_NODES
         ]
         self._nodes: list[NodeRecord] = [MbNode(g, self) for g in node_groups]
         self._instances = [
@@ -475,7 +470,10 @@ class MbScene(SceneStorage):
 
     @property
     def version(self) -> str:
-        return decode_text(self._header_chunks(b"VERS")[0].data)
+        chunks = self._header_chunks(b"VERS")
+        if not chunks:
+            raise ValueError("no version in the header")
+        return decode_text(chunks[0].data)
 
     @property
     def units(self) -> Units:
@@ -496,7 +494,12 @@ class MbScene(SceneStorage):
         for chunk in self._header_chunks(b"PLUG"):
             plugin = decode_plugin(chunk.data)
             plugins.append(
-                Plugin(plugin.name, plugin.version, list(plugin.node_types.values()))
+                Plugin(
+                    plugin.name,
+                    plugin.version,
+                    list(plugin.node_types.values()),
+                    plugin.requires,
+                )
             )
         return plugins
 
@@ -576,10 +579,16 @@ class MbScene(SceneStorage):
             if isinstance(group, GroupChunk) and group.form_type in (b"FRDI", b"FREF"):
                 chunk = _only_chunk(group)
                 with_depth = group.form_type == b"FRDI"
-                data = replace_reference_strings(chunk.data, with_depth, swap)
-                path = decode_reference(data, with_depth).path
-                file_type = file_type_for(path, reference_file_type(data))
-                chunk.data = replace_reference_file_type(data, file_type)
+                reference = decode_reference_chunk(chunk.data, with_depth)
+                path = swap(reference.path)
+                reference = reference._replace(
+                    path=path,
+                    namespace=swap(reference.namespace),
+                    node=swap(reference.node),
+                    options=swap(reference.options),
+                    file_type=file_type_for(path, reference.file_type),
+                )
+                chunk.data = encode_reference_chunk(reference, with_depth)
         for node in cast(List[MbNode], self._nodes):
             if not node.is_default:
                 crea = node._crea()
@@ -632,13 +641,11 @@ class MbScene(SceneStorage):
         return changed
 
     def to_bytes(self) -> bytes:
-        # BCSZ stores the distance from the start of the trailer group to itself
-        offset = 16 + 4
-        for chunk in self._trailer.chunks:
+        chunks = self._trailer.chunks
+        for index, chunk in enumerate(chunks):
             if isinstance(chunk, Chunk) and chunk.tag == b"BCSZ":
-                chunk.data = encode_u32(offset)
+                chunk.data = encode_u32(trailer_offset(chunks[:index]))
                 break
-            offset += extent(chunk)
         buffer = io.BytesIO()
         write_mb(buffer, self._root)
         return buffer.getvalue()
@@ -651,7 +658,8 @@ def _only_chunk(group: GroupChunk) -> Chunk:
 
 
 def _store_reference_path(chunk: Chunk, with_depth: bool, value: str) -> None:
-    prefix, _, rest = split_reference(chunk.data, with_depth)
-    data = prefix + encode_text(value) + rest
-    file_type = reference_file_type(data)
-    chunk.data = replace_reference_file_type(data, file_type_for(value, file_type))
+    reference = decode_reference_chunk(chunk.data, with_depth)
+    file_type = file_type_for(value, reference.file_type)
+    chunk.data = encode_reference_chunk(
+        reference._replace(path=value, file_type=file_type), with_depth
+    )

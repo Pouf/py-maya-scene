@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Callable
+
+import pytest
+
+from py_maya_scene.ascii import Document
+from py_maya_scene.ascii.values import (
+    component_data_words,
+    curve_words,
+    edits_words,
+    lattice_words,
+    matrix_words,
+    mesh_words,
+    poly_faces_words,
+    read_array,
+    read_component_data,
+    read_curve,
+    read_edits,
+    read_lattice,
+    read_matrix,
+    read_mesh,
+    read_poly_faces,
+    read_sparse,
+    read_strings,
+    read_surface,
+    strings_words,
+    surface_words,
+)
+from py_maya_scene.binary import geometry as geo
+from py_maya_scene.binary.scene_chunks import float32_or_infinity
+from py_maya_scene.mel import float_literal, number
+from py_maya_scene.storage.ma import MaScene, SetAttr
+
+SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
+MA_FILES = sorted(SAMPLES.glob("*/*.ma"))
+# `dataPolyComponent` component word > kind
+COMPONENT_KINDS = {"Edge": 2, "Vertex": 3, "UV": 2, "Face": 1}
+
+
+def _id(path: Path) -> str:
+    return path.relative_to(SAMPLES).as_posix()
+
+
+def _written(
+    document: Document, value_type: str, texts: list[str], linear: float, version: str
+) -> str | None:
+    """`texts` read then written back, None for the types read elsewhere."""
+    if value_type in ("stringArray", "componentList", "attributeAlias"):
+        return strings_words(read_strings(document, texts), texts[:1] == ["{"])
+    if value_type == "matrix":
+        return matrix_words(read_matrix(texts))
+    if value_type == "dataReferenceEdits":
+        return edits_words(read_edits(document, texts)[0], version)
+    if value_type == "nurbsCurve":
+        return curve_words(read_curve(texts, linear), linear)
+    if value_type == "nurbsSurface":
+        return surface_words(read_surface(texts, linear), linear)
+    if value_type == "lattice":
+        return lattice_words(read_lattice(texts))
+    if value_type == "mesh":
+        mesh = read_mesh(document, texts, linear, "")
+        return mesh_words(mesh, linear, version, "")
+    if value_type == "dataPolyComponent":
+        block = read_component_data(texts, COMPONENT_KINDS[texts[1]])
+        return component_data_words(texts[1], block)
+    if value_type == "polyFaces":
+        uv_order = sorted({int(texts[i + 1]) for i, t in enumerate(texts) if t == "mu"})
+        colour_order = sorted(
+            {int(texts[i + 1]) for i, t in enumerate(texts) if t == "mc"}
+        )
+        faces, uv_ids, colour_ids = read_poly_faces(texts, uv_order, colour_order)
+        uv_sets: list[geo.UVSet] = [("", [], ids) for ids in uv_ids]
+        colour_sets: list[geo.ColourSet] = [("", 4, [], ids) for ids in colour_ids]
+        mesh = geo.Mesh(
+            [], [], faces, [], 0, 0, uv_sets, 0, colour_sets, None, None, None, [], b""
+        )
+        words = []
+        for face in poly_faces_words(mesh, list(uv_order), list(colour_order)):
+            words += face
+        return " ".join(words)
+    return None
+
+
+def _same(ours: list[str], maya: list[str]) -> bool:
+    """Whether the words are Maya's, numbers equal or written as the same
+    32-bit float, or one double step apart after a unit change."""
+    if len(ours) != len(maya):
+        return False
+    for text, maya_text in zip(ours, maya):
+        if text == maya_text:
+            continue
+        try:
+            value, maya_value = number(text), number(maya_text)
+        except ValueError:
+            return False
+        if math.isclose(value, maya_value, rel_tol=4.5e-16):
+            continue
+        if text != float_literal(float32_or_infinity(maya_value)):
+            return False
+    return True
+
+
+@pytest.mark.parametrize("path", MA_FILES, ids=_id)
+def test_values_write_back_maya_words(path: Path) -> None:
+    """Each typed value Maya wrote reads, then writes back the same words."""
+    scene = MaScene(path.read_bytes())
+    document = scene._document
+    linear = scene.units.centimetres
+    for index in range(document.parsed):
+        if document.command(index) != "setAttr":
+            continue
+        statement = SetAttr(document, document.tokens(index))
+        value_type, positions = statement.value()
+        if value_type is None:
+            continue
+        texts = [statement.tokens[p].text for p in positions]
+        written = _written(document, value_type, texts, linear, scene.version)
+        if written is None:
+            continue
+        line = document.encode(f"setAttr {written};")
+        ours = [t.text for t in Document(line.encode("latin-1")).tokens(0)[1:]]
+        assert _same(ours, texts), f"{statement.name} {value_type}"
+
+
+@pytest.mark.parametrize("texts", [["0", "-1"], ["2", "0", "1"]])
+def test_sparse_list_with_bad_count_is_refused(texts: list[str]) -> None:
+    with pytest.raises(ValueError):
+        read_sparse(texts)
+
+
+_DOCUMENT = Document(b'requires maya "2025";')
+# Values cut short, with counts that disagree with their words, or with words left over
+_DAMAGED: list[tuple[str, Callable[[], object]]] = [
+    ("curve cut", lambda: read_curve(["3", "1", "0", "no", "3"], 1.0)),
+    ("curve points", lambda: read_curve(["1", "1", "0", "no", "3", "2", "0", "1", "2", "0", "0", "0"], 1.0)),
+    ("curve dimension", lambda: read_curve(["1", "1", "0", "no", "0", "2", "0", "1", "0"], 1.0)),
+    ("surface cut", lambda: read_surface(["3", "3", "0", "0", "no", "2"], 1.0)),
+    ("lattice cut", lambda: read_lattice(["2", "2"])),
+    ("lattice points", lambda: read_lattice(["2", "2", "2", "8", "0", "0", "0"])),
+    ("lattice left over", lambda: read_lattice(["2", "2", "2", "1", "0", "0", "0", "5"])),
+    ("component data cut", lambda: read_component_data(["Index_Data", "Edge"], 2)),
+    ("component data count", lambda: read_component_data(["Index_Data", "Edge", "2", "0", "1"], 2)),
+    ("faces cut", lambda: read_poly_faces(["f"], [0], [])),
+    ("faces short mu", lambda: read_poly_faces(["f", "3", "0", "1", "2", "mu", "0", "2", "5", "6"], [0], [])),
+    ("matrix", lambda: read_matrix(["1"] * 15)),
+    ("xform", lambda: read_matrix(['"xform"'] + ["0"] * 36)),
+    ("strings count", lambda: read_strings(_DOCUMENT, ["2", '"a"'])),
+    ("strings left over", lambda: read_strings(_DOCUMENT, ["1", '"a"', '"b"'])),
+    ("array count", lambda: read_array(["3", "1", "2"], 1)),
+    ("mesh cut", lambda: read_mesh(_DOCUMENT, ['"verts"', "0", '"edges"'], 1.0, "m.i")),
+    ("mesh count", lambda: read_mesh(_DOCUMENT, ['"verts"', "-1"], 1.0, "m.i")),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("read", [r for _, r in _DAMAGED], ids=[n for n, _ in _DAMAGED])
+def test_damaged_value_words_are_refused(read: Callable[[], object]) -> None:
+    with pytest.raises(ValueError):
+        read()
