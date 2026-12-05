@@ -7,11 +7,22 @@ For each node type: its 4-byte type id (the form type of its `.mb` group),
 its parent types, and the attributes it declares (those its parent type does
 not have) as [long name, short name, API type, usedAsFilename, array, parent,
 details]. Details hold the numeric, unit or data type name, the default in
-internal units (centimetres, radians, seconds), the keyable, channelBox,
-storable, hidden and internal flags, and the children of compounds. The
-values a new node starts with, where they are not the defaults, go to
+internal units (centimetres, radians, seconds), the hard minimum and maximum
+and the enum fields, the keyable, channelBox, storable, hidden and internal
+flags, and the children of compounds. The
+values a new node starts with, where they are not the defaults, and its
+keyable and channel box states, where they are not the attribute's, go to
 `maya<version>_creation.jsonl`. Plugins that are installed are loaded first
 so their node types are included.
+
+A few types exist in GUI Maya only (`nodeGraphEditorInfo`). Run in GUI Maya
+after the mayapy run, with `sys.argv` set to the same arguments, the script
+writes `maya<version>_gui.json` with the types the mayapy dump does not have.
+
+Plugins named after the output folder are loaded and their node types alone
+are written, to `maya<version>_plugins.json`, for `py_maya_scene.add_node_types`:
+
+    mayapy scripts/mayapy/dump_schema.py build/schema myDeformer otherPlugin
 """
 
 from __future__ import print_function, unicode_literals
@@ -22,9 +33,11 @@ import math
 import os
 import sys
 
-import maya.standalone
+GUI = not os.path.basename(sys.executable).lower().startswith("mayapy")
+if not GUI:
+    import maya.standalone
 
-maya.standalone.initialize(name="python")
+    maya.standalone.initialize(name="python")
 import maya.api.OpenMaya as om  # noqa: E402
 import maya.cmds as cmds  # noqa: E402
 
@@ -40,6 +53,40 @@ PLUGINS = [
     "MASH",
     "renderSetup.py",
     "lookdevKit",
+    "Type",
+    "MayaMuscle",
+    "AutodeskPacketFile",
+    "Fur",
+    "Turtle",
+    "Unfold3D",
+    "VectorRender",
+    "bullet",
+    "clearcoat",
+    "curveWarp",
+    "dx11Shader",
+    "fltTranslator",
+    "gameFbxExporter",
+    "gameInputDevice",
+    "geometrytools",
+    "glslShader",
+    "hairPhysicalShader",
+    "ik2Bsolver",
+    "invertShape",
+    "mayaHIK",
+    "modelingToolkit",
+    "nearestPointOnMesh",
+    "poseInterpolator",
+    "randomizerDevice",
+    "retargeterNodes",
+    "rotateHelper",
+    "sceneAssembly",
+    "shaderFXPlugin",
+    "stage.py",
+    "studioImport",
+    "sweep",
+    "timeSliderBookmark",
+    "udpDevice",
+    "xgenToolkit",
 ]
 loaded = []
 for plugin in PLUGINS:
@@ -48,6 +95,9 @@ for plugin in PLUGINS:
         loaded.append(plugin)
     except RuntimeError:  # not installed for this Maya version
         pass
+EXTRA = sys.argv[2:]
+for plugin in EXTRA:
+    cmds.loadPlugin(plugin, quiet=True)
 
 
 def enum_names(cls, names):
@@ -101,6 +151,30 @@ def data_default(data):
     return []
 
 
+def limits(out, attribute):
+    """The hard minimum and maximum of a numeric or unit attribute, which
+    `setAttr` refuses to pass and Maya resets a file value beyond to 0."""
+    if attribute.hasMin():
+        out["min"] = plain(attribute.getMin())
+    if attribute.hasMax():
+        out["max"] = plain(attribute.getMax())
+
+
+def enum_fields(attribute):
+    """The values an enum attribute has a field name for, None for a range
+    too wide to list."""
+    if attribute.getMax() - attribute.getMin() > 4096:
+        return None
+    fields = []
+    for value in range(attribute.getMin(), attribute.getMax() + 1):
+        try:
+            attribute.fieldName(value)
+        except RuntimeError:  # no field for this value
+            continue
+        fields.append(value)
+    return fields
+
+
 def details(node_type, obj, fn):
     out = {
         "keyable": fn.keyable,
@@ -114,6 +188,7 @@ def details(node_type, obj, fn):
             numeric = om.MFnNumericAttribute(obj)
             out["numeric"] = NUMERIC_TYPES.get(numeric.numericType())
             out["default"] = plain(numeric.default)
+            limits(out, numeric)
         elif obj.hasFn(om.MFn.kUnitAttribute):
             unit = om.MFnUnitAttribute(obj)
             out["unit"] = UNIT_TYPES.get(unit.unitType())
@@ -121,8 +196,13 @@ def details(node_type, obj, fn):
                 out["default"] = plain(unit.default)
             except RuntimeError:  # float units: read from a node instead
                 out["default"] = instance_default(node_type, fn.shortName)
+            limits(out, unit)
         elif obj.hasFn(om.MFn.kEnumAttribute):
-            out["default"] = om.MFnEnumAttribute(obj).default
+            enum = om.MFnEnumAttribute(obj)
+            out["default"] = enum.default
+            fields = enum_fields(enum)
+            if fields is not None:
+                out["fields"] = fields
         elif obj.hasFn(om.MFn.kTypedAttribute):
             typed = om.MFnTypedAttribute(obj)
             out["data"] = DATA_TYPES.get(typed.attrType())
@@ -193,13 +273,16 @@ def in_multi(fn):
 
 def creation_values(node_type):
     """Values a new node of `node_type` starts with that are not the
-    attribute defaults, in internal units. A file leaves out what a new node
-    already has. Read in centimetres, degrees and film, a new scene's units."""
+    attribute defaults, in internal units, and its keyable and channel box
+    states that are not the attribute's (a shape's `v` is not keyable). A
+    file leaves out what a new node already has. Read in centimetres,
+    degrees and film, a new scene's units."""
     try:
         node = cmds.createNode(node_type, skipSelect=True)
     except RuntimeError as e:
-        return {"": str(e)}
+        return {"": str(e)}, {}
     found = {}
+    flags = {}
     selection = om.MSelectionList()
     selection.add(node)
     node_fn = om.MFnDependencyNode(selection.getDependNode(0))
@@ -208,6 +291,13 @@ def creation_values(node_type):
         if fn.name not in all_attrs[node_type] or fn.dynamic:
             continue
         defaults = all_attrs[node_type][fn.name][6]
+        try:
+            plug = node_fn.findPlug(node_fn.attribute(i), False)
+            state = [plug.isKeyable, plug.isChannelBox]
+        except RuntimeError:  # no plug without an element index
+            state = None
+        if state is not None and state != [defaults["keyable"], defaults["channelBox"]]:
+            flags[fn.shortName] = state
         # Single numbers only, booleans included
         if (
             not defaults["storable"]
@@ -229,63 +319,93 @@ def creation_values(node_type):
             found[fn.shortName] = value
     parents = cmds.listRelatives(node, parent=True) or []
     cmds.delete(parents or node)
-    return found
+    return found, flags
 
 
-# Nodes every scene starts with; `.mb` select blocks name them without a type
-cmds.file(new=True, force=True)
-default_nodes = {n: cmds.nodeType(n) for n in cmds.ls()}
+def write_dump(path, dump_types, default_nodes):
+    # ASCII JSON in binary mode: the same bytes from Python 2.7 (Maya 2018) and 3
+    with io.open(path, "wb") as f:
+        f.write(
+            json.dumps(
+                {
+                    "maya": cmds.about(version=True),
+                    "plugins": loaded,
+                    "types": dump_types,
+                    "default_nodes": default_nodes,
+                },
+                indent=0,
+                sort_keys=True,
+            ).encode("ascii")
+        )
+    print("wrote", path, len(dump_types), "types")
+
 
 out_dir = sys.argv[1] if len(sys.argv) > 1 else "build/schema"
+version = cmds.about(version=True).split()[0]
 if not os.path.isdir(out_dir):
     os.makedirs(out_dir)
-path = os.path.join(out_dir, "maya%s.json" % cmds.about(version=True).split()[0])
-# ASCII JSON in binary mode: the same bytes from Python 2.7 (Maya 2018) and 3
-with io.open(path, "wb") as f:
-    f.write(
-        json.dumps(
-            {
-                "maya": cmds.about(version=True),
-                "plugins": loaded,
-                "types": types,
-                "default_nodes": default_nodes,
-            },
-            indent=0,
-            sort_keys=True,
-        ).encode("ascii")
-    )
-print("wrote", path, len(types), "types")
+if EXTRA:
+    wanted = set()
+    for plugin in EXTRA:
+        wanted.update(cmds.pluginInfo(plugin, query=True, dependNode=True) or [])
+    plugin_types = {}
+    for name, info in types.items():
+        if name in wanted:
+            plugin_types[name] = info
+    write_dump(os.path.join(out_dir, "maya%s_plugins.json" % version), plugin_types, {})
+elif GUI:
+    # Types of the plugins this script does not load stay out
+    others = set()
+    for plugin in cmds.pluginInfo(query=True, listPlugins=True) or []:
+        if plugin not in loaded and plugin + ".py" not in loaded:
+            others.update(cmds.pluginInfo(plugin, query=True, dependNode=True) or [])
+    with io.open(os.path.join(out_dir, "maya%s.json" % version), "rb") as f:
+        known = json.loads(f.read().decode("ascii"))["types"]
+    gui_types = {}
+    for name, info in types.items():
+        if name not in known and name not in others:
+            gui_types[name] = info
+    write_dump(os.path.join(out_dir, "maya%s_gui.json" % version), gui_types, {})
+else:
+    # Nodes every scene starts with; `.mb` select blocks name them without a type
+    cmds.file(new=True, force=True)
+    default_nodes = {n: cmds.nodeType(n) for n in cmds.ls()}
+    path = os.path.join(out_dir, "maya%s.json" % version)
+    write_dump(path, types, default_nodes)
 
-# Creation values, one JSON line per type, written as they come. Creating
-# some node types crashes Maya, so a run resumes after the last type started
-# and skips it. Run the script again until it prints "creation values done".
-creation_path = path[: -len(".json")] + "_creation.jsonl"
-started = set()
-if os.path.exists(creation_path):
-    with io.open(creation_path, encoding="ascii") as f:
-        for line in f:
-            started.add(json.loads(line)["type"])
-with io.open(creation_path, "ab") as f:
-    # Plugin types last, most start with a capital. Creating some of them
-    # leaves Maya unable to create other nodes, new scenes or not
-    for name in sorted(types, key=lambda n: (n[:1].isupper(), n)):
-        if types[name]["abstract"] or name in started:
-            continue
-        f.write(json.dumps({"type": name}).encode("ascii") + b"\n")
-        f.flush()
-        # A new scene per type, since some plugin nodes leave a scene where
-        # later nodes fail to be created
-        cmds.file(new=True, force=True)
-        try:
-            values = creation_values(name)
-        except (RuntimeError, TypeError) as e:  # types that create no plain node
-            values = {"": str(e)}
-        if "" in values:
-            entry = {"type": name, "error": values[""]}
-        else:
-            entry = {"type": name, "values": values}
-        if values:
-            f.write(json.dumps(entry, sort_keys=True).encode("ascii") + b"\n")
+    # Creation values, one JSON line per type, written as they come. Creating
+    # some node types crashes Maya, so a run resumes after the last type started
+    # and skips it. Run the script again until it prints "creation values done".
+    creation_path = path[: -len(".json")] + "_creation.jsonl"
+    started = set()
+    if os.path.exists(creation_path):
+        with io.open(creation_path, encoding="ascii") as f:
+            for line in f:
+                started.add(json.loads(line)["type"])
+    with io.open(creation_path, "ab") as f:
+        # Plugin types last, most start with a capital. Creating some of them
+        # leaves Maya unable to create other nodes, new scenes or not
+        for name in sorted(types, key=lambda n: (n[:1].isupper(), n)):
+            if types[name]["abstract"] or name in started:
+                continue
+            f.write(json.dumps({"type": name}).encode("ascii") + b"\n")
             f.flush()
-print("creation values done")
-maya.standalone.uninitialize()
+            # A new scene per type, since some plugin nodes leave a scene where
+            # later nodes fail to be created
+            cmds.file(new=True, force=True)
+            try:
+                values, flags = creation_values(name)
+            except (RuntimeError, TypeError) as e:  # types that create no plain node
+                values, flags = {"": str(e)}, {}
+            if "" in values:
+                entry = {"type": name, "error": values[""]}
+            else:
+                entry = {"type": name, "values": values}
+                if flags:
+                    entry["flags"] = flags
+            if values or flags:
+                f.write(json.dumps(entry, sort_keys=True).encode("ascii") + b"\n")
+                f.flush()
+    print("creation values done")
+if not GUI:
+    maya.standalone.uninitialize()
