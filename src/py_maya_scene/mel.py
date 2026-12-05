@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .binary.scene_chunks import float32, float32_or_infinity
+
 _ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r"}
 _UNESCAPES = {v[1]: k for k, v in _ESCAPES.items()}
 _LITERAL = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
@@ -57,4 +59,15 @@ def number_literal(value: float, boolean: bool = False) -> str:
     text = repr(float(value))
     if text.endswith(".0"):
         text = text[:-2]
+    return "0" if text == "-0" else text
+
+
+def float_literal(value: float) -> str:
+    """The shortest text that reads back as the same 32-bit float, `inf`
+    beyond its range as Maya stores it."""
+    single = float32_or_infinity(value)
+    for digits in range(6, 10):
+        text = f"{single:.{digits}g}"
+        if float32(float(text)) == single:
+            break
     return "0" if text == "-0" else text

@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..attribute_paths import parse_path, path_name
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import added_attribute_specs, attribute_specs
-from .attribute import Attribute, attribute_path, full_path, parse_path, path_name
+from .attribute import Attribute, attribute_path, full_path
 from .rename import rename_node
 
 if TYPE_CHECKING:
+    from ..attribute_paths import Component
     from ..resolvers.attribute_specs import AttributeSpec
     from ..storage.base import AttributeRecord, NodeRecord
-    from .attribute import Component
     from .scene import Scene
 
 
@@ -190,8 +191,9 @@ class Node:
         specs = self._specs()
         names: dict[str, None] = {}
         for record in self._record.attributes():
+            name = record.name
             try:
-                path = full_path(parse_path(record.name), specs)
+                path = full_path(parse_path(name), specs)
             except ValueError:  # a name no attribute can have
                 continue
             names[path_name(attribute_path(path, specs))] = None
@@ -205,8 +207,9 @@ class Node:
         if not self._paths_read:
             specs = self._specs()
             for record in self._record.attributes():
+                name = record.name
                 try:
-                    path = full_path(parse_path(record.name), specs)
+                    path = full_path(parse_path(name), specs)
                 except ValueError:  # a name no attribute can have
                     continue
                 self._paths_cache.setdefault(path[0][0], []).append((record, path))

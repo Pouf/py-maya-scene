@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import math
 import re
 import struct
 from pathlib import Path
@@ -9,8 +11,13 @@ from typing import Any
 import pytest
 
 import py_maya_scene
-from py_maya_scene.binary import Chunk
-from py_maya_scene.binary.scene_chunks import ReferenceEdit
+from py_maya_scene.binary import Chunk, GroupChunk, read_mb, walk, write_mb
+from py_maya_scene.binary import geometry as geo
+from py_maya_scene.binary.scene_chunks import (
+    ReferenceEdit,
+    join_attribute,
+    split_attribute,
+)
 from py_maya_scene.data.node_types import DEFAULT_NODES
 from py_maya_scene.metadata import ContentTable, path_crc
 from py_maya_scene.models import Dependency, Scene
@@ -317,6 +324,313 @@ def test_remap_paths(ext: str, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("ext", FORMATS)
+def test_text_the_file_cannot_hold(ext: str, tmp_path: Path) -> None:
+    """A NUL, an empty reference path, and characters the code page lacks
+    where the file keeps text in it are refused before anything is written."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"deps.{ext}")
+    before = scene._storage.to_bytes()
+    reference = scene.references[0]
+    texture = scene.node("unicodeTex").attr("ftn")
+    uv_set = scene.node("mySphereShape").attr("uvst[0].uvsn")
+    for bad in ("", "P:/a\x00b.ma", "P:/\u0100.ma"):
+        with pytest.raises(ValueError):
+            reference.path = bad
+    for bad in ("P:/a\x00b.png", "P:/\u0100.png"):
+        with pytest.raises(ValueError):
+            texture.value = bad
+    with pytest.raises(ValueError):
+        uv_set.value = "map\x001"
+    new_paths = iter(["P:/first.ma", "P:/a\x00b.png"])
+    with pytest.raises(ValueError):
+        scene.remap_paths(lambda p: next(new_paths, None))
+    assert scene._storage.to_bytes() == before
+    # `.mb` strings are UTF-8, `.ma` ones are in the code page
+    if ext == "ma":
+        with pytest.raises(ValueError):
+            uv_set.value = "map\u0100"
+        return
+    uv_set.value = "map\u0100"
+    _save(scene, tmp_path)
+    saved = py_maya_scene.parse(tmp_path / "out.mb")
+    assert saved.node("mySphereShape").attr("uvst[0].uvsn").value == "map\u0100"
+
+
+def _check_damaged(data: bytes, ext: str, node: str, name: str, tmp_path: Path) -> None:
+    """A damaged value is refused on read and on conversion, and the file
+    still saves back as it was."""
+    path = tmp_path / f"damaged.{ext}"
+    path.write_bytes(data)
+    scene = py_maya_scene.parse(path)
+    with pytest.raises(ValueError):
+        scene.node(node).attr(name).value  # noqa: B018
+    with pytest.raises(ValueError):
+        scene.convert("mb" if ext == "ma" else "ma")
+    assert scene._storage.to_bytes() == data
+
+
+@pytest.mark.parametrize(
+    "stem,node,name,old,new",
+    [
+        ("deps", "perspShape", "imn", b'".imn" -type "string" "persp";', b'".imn" -type "string";'),
+        ("deps", "hardwareRenderingGlobals", "otfva", b'"Int32Array" 22 0 1', b'"Int32Array" 22 1e999 1'),
+        ("deps", "perspShape", "imn", b'setAttr ".imn" -type "string" "persp";', b"setAttr -k on;"),
+        ("refedits", "eRN", "ed", b'"eRN" 29', b'"eRN" 99'),
+        ("deps", "hardwareRenderingGlobals", "otfna", b'"stringArray" 22 "NURBS', b'"stringArray" 23 "NURBS'),
+        ("deps", "hardwareRenderingGlobals", "otfva", b'"Int32Array" 22 0 1', b'"Int32Array" 23 0 1'),
+    ],
+)  # fmt: skip
+def test_damaged_ma_values(
+    stem: str, node: str, name: str, old: bytes, new: bytes, tmp_path: Path
+) -> None:
+    data = (SAMPLES / "maya2025" / f"{stem}.ma").read_bytes()
+    assert old in data
+    _check_damaged(data.replace(old, new), "ma", node, name, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "old,new,read",
+    [
+        (b'connectAttr "eRN.phl[1]" "localLoc.t";', b'connectAttr "eRN.phl[1]";', "connections"),
+        (b'connectAttr "eRN.phl[1]" "localLoc.t";', b'connectAttr "eRN.phl[1]" "localLoc.t" -l;', None),
+        (b'-sn "dss" -ln "defaultSurfaceShader" ', b"", None),
+        (b'requires maya "2025ff03";', b"requires maya;", "plugins"),
+        (b'createNode transform -s -n "persp";', b"createNode;", None),
+        (b'relationship "link" ":lightLinker1" ":initialShadingGroup.message" ":defaultLightSet.message";', b'relationship "link";', None),
+    ],
+)  # fmt: skip
+def test_damaged_ma_statements(
+    old: bytes, new: bytes, read: str | None, tmp_path: Path
+) -> None:
+    data = (SAMPLES / "maya2025" / "refedits.ma").read_bytes()
+    assert old in data
+    path = tmp_path / "damaged.ma"
+    path.write_bytes(data.replace(old, new))
+    scene = py_maya_scene.parse(path)
+    if read is not None:
+        with pytest.raises(ValueError):
+            getattr(scene, read)
+    with pytest.raises(ValueError):
+        scene.convert("mb")
+
+
+@pytest.mark.parametrize(
+    "node,name,tag,kept",
+    [
+        # No flag byte after the name
+        ("perspShape", "imn", b"STR ", 0),
+        # No count in a string array
+        ("hardwareRenderingGlobals", "otfna", b"STR#", 1),
+        # An integer array cut inside a number
+        ("hardwareRenderingGlobals", "otfva", b"I32#", 4),
+    ],
+)
+def test_damaged_mb_values(
+    node: str, name: str, tag: bytes, kept: int, tmp_path: Path
+) -> None:
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.mb")
+    prefix = name.encode() + b"\x00"
+    found = False
+    for _, chunk in walk(scene._storage._root):
+        if (
+            isinstance(chunk, Chunk)
+            and chunk.tag == tag
+            and chunk.data.startswith(prefix)
+        ):
+            chunk.data = chunk.data[: len(prefix) + kept]
+            found = True
+    assert found
+    _check_damaged(scene._storage.to_bytes(), "mb", node, name, tmp_path)
+
+
+@pytest.mark.parametrize("cut", ["minimum", "flags"])
+def test_damaged_added_attribute(cut: str, tmp_path: Path) -> None:
+    """An addAttr record cut inside its minimum or its flags is refused when read."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "names.mb")
+    found = False
+    for _, chunk in walk(scene._storage._root):
+        if isinstance(chunk, Chunk) and chunk.tag == b"ATTR":
+            if b"targetW0\x00w0\x00" in chunk.data:
+                # The names, the u32 after them, then 3 bytes of the minimum
+                end = chunk.data.index(b"w0\x00") + 3 + 4 + 3
+                chunk.data = chunk.data[: end if cut == "minimum" else 6]
+                found = True
+    assert found
+    data = scene._storage.to_bytes()
+    _check_damaged(data, "mb", "grpA_parentConstraint1", "w0", tmp_path)
+
+
+@pytest.mark.parametrize(
+    "damage", ["curve dimension 0", "lattice cut", "odd edges", "short UV ids"]
+)
+def test_damaged_mb_conversion(damage: str, tmp_path: Path) -> None:
+    """Damaged geometry values of a `.mb` are refused on conversion."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "geometry.mb")
+    tag = {"curve dimension 0": b"NRBC", "lattice cut": b"LATT"}.get(damage, b"MESH")
+    found = False
+    for _, chunk in walk(scene._storage._root):
+        if not isinstance(chunk, Chunk) or chunk.tag != tag:
+            continue
+        name, flag, raw = split_attribute(chunk.data)
+        if damage == "curve dimension 0":
+            # The dimension word, after the degree, spans, form and rational byte
+            raw = raw[:13] + bytes(4) + raw[17:]
+        elif damage == "lattice cut":
+            raw = raw[:-3]
+        else:
+            mesh = geo.decode_mesh(raw)
+            if damage == "odd edges":
+                mesh = mesh._replace(edges=mesh.edges[:-1])
+            elif mesh.uv_sets and mesh.uv_sets[0][2]:
+                uv_name, uvs, ids = mesh.uv_sets[0]
+                mesh = mesh._replace(uv_sets=[(uv_name, uvs, ids[:-1])])
+            else:
+                continue
+            raw = geo.encode_mesh(mesh)
+        chunk.data = join_attribute(name, flag, raw)
+        found = True
+    assert found
+    path = tmp_path / "damaged.mb"
+    path.write_bytes(scene._storage.to_bytes())
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).convert("ma")
+
+
+def test_damaged_plugin_refused(tmp_path: Path) -> None:
+    """A plugin record cut inside a node type id is refused at parse."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.mb")
+    found = False
+    for _, chunk in walk(scene._storage._root):
+        if isinstance(chunk, Chunk) and chunk.tag == b"PLUG":
+            if chunk.data.startswith(b"gpuCache\x00"):
+                chunk.data = chunk.data[:-2]
+                found = True
+    assert found
+    path = tmp_path / "damaged.mb"
+    path.write_bytes(scene._storage.to_bytes())
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path)
+
+
+def _infinite_td() -> bytes:
+    """geometry.mb with an infinity in the lattice's whole number `td`."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "geometry.mb")
+    found = False
+    for _, chunk in walk(scene._storage._root):
+        if isinstance(chunk, Chunk) and chunk.tag == b"DBLE":
+            name, flag, _ = split_attribute(chunk.data)
+            if name == "td":
+                chunk.data = join_attribute(name, flag, struct.pack(">d", math.inf))
+                found = True
+    assert found
+    return scene._storage.to_bytes()
+
+
+def test_infinite_whole_number_is_refused(tmp_path: Path) -> None:
+    """An infinity in the double of a whole number attribute is refused."""
+    _check_damaged(_infinite_td(), "mb", "cageLatticeShape", "td", tmp_path)
+
+
+def test_damaged_number_written_over(tmp_path: Path) -> None:
+    """A value set over a damaged number replaces it."""
+    path = tmp_path / "damaged.mb"
+    path.write_bytes(_infinite_td())
+    scene = py_maya_scene.parse(path)
+    scene.node("cageLatticeShape").attr("td").value = 3
+    _save(scene, tmp_path)
+    saved = py_maya_scene.parse(tmp_path / "out.mb")
+    assert saved.node("cageLatticeShape").attr("td").value == 3
+
+
+@pytest.mark.parametrize(
+    "damage", ["no header", "empty reference", "cut reference", "empty node"]
+)
+def test_damaged_groups_refused(damage: str, tmp_path: Path) -> None:
+    """A file with no header group, a reference or node group holding nothing,
+    or a reference payload cut short."""
+    stem = "refs" if "reference" in damage else "geometry"
+    root = read_mb((SAMPLES / "maya2025" / f"{stem}.mb").read_bytes())
+    groups = [g for g in root.chunks if isinstance(g, GroupChunk)]
+    if damage == "no header":
+        root.chunks = [g for g in groups if g.form_type != b"HEAD"]
+    elif damage == "empty reference":
+        next(g for g in groups if g.form_type == b"FREF").chunks = []
+    elif damage == "cut reference":
+        chunk = next(g for g in groups if g.form_type == b"FREF").chunks[0]
+        assert isinstance(chunk, Chunk)
+        chunk.data = chunk.data[:-1]
+    else:
+        next(g for g in groups if g.chunks and g.chunks[0].tag == b"CREA").chunks = []
+    buffer = io.BytesIO()
+    write_mb(buffer, root)
+    path = tmp_path / "damaged.mb"
+    path.write_bytes(buffer.getvalue())
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path)
+
+
+@pytest.mark.parametrize(
+    "stem,old,new",
+    [
+        ("geometry", b'setAttr -s 6 ".gtag";', b'setAttr -s -6 ".gtag";'),
+        ("geometry", b'"nurbsCurve" \n\t\t3 1 0', b'"nurbsCurve" \n\t\t-3 1 0'),
+        ("geometry", b'"nurbsSurface" \n\t\t3 3 0 0', b'"nurbsSurface" \n\t\t99 3 0 0'),
+        ("geometry", b'"lattice" 2 3 2 12 -0.5', b'"lattice" 2 3 2 13 -0.5'),
+        ("geometry", b"mu 0 4 0 1 3 2", b"mu 0 3 0 1 3"),
+        ("geometry", b'".r" -type "double3" -90 0 0 ;', b'".r" -type "double3" -90 0 ;'),
+        ("geometry", b'".ed[0:11]"  0 1 0', b'".ed[0:11]"  0 1.5 0'),
+        ("geometry", b'1 "f[2]"', b'1 "f[-2]"'),
+        ("geometry", b'"lattice" 2 3 2 12', b'"lattice" 70000 3 2 12'),
+        ("deps", b'"short2" 6 -7', b'"short2" 70000 -7'),
+        ("deps", b'file -rdi 1 -ns "child"', b'file -rdi -1 -ns "child"'),
+        ("names", b'addAttr -dcb 0 -ci true -k true -sn "w0"', b'addAttr -dcb 5 -ci true -k true -sn "w0"'),
+    ],
+)  # fmt: skip
+def test_damaged_ma_conversion(
+    stem: str, old: bytes, new: bytes, tmp_path: Path
+) -> None:
+    """Numbers a `.mb` word cannot hold and counts that disagree with their
+    words are refused on conversion."""
+    data = (SAMPLES / "maya2025" / f"{stem}.ma").read_bytes()
+    assert old in data
+    path = tmp_path / "damaged.ma"
+    path.write_bytes(data.replace(old, new, 1))
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).convert("mb")
+
+
+def test_damaged_files_refused(tmp_path: Path) -> None:
+    """An unknown code set, a file info with no value, no version, and a
+    curve cut short on conversion."""
+    data = (SAMPLES / "maya2025" / "geometry.ma").read_bytes()
+    path = tmp_path / "damaged.ma"
+    # Unknown, not for text, not keeping ASCII
+    for codeset in (b"\\", b"base64", b"utf_16"):
+        path.write_bytes(data.replace(b"//Codeset: 1252", b"//Codeset: " + codeset))
+        with pytest.raises(ValueError):
+            py_maya_scene.parse(path)
+    path.write_bytes(
+        data.replace(b'fileInfo "product" "Maya 2025";', b'fileInfo "product";')
+    )
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).file_info  # noqa: B018
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "geometry.mb")
+    header = scene._storage._header
+    header.chunks = [c for c in header.chunks if c.tag != b"VERS"]
+    path = tmp_path / "damaged.mb"
+    path.write_bytes(scene._storage.to_bytes())
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).version  # noqa: B018
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "geometry.mb")
+    for _, chunk in walk(scene._storage._root):
+        if isinstance(chunk, Chunk) and chunk.tag == b"NRBC":
+            chunk.data = chunk.data[: chunk.data.index(b"\x00") + 2 + 12]
+    path = tmp_path / "damaged.mb"
+    path.write_bytes(scene._storage.to_bytes())
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).convert("ma")
+
+
+@pytest.mark.parametrize("ext", FORMATS)
 def test_reference_path_keeps_both_statements_in_step(ext: str, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"refs.{ext}")
     a_ref = next(r for r in scene.references if r.node == "aRN")
@@ -394,6 +708,8 @@ LONG_FLAGS = (
     b'\taddAttr -cachedInternally true -usedAsFilename -shortName "sc" -longName "sidecar"'
     b' -dataType "string";\r\n'
     b'\tsetAttr ".sc" -type "string" "C:/a/sidecar.json";\r\n'
+    b'\taddAttr -shortName "nt" -longName "notes" -dataType "string";\r\n'
+    b'\tsetAttr -type "string" ".nt" "first note";\r\n'
     b'createNode transform -name "geo" -parent "ALL";\r\n'
     b'createNode mesh -name "geoShape" -parent "geo";\r\n'
     b'createNode transform -name "other";\r\n'
@@ -418,6 +734,9 @@ def test_long_flags(tmp_path: Path) -> None:
     ]
     assert scene.node("ALL").uuid == "11111111-2222-3333-4444-555555555555"
     assert scene.node("ALL").attr("sidecar").value == "C:/a/sidecar.json"
+    # A script may state the type before the attribute
+    assert [a.name for a in scene.node("ALL").attributes] == ["sc", "nt"]
+    assert scene.node("ALL").attr("notes").value == "first note"
     assert [d.path for d in scene.dependencies() if d.kind == "attribute"] == [
         "C:/a/sidecar.json"
     ]

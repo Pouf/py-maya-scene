@@ -6,9 +6,9 @@ import re
 from functools import partial
 from typing import TYPE_CHECKING, List, Union
 
+from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import ReferenceEdits
 from ..mel import string_setattr_arguments, string_setattr_value
-from .attribute import leaf_name
 
 if TYPE_CHECKING:
     from typing import Callable
@@ -51,6 +51,12 @@ _CONNECTION_PLUGS: dict[int, tuple[int, ...]] = {
 StringValue = Union[str, List[str], ReferenceEdits]
 
 
+def check_name(name: object) -> None:
+    """Refuse a name Maya would not give a node."""
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        raise ValueError(f"invalid node name: {name!r}")
+
+
 def rename_node(
     scene: Scene,
     node: Node,
@@ -78,8 +84,7 @@ def rename_node(
             and child.path.rsplit("|", 1)[0] == node.path
         ]
     for target, name in plan:
-        if not isinstance(name, str) or not NAME.fullmatch(name):
-            raise ValueError(f"invalid node name: {name!r}")
+        check_name(name)
         if name != target.name:
             _check_free(scene._names(), target, name)
     scene._before_edit()

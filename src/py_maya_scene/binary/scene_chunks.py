@@ -8,12 +8,28 @@ byte sequence survives a decode/encode cycle. Layouts are documented in
 
 from __future__ import annotations
 
+import math
 import struct
-from typing import Callable, Iterator, List, NamedTuple, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Iterator,
+    List,
+    NamedTuple,
+    Sequence,
+    Tuple,
+    Union,
+)
+
+from .iff import extent
+
+if TYPE_CHECKING:
+    from .iff import AnyChunk
 
 UUID_SIZE = 16
 _U32 = struct.Struct(">I")
 _DOUBLE = struct.Struct(">d")
+_FLOAT = struct.Struct(">f")
 _U64 = struct.Struct(">Q")
 _I64 = struct.Struct(">q")
 _UUID_WORDS = struct.Struct("<4I")
@@ -24,8 +40,23 @@ _UUID_WORDS = struct.Struct("<4I")
 # second byte holds segment scale compensate in bit 0
 _XFORM = struct.Struct(">3d3dI4x3d3d3d3d3d3d4d4d3d4dBB6x")
 XFORM_SIZE = _XFORM.size
-# A u32 count comes before the value
+# Bits of an attribute chunk's flag byte, measured against `setAttr -l`, `-av`,
+# `-k` and `-cb`. A u32 count comes before a value with SIZE_FLAG. Maya sets
+# FLAG_BYTE on nearly every chunk, its meaning unknown
+LOCKED_BIT = 0x01
+ALTERED_BIT = 0x02
+KEYABLE_BIT = 0x04
 SIZE_FLAG = 0x08
+CHANNEL_BOX_BIT = 0x10
+FLAG_BYTE = 0x20
+# `CREA` flag bits. DAG and transform checked on 48k nodes against the type
+# hierarchy, fixtures and production files
+CREA_SHARED = 0x01
+CREA_DAG = 0x04
+CREA_TRANSFORM = 0x08
+CREA_LOCKED = 0x10
+CREA_LOCKED_UNPUBLISHED = 0x40
+CREA_NO_PARENT = 0x80
 
 
 def decode_text(raw: bytes) -> str:
@@ -66,9 +97,20 @@ def format_uuid(raw: bytes) -> str:
     )
 
 
+def parse_uuid(text: str) -> bytes:
+    """The 16 bytes of a UUID in Maya's text form, the inverse of `format_uuid`."""
+    digits = text.replace("-", "")
+    if len(digits) != 32:
+        raise ValueError(f"not a node UUID {text!r}")
+    words = [int(digits[i : i + 8], 16) for i in range(0, 32, 8)]
+    return _UUID_WORDS.pack(*words)
+
+
 def split_attribute(data: bytes) -> tuple[str, int, bytes]:
     """Split an attribute chunk into its name, flag byte and value bytes."""
     nul = data.index(b"\x00")
+    if nul + 1 == len(data):
+        raise ValueError(f"attribute with no flag byte {data!r}")
     return decode_text(data[:nul]), data[nul + 1], data[nul + 2 :]
 
 
@@ -97,7 +139,49 @@ NUMBER_CODES = {
     b"LNG3": "i",
     b"SRT2": "h",
     b"SRT3": "h",
+    b"RRGB": "f",
+    b"SRGB": "f",
 }
+# Numeric compounds, as specs and `setAttr -type` name them > value tag
+COMPOUND_TAGS = {
+    "double2": b"DBL2",
+    "double3": b"DBL3",
+    "double4": b"DBL4",
+    "float2": b"FLT2",
+    "float3": b"FLT3",
+    "long2": b"LNG2",
+    "long3": b"LNG3",
+    "short2": b"SRT2",
+    "short3": b"SRT3",
+    "reflectanceRGB": b"RRGB",
+    "spectrumRGB": b"SRGB",
+}
+
+
+def is_data_tag(tag: bytes) -> bool:
+    """Whether an attribute chunk of `tag` holds a data value (string,
+    matrix, array...), not numbers or flags only."""
+    return tag != b"FLGS" and tag not in NUMBER_CODES
+
+
+def is_size_record(tag: bytes, flags: int, value: bytes) -> bool:
+    """Whether an attribute chunk only gives the size of a multi, a u32."""
+    return bool(flags & SIZE_FLAG) and tag in (b"FLGS", b"CMPD") and len(value) == 4
+
+
+def flag_byte(
+    locked: bool | None, keyable: bool | None, channel_box: bool | None
+) -> int:
+    """The flag byte of a new attribute chunk with these states set."""
+    byte = FLAG_BYTE
+    for bit, state in (
+        (LOCKED_BIT, locked),
+        (KEYABLE_BIT, keyable),
+        (CHANNEL_BOX_BIT, channel_box),
+    ):
+        if state:
+            byte |= bit
+    return byte
 
 
 def is_ticks(bits: int) -> bool:
@@ -120,18 +204,23 @@ def decode_numbers(
         return None
     start = 4 if flags & SIZE_FLAG else 0
     width = struct.calcsize(code)
+    count = (len(value) - start) // width
+    if code != "d":
+        # Only doubles can hold times
+        unpacked = struct.unpack_from(f">{count}{code}", value, start)
+        found = [kinds[p % len(kinds)] if kinds else None for p in range(count)]
+        return [float(v) for v in unpacked], found
     numbers: list[float] = []
-    found: list[str | None] = []
-    for position in range((len(value) - start) // width):
+    found = []
+    for position in range(count):
         at = start + position * width
         kind = kinds[position % len(kinds)] if kinds else None
-        if code == "d":
-            (bits,) = _U64.unpack_from(value, at)
-            if kind == "time" or (kind is None and is_ticks(bits)):
-                numbers.append(float(_I64.unpack_from(value, at)[0]))
-                found.append("time")
-                continue
-        numbers.append(float(struct.unpack_from(">" + code, value, at)[0]))
+        (bits,) = _U64.unpack_from(value, at)
+        if kind == "time" or (kind is None and is_ticks(bits)):
+            numbers.append(float(_I64.unpack_from(value, at)[0]))
+            found.append("time")
+            continue
+        numbers.append(float(_DOUBLE.unpack_from(value, at)[0]))
         found.append(kind)
     return numbers, found
 
@@ -143,18 +232,58 @@ def number_offset(tag: bytes, flags: int, position: int) -> int:
 
 
 def encode_number(tag: bytes, kind: str | None, number: float) -> bytes:
-    """One number of a number value, a time as int64 ticks."""
+    """One number of a number value, a time as int64 ticks. `ValueError` for
+    a number the value cannot hold."""
     code = NUMBER_CODES[tag]
-    if code == "d" and kind == "time":
-        return _I64.pack(round(number))
+    try:
+        if code == "d" and kind == "time":
+            return _I64.pack(round(number))
+        if code in ("i", "h"):
+            return struct.pack(">" + code, round(number))
+        return struct.pack(">" + code, number)
+    except (struct.error, OverflowError) as error:
+        raise ValueError(f"{number} out of range for {tag.decode()}") from error
+
+
+def pack_numbers(code: str, numbers: Sequence[float]) -> bytes:
+    """`numbers` packed big-endian with the struct `code`. `ValueError` for a
+    number the code cannot hold."""
+    try:
+        return struct.pack(f">{len(numbers)}{code}", *numbers)
+    except (struct.error, OverflowError) as error:
+        raise ValueError(f"number out of range for struct code {code}") from error
+
+
+def encode_numbers(
+    tag: bytes, numbers: Sequence[float], kinds: Sequence[str | None]
+) -> bytes:
+    """A number value, `kinds` giving the kind of each number of an element in turn."""
+    code = NUMBER_CODES[tag]
+    if code == "d" and "time" in kinds:
+        parts = []
+        for position, number in enumerate(numbers):
+            kind = kinds[position % len(kinds)]
+            parts.append(encode_number(tag, kind, number))
+        return b"".join(parts)
     if code in ("i", "h"):
-        return struct.pack(">" + code, round(number))
-    return struct.pack(">" + code, number)
+        try:
+            numbers = [round(n) for n in numbers]
+        except OverflowError as error:
+            raise ValueError(f"infinite number in a {tag.decode()} value") from error
+    return pack_numbers(code, numbers)
 
 
 def float32(number: float) -> float:
     """`number` rounded to the nearest 32-bit float."""
-    return float(struct.unpack(">f", struct.pack(">f", number))[0])
+    return float(_FLOAT.unpack(_FLOAT.pack(number))[0])
+
+
+def float32_or_infinity(number: float) -> float:
+    """`number` rounded to a 32-bit float, infinite beyond its range as Maya stores it."""
+    try:
+        return float32(number)
+    except OverflowError:
+        return math.copysign(math.inf, number)
 
 
 class Xform(NamedTuple):
@@ -176,9 +305,22 @@ class Xform(NamedTuple):
     segment_scale_compensate: bool
 
 
+def xform_numbers(xform: Xform) -> list[float]:
+    """The numbers `.ma` writes after `"xform"`, segment scale compensate
+    aside, the inverse of `xform_from_numbers`."""
+    x = xform
+    numbers: list[float] = [*x.scale, *x.rotate, x.rotate_order, *x.translate]
+    numbers += [*x.shear, *x.scale_pivot, *x.scale_pivot_translate]
+    numbers += [*x.rotate_pivot, *x.rotate_pivot_translate]
+    numbers += [*x.rotate_axis, *x.joint_orient, *x.inverse_scale]
+    return numbers
+
+
 def xform_from_numbers(numbers: Sequence[float]) -> Xform:
     """An `xform` from the 37 numbers `.ma` writes after `"xform"`."""
     n = [float(v) for v in numbers]
+    if n[6] not in range(len(_ROTATE_ORDERS)):
+        raise ValueError(f"xform rotate order {n[6]}")
     return Xform(
         tuple(n[0:3]),
         tuple(n[3:6]),
@@ -197,6 +339,30 @@ def xform_from_numbers(numbers: Sequence[float]) -> Xform:
 
 
 DataValue = Union[List[float], List[Tuple[float, ...]], Xform]
+# Axes of each rotate order, the first one applied first
+_ROTATE_ORDERS = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
+
+
+def rotation_quaternion(xform: Xform) -> tuple[float, float, float, float]:
+    """The rotation of an `xform` as a quaternion (x, y, z, w), which `.mb`
+    stores after the inverse scale and `.ma` leaves out."""
+    x, y, z, w = 0.0, 0.0, 0.0, 1.0
+    for axis in _ROTATE_ORDERS[xform.rotate_order]:
+        angle = xform.rotate["xyz".index(axis)] / 2
+        s, c = math.sin(angle), math.cos(angle)
+        a = (
+            s if axis == "x" else 0.0,
+            s if axis == "y" else 0.0,
+            s if axis == "z" else 0.0,
+        )
+        # This axis's rotation applied after the ones so far
+        x, y, z, w = (
+            c * x + a[0] * w + a[1] * z - a[2] * y,
+            c * y + a[1] * w + a[2] * x - a[0] * z,
+            c * z + a[2] * w + a[0] * y - a[1] * x,
+            c * w - a[0] * x - a[1] * y - a[2] * z,
+        )
+    return x, y, z, w
 
 
 def group_numbers(numbers: Sequence[float], size: int) -> list[tuple[float, ...]]:
@@ -212,6 +378,8 @@ def decode_data(tag: bytes, value: bytes) -> DataValue | None:
     point, `VEC#` with 3 per vector and `MATR` with 16 doubles or an `xform`.
     None for other tags. Arrays have no count, the value size gives it."""
     if tag == b"I32#":
+        if len(value) % 4:
+            raise ValueError(f"unexpected I32# size {len(value)}")
         return [float(v) for v in struct.unpack(f">{len(value) // 4}i", value)]
     if tag not in (b"DBL#", b"PNT#", b"VEC#", b"MATR"):
         return None
@@ -222,12 +390,153 @@ def decode_data(tag: bytes, value: bytes) -> DataValue | None:
             scale_pivot=tuple(-v for v in xform.scale_pivot),
             rotate_pivot=tuple(-v for v in xform.rotate_pivot),
         )
+    if len(value) % 8:
+        raise ValueError(f"unexpected {tag.decode()} size {len(value)}")
     doubles = [float(v) for v in struct.unpack(f">{len(value) // 8}d", value)]
     if tag == b"PNT#":
         return group_numbers(doubles, 4)
     if tag == b"VEC#":
         return group_numbers(doubles, 3)
     return doubles
+
+
+def encode_data(tag: bytes, value: DataValue) -> bytes:
+    """The inverse of `decode_data`, `FLT#` included."""
+    if isinstance(value, Xform):
+        x = value
+        words: list[float] = [*x.scale, *x.rotate, x.rotate_order, *x.translate]
+        words += list(x.shear) + [-v for v in x.scale_pivot]
+        words += list(x.scale_pivot_translate) + [-v for v in x.rotate_pivot]
+        words += [*x.rotate_pivot_translate, *x.rotate_axis, *x.joint_orient]
+        words += list(x.inverse_scale) + list(rotation_quaternion(x))
+        # A byte whose meaning is not known, 1 in nearly every file, then
+        # segment scale compensate
+        words += [1, int(x.segment_scale_compensate)]
+        return _XFORM.pack(*words)
+    numbers: list[float] = []
+    for item in value:
+        if isinstance(item, tuple):
+            numbers.extend(item)
+        else:
+            numbers.append(item)
+    code = {b"I32#": "i", b"FLT#": "f"}.get(tag, "d")
+    if code == "i":
+        try:
+            numbers = [round(n) for n in numbers]
+        except OverflowError as error:
+            raise ValueError("infinite number in an Int32Array") from error
+    return pack_numbers(code, numbers)
+
+
+def decode_floats(value: bytes) -> list[float]:
+    """`FLT#` value, 32-bit floats with no count."""
+    if len(value) % 4:
+        raise ValueError(f"unexpected FLT# size {len(value)}")
+    return [float(v) for v in struct.unpack(f">{len(value) // 4}f", value)]
+
+
+# Component list tags > component name and its number of indices
+COMPONENT_TAGS = {
+    b"CMDV": ("vtx", 1),
+    b"CMDE": ("e", 1),
+    b"CMDF": ("f", 1),
+    b"CMDM": ("map", 1),
+    b"MVFC": ("vtxFace", 2),
+    b"CCCV": ("cv", 1),
+    b"CCEP": ("ep", 1),
+    b"CSCV": ("cv", 2),
+    b"CSFC": ("sf", 2),
+    b"CLAT": ("pt", 3),
+}
+_COMPONENT_NAMES = {names: tag for tag, names in COMPONENT_TAGS.items()}
+# An index range start that stands for every index (`*`)
+_ALL = 0xFFFFFFFF
+
+
+def read_components(cursor: Cursor) -> list[tuple[bytes, list[int]]]:
+    """A component list, per entry its tag and the start and end index of
+    each dimension of each range. A u32 entry count, per entry a component
+    tag, a u32 range count, then the indices."""
+    entries = []
+    for _ in range(cursor.u32()):
+        tag = cursor.take(4)
+        if tag not in COMPONENT_TAGS:
+            raise ValueError(f"unknown component tag {tag!r}")
+        count = 2 * COMPONENT_TAGS[tag][1] * cursor.u32()
+        entries.append((tag, cursor.array("I", count)))
+    return entries
+
+
+def decode_components(value: bytes) -> list[str]:
+    """`CMP#` value as `.ma` writes it, one string per range (`vtx[0:3]`)."""
+    cursor = Cursor(value)
+    texts = []
+    for tag, indices in read_components(cursor):
+        name, dimensions = COMPONENT_TAGS[tag]
+        for first in range(0, len(indices), 2 * dimensions):
+            text = name
+            for position in range(first, first + 2 * dimensions, 2):
+                start, end = indices[position], indices[position + 1]
+                if start == _ALL:
+                    text += "[*]"
+                elif start == end:
+                    text += f"[{start}]"
+                else:
+                    text += f"[{start}:{end}]"
+            texts.append(text)
+    if cursor.pos != len(value):
+        raise ValueError(f"unexpected bytes after a component list {value!r}")
+    return texts
+
+
+def encode_components(texts: list[str]) -> bytes:
+    """A `CMP#` value from `.ma` strings, ranges of one component in a row
+    grouped in one entry. A `*` keeps an end index of 0, which Maya ignores."""
+    entries: list[tuple[bytes, list[bytes]]] = []
+    for text in texts:
+        name, bracket, rest = text.partition("[")
+        indices = rest[:-1].split("][") if bracket else []
+        tag = _COMPONENT_NAMES.get((name, len(indices)))
+        if tag is None or not rest.endswith("]"):
+            raise ValueError(f"unknown component {text!r}")
+        words = []
+        for index in indices:
+            if index == "*":
+                words += [_ALL, 0]
+            else:
+                start, _, end = index.partition(":")
+                words += [int(start), int(end or start)]
+        if not entries or entries[-1][0] != tag:
+            entries.append((tag, []))
+        entries[-1][1].append(pack_numbers("I", words))
+    parts = [_U32.pack(len(entries))]
+    for tag, ranges in entries:
+        parts += [tag, _U32.pack(len(ranges))] + ranges
+    return b"".join(parts)
+
+
+def decode_sparse(value: bytes) -> list[list[tuple[int, float]]]:
+    """A `DBLE` value over a range of elements whose child multi is sparse
+    (`wl[0:13].w`). Per element a u32 count, then that many u32 index and
+    double pairs."""
+    cursor = Cursor(value)
+    elements = []
+    while cursor.pos < len(value):
+        pairs = []
+        for _ in range(cursor.u32()):
+            index = cursor.u32()
+            pairs.append((index, cursor.double()))
+        elements.append(pairs)
+    return elements
+
+
+def encode_sparse(elements: list[list[tuple[int, float]]]) -> bytes:
+    parts = []
+    for pairs in elements:
+        parts.append(_U32.pack(len(pairs)))
+        for index, number in pairs:
+            parts += [encode_u32(index), _DOUBLE.pack(number)]
+    return b"".join(parts)
 
 
 def decode_string(value: bytes) -> str:
@@ -243,6 +552,8 @@ def encode_string(text: str) -> bytes:
 
 def decode_string_array(value: bytes) -> list[str]:
     """`STR#` value: a u32 count, then that many NUL-terminated strings."""
+    if len(value) < 4:
+        raise ValueError(f"unexpected string array layout: {value!r}")
     (count,) = _U32.unpack_from(value)
     strings = value[4:].split(b"\x00")
     if len(strings) != count + 1 or strings[-1]:
@@ -273,34 +584,39 @@ class AddedAttribute(NamedTuple):
     default: float | None = None
 
 
-# Value kind by `ATTR` type code, and by value tag for `aTYP` (`addAttr -dt`)
-ADDED_ATTRIBUTE_KINDS = {
-    b"aBOL": "bool",
-    b"aBYT": "byte",
-    b"aCHR": "char",
-    b"aSI1": "short",
-    b"aLI1": "long",
-    b"aFLT": "float",
-    b"aDBL": "double",
-    b"aAGL": "angle",
-    b"aLNR": "linear",
-    b"aTIM": "time",
-    b"aENM": "enum",
-    b"aMSG": "message",
-    b"aMTX": "matrix",
-    b"aFMX": "fltMatrix",
-    b"aFL2": "float2",
-    b"aDB2": "double2",
-    b"aLI2": "long2",
-    b"aSI2": "short2",
-    b"aFL3": "float3",
-    b"aDB3": "double3",
-    b"aLI3": "long3",
-    b"aSI3": "short3",
-    b"aDB4": "double4",
-    b"aCPD": "compound",
+# `ATTR` type code > `addAttr -at` name and the value kind specs give it
+ADDED_TYPES = {
+    b"aBOL": ("bool", "bool"),
+    b"aBYT": ("byte", "byte"),
+    b"aCHR": ("char", "char"),
+    b"aSI1": ("short", "short"),
+    b"aLI1": ("long", "long"),
+    b"aFLT": ("float", "float"),
+    b"aDBL": ("double", "double"),
+    b"aAGL": ("doubleAngle", "angle"),
+    b"aLNR": ("doubleLinear", "linear"),
+    b"aAGF": ("floatAngle", "fangle"),
+    b"aLNF": ("floatLinear", "flinear"),
+    b"aTIM": ("time", "time"),
+    b"aENM": ("enum", "enum"),
+    b"aMSG": ("message", "message"),
+    b"aMTX": ("matrix", "matrix"),
+    b"aFMX": ("fltMatrix", "fltMatrix"),
+    b"aFL2": ("float2", "float2"),
+    b"aDB2": ("double2", "double2"),
+    b"aLI2": ("long2", "long2"),
+    b"aSI2": ("short2", "short2"),
+    b"aFL3": ("float3", "float3"),
+    b"aDB3": ("double3", "double3"),
+    b"aLI3": ("long3", "long3"),
+    b"aSI3": ("short3", "short3"),
+    b"aDB4": ("double4", "double4"),
+    b"aRTC": ("reflectance", "float3"),
+    b"aSPM": ("spectrum", "float3"),
+    b"aCPD": ("compound", "compound"),
 }
-ADDED_DATA_KINDS = {
+# Value tag > `addAttr -dt` and `setAttr -type` name
+DATA_TYPES = {
     b"STR ": "string",
     b"STR#": "stringArray",
     b"MATR": "matrix",
@@ -313,144 +629,237 @@ ADDED_DATA_KINDS = {
     b"NRBS": "nurbsSurface",
     b"CMP#": "componentList",
     b"ATAL": "attributeAlias",
+    b"FLT#": "floatArray",
+    b"LATT": "lattice",
+    **{tag: name for name, tag in COMPOUND_TAGS.items()},
+    b"I64#": "Int64Array",
+    b"MAT#": "matrixArray",
 }
+# `-dt` names that specs use as kinds. Specs give every other typed attribute
+# the kind `data`
+DATA_KINDS = frozenset(
+    (
+        "string stringArray matrix doubleArray Int32Array pointArray vectorArray "
+        "mesh nurbsCurve nurbsSurface componentList attributeAlias"
+    ).split()
+)
+
+# `ATTR` flag bits, by byte. Byte 1 bits 0x40 and 0x80 hold the disconnect
+# behaviour, both for 2 (the default), 0x80 alone for 0, 0x40 alone for 1
+USED_AS_PROXY = (0, 0x01)
+USED_AS_FILENAME = (1, 0x01)
+CATEGORIES = (1, 0x02)
+READABLE = (1, 0x08)
+WRITABLE = (1, 0x10)
+STORABLE = (1, 0x20)
+INDEX_MATTERS_OFF = (2, 0x01)
+ENUM_NAMES = (2, 0x02)
+USED_AS_COLOR = (2, 0x04)
+SOFT_MINIMUM = (2, 0x08)
+SOFT_MAXIMUM = (2, 0x10)
+HIDDEN = (2, 0x20)
+KEYABLE = (2, 0x40)
+NICE_NAME = (2, 0x80)
+MULTI = (3, 0x01)
+MINIMUM = (3, 0x02)
+MAXIMUM = (3, 0x04)
+DEFAULT = (3, 0x08)
+COMPOUND = (3, 0x10)
+PARENT = (3, 0x20)
+CACHED_INTERNALLY = (3, 0x40)
+INTERNAL_SET = (3, 0x80)
+DISCONNECT_BITS = {2: 0xC0, 0: 0x80, 1: 0x40}
+
+
+class Attr(NamedTuple):
+    """`ATTR`, one `addAttr` with every field the chunk holds.
+
+    `blocks` are the type blocks as stored after the child count. Numbers
+    are in internal units. `extra` is a u32 after the names, 0 so far.
+    """
+
+    code: bytes
+    flags: bytes
+    children: int
+    blocks: bytes
+    long_name: str
+    short_name: str
+    nice_name: str | None = None
+    enum_names: str | None = None
+    parent: str | None = None
+    extra: int = 0
+    minimum: float | None = None
+    maximum: float | None = None
+    soft_minimum: float | None = None
+    soft_maximum: float | None = None
+    categories: tuple[str, ...] = ()
+    default: float | None = None
+
+    def has(self, flag: tuple[int, int]) -> bool:
+        return bool(self.flags[flag[0]] & flag[1])
+
+    @property
+    def disconnect_behaviour(self) -> int:
+        bits = self.flags[1] & 0xC0
+        for value, expected in DISCONNECT_BITS.items():
+            if bits == expected:
+                return value
+        raise ValueError(f"unknown disconnect behaviour bits in {self.long_name}")
+
+
+def attr_blocks_size(data: bytes) -> int:
+    """Bytes of the type blocks that follow the child count of an `ATTR`.
+    Compounds (`aCPD`, `aDB3`, `aRTC`...), flagged as such, have a u32 count
+    and that many 4-byte value tags, `aTIM` two blocks, other codes one."""
+    if data[:4] == b"aTIM":
+        return 8
+    if data[4 + COMPOUND[0]] & COMPOUND[1]:
+        return 4 + 4 * int(_U32.unpack_from(data, 12)[0])
+    return 4
+
+
+def decode_attr(data: bytes) -> Attr:
+    """`ATTR`, a type code, 4 flag bytes, a u32 child count, type blocks,
+    `long\\0short\\0`, then in turn the nice name, enum names, parent, a u32,
+    minimum, maximum, soft minimum, soft maximum, categories (a u32 count and
+    the names) and `DBLE` with the default, each when its flag announces it."""
+    if len(data) < 16:
+        raise ValueError(f"unexpected ATTR layout {data!r}")
+    code, flags = data[:4], data[4:8]
+    end = 12 + attr_blocks_size(data)
+    cursor = Cursor(data)
+    cursor.pos = end
+    fields: dict[str, Any] = {
+        "long_name": cursor.string(),
+        "short_name": cursor.string(),
+    }
+    if flags[NICE_NAME[0]] & NICE_NAME[1]:
+        fields["nice_name"] = cursor.string()
+    if code == b"aENM" and flags[ENUM_NAMES[0]] & ENUM_NAMES[1]:
+        fields["enum_names"] = cursor.string()
+    if flags[PARENT[0]] & PARENT[1]:
+        fields["parent"] = cursor.string()
+    fields["extra"] = cursor.u32()
+    for flag, field in (
+        (MINIMUM, "minimum"),
+        (MAXIMUM, "maximum"),
+        (SOFT_MINIMUM, "soft_minimum"),
+        (SOFT_MAXIMUM, "soft_maximum"),
+    ):
+        if flags[flag[0]] & flag[1]:
+            fields[field] = cursor.double()
+    if flags[CATEGORIES[0]] & CATEGORIES[1]:
+        fields["categories"] = tuple(cursor.string() for _ in range(cursor.u32()))
+    if flags[DEFAULT[0]] & DEFAULT[1]:
+        if data[cursor.pos : cursor.pos + 4] != b"DBLE":
+            raise ValueError(f"unexpected ATTR default layout {data!r}")
+        cursor.pos += 4
+        fields["default"] = cursor.double()
+    if cursor.pos != len(data):
+        raise ValueError(f"unexpected bytes after an ATTR {data!r}")
+    children = _U32.unpack_from(data, 8)[0]
+    return Attr(code, flags, children, data[12:end], **fields)
+
+
+def encode_attr(attr: Attr) -> bytes:
+    parts = [attr.code, attr.flags, encode_u32(attr.children), attr.blocks]
+    parts += [encode_string(attr.long_name), encode_string(attr.short_name)]
+    for text in (attr.nice_name, attr.enum_names, attr.parent):
+        if text is not None:
+            parts.append(encode_string(text))
+    parts.append(_U32.pack(attr.extra))
+    for number in (attr.minimum, attr.maximum, attr.soft_minimum, attr.soft_maximum):
+        if number is not None:
+            parts.append(_DOUBLE.pack(number))
+    if attr.has(CATEGORIES):
+        parts.append(_U32.pack(len(attr.categories)))
+        parts += [encode_string(c) for c in attr.categories]
+    if attr.default is not None:
+        parts += [b"DBLE", _DOUBLE.pack(attr.default)]
+    return b"".join(parts)
 
 
 def decode_added_attribute(data: bytes) -> AddedAttribute:
-    """`ATTR`: a type code, 4 flag bytes, a u32 child count, type blocks,
-    `long\\0short\\0`, then fields the flags announce.
+    """The parts of an `ATTR` that attribute specs need."""
+    return added_attribute(decode_attr(data))
 
-    Compounds (`aCPD`, and numeric codes ending in 2, 3 or 4 like `aDB3`)
-    have a u32 count and that many 4-byte value tags, `aTIM` has two blocks,
-    other codes one. The fields after the names are, when their flag is set,
-    the nice name, the enum names, the parent, a u32, the minimum, maximum,
-    soft minimum and soft maximum, and `DBLE` with the default value.
-    """
-    code = data[:4]
-    if code == b"aTIM":
-        start = 20
-    elif code == b"aCPD" or code[3:] in (b"2", b"3", b"4"):
-        start = 16 + 4 * _U32.unpack_from(data, 12)[0]
+
+def added_attribute(attr: Attr) -> AddedAttribute:
+    """The parts of a decoded `ATTR` that attribute specs need."""
+    if attr.code == b"aTYP":
+        name = DATA_TYPES.get(attr.blocks)
+        kind = name if name in DATA_KINDS else "data"
+    elif attr.code in ADDED_TYPES:
+        kind = ADDED_TYPES[attr.code][1]
     else:
-        start = 16
-    if code == b"aTYP":
-        kind = ADDED_DATA_KINDS.get(data[12:16], "data")
-    else:
-        kind = ADDED_ATTRIBUTE_KINDS.get(code, "other")
-    flags = data[5:8]
-    cursor = _Cursor(data)
-    cursor.pos = start
-    long_name, short_name = cursor.string(), cursor.string()
-    if flags[1] & 0x80:
-        cursor.string()  # nice name
-    if code == b"aENM":
-        cursor.string()  # enum names
-    parent = cursor.string() if flags[2] & 0x20 else None
-    # A u32, then the minimum, maximum, soft minimum and soft maximum
-    cursor.pos += 4
-    for present in (flags[2] & 0x02, flags[2] & 0x04, flags[1] & 0x08, flags[1] & 0x10):
-        if present:
-            cursor.pos += 8
-    default = None
-    if flags[2] & 0x08 and data[cursor.pos : cursor.pos + 4] == b"DBLE":
-        default = float(_DOUBLE.unpack_from(data, cursor.pos + 4)[0])
+        kind = "other"
     return AddedAttribute(
-        long_name,
-        short_name,
-        bool(flags[0] & 0x01),
+        attr.long_name,
+        attr.short_name,
+        attr.has(USED_AS_FILENAME),
         kind,
-        parent,
-        bool(flags[2] & 0x01),
-        bool(flags[1] & 0x40),
-        bool(flags[0] & 0x20),
-        default,
+        attr.parent,
+        attr.has(MULTI),
+        attr.has(KEYABLE),
+        attr.has(STORABLE),
+        attr.default if attr.has(DEFAULT) else None,
     )
 
 
-def split_reference(data: bytes, with_depth: bool) -> tuple[bytes, str, bytes]:
-    """Split a `FREF` (or `FRDI`, which starts with a u32 depth) payload.
-
-    Returns the bytes before the path, the path, and the bytes after it
-    (starting with the path's NUL).
-    """
-    start = 4 if with_depth else 0
-    nul = data.index(b"\x00", start)
-    return data[:start], decode_text(data[start:nul]), data[nul:]
-
-
-def reference_file_type(data: bytes) -> str:
-    """File type of a `FREF`/`FRDI` payload (`mayaBinary`, `mayaAscii`): the
-    last string, followed by fixed NUL bytes (3 in `FRDI`, 12 in `FREF`)."""
-    stripped = data.rstrip(b"\x00")
-    return decode_text(stripped[stripped.rfind(b"\x00") + 1 :])
-
-
-def replace_reference_file_type(data: bytes, file_type: str) -> bytes:
-    stripped = data.rstrip(b"\x00")
-    start = stripped.rfind(b"\x00") + 1
-    return data[:start] + encode_text(file_type) + data[len(stripped) :]
-
-
-class ReferenceFields(NamedTuple):
-    """Fields of a `FREF`/`FRDI` payload."""
+class ReferenceChunk(NamedTuple):
+    """Every field of a `FRDI` or `FREF` payload. `flag` is a byte that is 1
+    so far, `options` the `-op` string, empty on deferred references."""
 
     depth: int
     path: str
     namespace: str
+    flag: int
     deferred: bool
     node: str
+    options: str
+    file_type: str
 
 
-def decode_reference(data: bytes, with_depth: bool) -> ReferenceFields:
-    """`[u32 depth] path\\0 namespace\\0 flag deferred-flag refNode\\0 ...`.
+# NUL bytes after the reference node and after the file type
+_REFERENCE_PADDING = {True: (3, 2), False: (8, 11)}
 
-    `FREF` has no depth (its references are all depth 1). The second flag byte
-    is 1 for `-dr 1`.
+
+def decode_reference_chunk(data: bytes, with_depth: bool) -> ReferenceChunk:
+    """`[u32 depth] path\\0 namespace\\0 flag deferred node\\0`, NUL bytes (3 in
+    `FRDI`, 8 in `FREF`), `options\\0 file type\\0`, NUL bytes (2, 11).
+
+    `FREF` has no depth, its references are all depth 1.
     """
-    start = 4 if with_depth else 0
-    depth = _U32.unpack_from(data)[0] if with_depth else 1
-    path_end = data.index(b"\x00", start)
-    namespace_end = data.index(b"\x00", path_end + 1)
-    node_start = namespace_end + 3
-    node_end = data.index(b"\x00", node_start)
-    return ReferenceFields(
-        depth,
-        decode_text(data[start:path_end]),
-        decode_text(data[path_end + 1 : namespace_end]),
-        data[namespace_end + 2] == 1,
-        decode_text(data[node_start:node_end]),
+    cursor = Cursor(data)
+    depth = cursor.u32() if with_depth else 1
+    path = cursor.string()
+    namespace = cursor.string()
+    flag, deferred = cursor.take(2)
+    node = cursor.string()
+    cursor.take(_REFERENCE_PADDING[with_depth][0])
+    options = cursor.string()
+    file_type = cursor.string()
+    reference = ReferenceChunk(
+        depth, path, namespace, flag, deferred == 1, node, options, file_type
     )
+    if encode_reference_chunk(reference, with_depth) != data:
+        raise ValueError(f"unexpected reference layout {data!r}")
+    return reference
 
 
-def replace_reference_strings(
-    data: bytes, with_depth: bool, replace: Callable[[str], str]
-) -> bytes:
-    """A `FREF`/`FRDI` payload with its path, namespace, reference node and
-    `-op` options string (the string before the file type, empty for a
-    deferred reference) put through `replace`; every other byte is kept."""
-    start = 4 if with_depth else 0
-    path_end = data.index(b"\x00", start)
-    namespace_end = data.index(b"\x00", path_end + 1)
-    node_start = namespace_end + 3
-    node_end = data.index(b"\x00", node_start)
-    stripped = data.rstrip(b"\x00")
-    options_end = stripped.rfind(b"\x00")
-    options_start = data.rfind(b"\x00", node_end, options_end) + 1
-
-    def swap(begin: int, end: int) -> bytes:
-        return encode_text(replace(decode_text(data[begin:end])))
-
+def encode_reference_chunk(reference: ReferenceChunk, with_depth: bool) -> bytes:
+    after_node, after_type = _REFERENCE_PADDING[with_depth]
     return b"".join(
         (
-            data[:start],
-            swap(start, path_end),
-            data[path_end : path_end + 1],
-            swap(path_end + 1, namespace_end),
-            data[namespace_end:node_start],
-            swap(node_start, node_end),
-            data[node_end:options_start],
-            swap(options_start, options_end),
-            data[options_end:],
+            encode_u32(reference.depth) if with_depth else b"",
+            encode_string(reference.path),
+            encode_string(reference.namespace),
+            bytes((reference.flag, reference.deferred)),
+            encode_string(reference.node),
+            b"\x00" * after_node,
+            encode_string(reference.options),
+            encode_string(reference.file_type),
+            b"\x00" * after_type,
         )
     )
 
@@ -476,14 +885,21 @@ class Plugin(NamedTuple):
 def decode_plugin(data: bytes) -> Plugin:
     name, version, requires, rest = data.split(b"\x00", 3)
     node_types = {}
-    while rest:
-        nul = rest.index(b"\x00")
-        (type_id,) = _U32.unpack_from(rest, nul + 1)
-        node_types[type_id] = decode_text(rest[:nul])
-        rest = rest[nul + 5 :]
+    cursor = Cursor(rest)
+    while cursor.pos < len(rest):
+        type_name = cursor.string()
+        node_types[cursor.u32()] = type_name
     return Plugin(
         decode_text(name), decode_text(version), decode_text(requires), node_types
     )
+
+
+def encode_plugin(plugin: Plugin) -> bytes:
+    parts = [encode_string(plugin.name), encode_string(plugin.version)]
+    parts.append(encode_string(plugin.requires))
+    for type_id, name in plugin.node_types.items():
+        parts += [encode_string(name), _U32.pack(type_id)]
+    return b"".join(parts)
 
 
 def decode_file_info(data: bytes) -> tuple[str, str]:
@@ -494,6 +910,20 @@ def decode_file_info(data: bytes) -> tuple[str, str]:
 
 def encode_file_info(key: str, value: str) -> bytes:
     return encode_string(key) + encode_string(value)
+
+
+# `DATS`, a data structure's format then its description, the layout of `FINF`
+decode_data_structure = decode_file_info
+encode_data_structure = encode_file_info
+
+
+def trailer_offset(chunks: Sequence[AnyChunk]) -> int:
+    """The `BCSZ` value after `chunks` in the trailer group, the distance
+    from the start of the group to the `BCSZ` chunk."""
+    offset = 16 + 4
+    for chunk in chunks:
+        offset += extent(chunk)
+    return offset
 
 
 def decode_connection(data: bytes) -> tuple[int, str, str]:
@@ -518,7 +948,7 @@ def encode_instance(flags: int, child: str, parent: str) -> bytes:
 
 def decode_relationship(data: bytes) -> tuple[str, str, list[str]]:
     """`RELA`: kind, node, u32 count, then that many plugs."""
-    cursor = _Cursor(data)
+    cursor = Cursor(data)
     kind, node = cursor.string(), cursor.string()
     plugs = [cursor.string() for _ in range(cursor.u32())]
     if cursor.pos != len(data):
@@ -536,6 +966,8 @@ def encode_relationship(kind: str, node: str, plugs: list[str]) -> bytes:
 
 
 def encode_u32(value: int) -> bytes:
+    if not 0 <= value < 2**32:
+        raise ValueError(f"{value} is not a u32")
     return _U32.pack(value)
 
 
@@ -596,11 +1028,28 @@ class ReferenceEdits(NamedTuple):
                 for edit in edits:
                     yield node, edit
 
+    def strings(self) -> list[str]:
+        """Every string in file order, the owner then per group its node and
+        edit strings."""
+        strings = [self.owner]
+        for section in self.sections:
+            for node, edits in section:
+                strings.append(node)
+                for edit in edits:
+                    strings.extend(edit.strings)
+        return strings
 
-class _Cursor:
+
+class Cursor:
+    """Reads a payload in turn, `ValueError` past its end."""
+
     def __init__(self, data: bytes) -> None:
         self.data = data
         self.pos = 0
+
+    def _check(self, size: int) -> None:
+        if self.pos + size > len(self.data):
+            raise ValueError("value cut short")
 
     def string(self) -> str:
         end = self.data.index(b"\x00", self.pos)
@@ -608,13 +1057,33 @@ class _Cursor:
         self.pos = end + 1
         return text
 
+    def take(self, size: int) -> bytes:
+        self._check(size)
+        raw = self.data[self.pos : self.pos + size]
+        self.pos += size
+        return raw
+
     def u32(self) -> int:
+        self._check(4)
         value = int.from_bytes(self.data[self.pos : self.pos + 4], "big")
         self.pos += 4
         return value
 
+    def double(self) -> float:
+        self._check(8)
+        (value,) = _DOUBLE.unpack_from(self.data, self.pos)
+        self.pos += 8
+        return float(value)
 
-def _decode_edit(cursor: _Cursor, owner: str) -> ReferenceEdit:
+    def array(self, code: str, count: int) -> list[Any]:
+        width = struct.calcsize(code)
+        self._check(width * count)
+        values = struct.unpack_from(f">{count}{code}", self.data, self.pos)
+        self.pos += width * count
+        return list(values)
+
+
+def _decode_edit(cursor: Cursor, owner: str) -> ReferenceEdit:
     kind = cursor.u32()
     side = None
     if kind == _CONNECTION_EDIT:
@@ -627,7 +1096,7 @@ def _decode_edit(cursor: _Cursor, owner: str) -> ReferenceEdit:
     return ReferenceEdit(kind, side, [cursor.string() for _ in range(count)])
 
 
-def _decode_section(cursor: _Cursor, owner: str) -> list[EditGroup]:
+def _decode_section(cursor: Cursor, owner: str) -> list[EditGroup]:
     groups = []
     for _ in range(cursor.u32()):
         node = cursor.string()
@@ -639,7 +1108,7 @@ def _decode_section(cursor: _Cursor, owner: str) -> list[EditGroup]:
 
 def decode_reference_edits(value: bytes) -> ReferenceEdits:
     """Decode a `REFE` value; raises `ValueError` on an edit kind not yet known."""
-    cursor = _Cursor(value)
+    cursor = Cursor(value)
     owner = cursor.string()
     sections = [_decode_section(cursor, owner) for _ in range(2)]
     if cursor.pos != len(value):
@@ -656,9 +1125,9 @@ def encode_reference_edits(edits: ReferenceEdits) -> bytes:
         for node, node_edits in section:
             parts += [encode_string(node), _U32.pack(len(node_edits))]
             for edit in node_edits:
-                parts.append(_U32.pack(edit.kind))
+                parts.append(encode_u32(edit.kind))
                 if edit.side is not None:
-                    parts.append(_U32.pack(edit.side))
+                    parts.append(encode_u32(edit.side))
                 parts += [encode_string(s) for s in edit.strings]
     return b"".join(parts)
 
