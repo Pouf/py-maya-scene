@@ -509,7 +509,19 @@ and the same bytes for every other chunk of the Yeti nodes, 2321 of 2321.
 `-type "componentList"`: a u32 entry count, then per entry a 4-byte
 component tag, a u32 range count and per range a start and an end index for
 each dimension of the component. `.ma` writes one string per range, so
-`2 "e[0]" "e[2]"` is one `CMDE` entry with two ranges. A start of
+`2 "e[0]" "e[2]"` is one `CMDE` entry with two ranges or two entries of one
+range. A list Maya reads from `.ma` keeps one entry per string, order and
+repeats included, when Maya 2018, 2022 or 2025 saves it again as `.mb`
+(184 of 184 `ics` lists of production grooms, probe `polyExtrudeFace.ics`
+and `gtagcmp`). Internal attributes are the exception, the node regroups
+them: `groupParts.ic` holds one entry, and `mesh.gcl` groups faces in
+increasing order but keeps vertices and unsorted lists one entry per range.
+Maya 2022 and 2025 also drop a repeated range of `groupParts.ic` on load,
+Maya 2018 keeps a repeated range of `mesh.gcl`. Conversion writes one entry
+per string. Component tags in a `MESH` hold each tag sorted, without
+repeats, in one entry, the tags sorted by name, while the `gtagcmp` records
+keep the list as given. Conversion groups a tag's ranges of one component in
+a row and keeps the order. A start of
 `0xFFFFFFFF` is `*` (`cv[*][*]`), and its end holds the last index, which
 `.ma` does not write. Maya 2025 loads the same members with that end set
 to 0. Values and ranges match the `.ma` twins for all 2284 records of the

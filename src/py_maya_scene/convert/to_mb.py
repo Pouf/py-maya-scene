@@ -636,7 +636,7 @@ class _MeshStatements:
         for index in sorted(tag_names):
             statement = self.by_name.get(f"gtag[{index}].gtagcmp")
             texts = [builder.text(t) for t in statement.values[1:]] if statement else []
-            tags.append((tag_names[index], sc.encode_components(texts)))
+            tags.append((tag_names[index], sc.encode_components(texts, True)))
         mesh = geo.Mesh(
             points,
             edges,
