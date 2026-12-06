@@ -823,6 +823,19 @@ def test_convert_reads_and_writes_mesh_values(text: bytes, tmp_path: Path) -> No
     assert b'"verts" 4 0 0 0 10 0 0 10 10 0 0 10 0' in written
 
 
+def test_convert_reads_and_writes_the_empty_mesh_value(tmp_path: Path) -> None:
+    """Maya writes the value of an empty mesh with no `"faces"`."""
+    head, _, _ = MESH_VALUE.partition(b'\t\t"verts"')
+    path = tmp_path / "empty.ma"
+    path.write_bytes(head + b'\t\t"verts" 0\n\t\t"edges" 0;\n')
+    scene = py_maya_scene.parse(path)
+    back = scene.convert("mb").convert("ma")
+    empty = _meshes(scene)[("holder", "md")]
+    assert (empty.points, empty.edges, empty.faces) == ([], [], [])
+    assert _meshes(back)[("holder", "md")] == empty
+    assert b'"verts" 0\n\t\t"edges" 0;' in back._storage.to_bytes()
+
+
 def test_convert_refuses_mesh_values_with_holes(tmp_path: Path) -> None:
     """Maya writes the holes of a face after it but loads them as faces."""
     head, _, _ = MESH_VALUE.partition(b'\t\t"verts"')
