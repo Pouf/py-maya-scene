@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -873,6 +874,7 @@ def type_tables() -> Iterator[None]:
     tables = [
         TYPE_NAMES,
         schema.TYPE_IDS,
+        schema.DATA_TYPE_IDS,
         PARENT_TYPES,
         ATTRIBUTE_SPECS,
         ATTRIBUTE_NAMES,
@@ -930,6 +932,100 @@ def test_add_node_types_refuses_ids_beyond_four_bytes(
     assert "testPluginNode" not in schema.TYPE_IDS
 
 
+GROOM_SCENE = b"""//Maya ASCII 2018ff09 scene
+requires maya "2018ff09";
+requires -nodeType "testGroomNode" -dataType "pgYetiMayaData" -dataType "pgYetiMayaStrandData" "testGroom" "1.0";
+currentUnit -l centimeter -a degree -t film;
+createNode testGroomNode -n "groom";
+\tsetAttr ".xml" -type "pgYetiMayaData" "PD94bWw/Pg==";
+\tsetAttr ".pds" -type "pgYetiMayaStrandData" PGYS10 groom 2 P 2 1 2 0.5 -1.25 3 1e-05 0 -0 id 0 0 2 7 -3;
+"""
+GROOM_DUMP = {
+    "types": {
+        "testGroomNode": {
+            "id": "0007f7fd",
+            "inherited": ["THdependNode"],
+            "attributes": [
+                ["xmlData", "xml", "kTypedAttribute", False, False, None,
+                 {"data": "kPlugin", "storable": True}],
+                ["strands", "pds", "kTypedAttribute", False, False, None,
+                 {"data": "kPlugin", "storable": True}],
+            ],
+        }
+    },
+}  # fmt: skip
+GROOM_DATA_TYPES = {"pgYetiMayaData": "0007f7fb", "pgYetiMayaStrandData": "0007f7fc"}
+
+
+@pytest.mark.usefixtures("type_tables")
+def test_convert_places_yeti_data_once_its_type_ids_are_added(tmp_path: Path) -> None:
+    """Yeti's XML and strand data convert once a dump gives the ids of their
+    data types, the strands in little-endian words and floats."""
+    path = tmp_path / "groom.ma"
+    path.write_bytes(GROOM_SCENE)
+    dump = tmp_path / "plugins.json"
+    dump.write_text(json.dumps(GROOM_DUMP), encoding="ascii")
+    py_maya_scene.add_node_types(dump)
+    with pytest.raises(NotImplementedError):
+        py_maya_scene.parse(path).convert("mb")
+    dump.write_text(
+        json.dumps({**GROOM_DUMP, "data_types": GROOM_DATA_TYPES}), encoding="ascii"
+    )
+    assert py_maya_scene.add_node_types(dump) == []
+    binary = py_maya_scene.parse(path).convert("mb")
+    (plugin,) = binary.plugins
+    assert plugin.node_types == ["testGroomNode", *GROOM_DATA_TYPES]
+    values = {}
+    for group, chunk in _chunks(binary._storage.to_bytes()):
+        if group.form_type == bytes.fromhex("0007f7fd") and chunk.tag != b"CREA":
+            name, flags, raw = sc.split_attribute(chunk.data)
+            values[name] = (chunk.tag, flags, raw)
+    assert values["xml"] == (bytes.fromhex("0007f7fb"), 0x00, b"PD94bWw/Pg==")
+    strands = b"".join(
+        [
+            struct.pack("<I", 6) + b"PGYS10" + struct.pack("<I", 5) + b"groom",
+            struct.pack("<I", 2),
+            struct.pack("<I", 1) + b"P" + struct.pack("<iiI", 2, 1, 2),
+            struct.pack("<6f", 0.5, -1.25, 3, 1e-05, 0, -0.0),
+            struct.pack("<I", 2) + b"id" + struct.pack("<iiI", 0, 0, 2),
+            struct.pack("<2i", 7, -3),
+        ]
+    )
+    assert values["pds"] == (bytes.fromhex("0007f7fc"), 0x20, strands)
+    text = binary.convert("ma")._storage.to_bytes()
+    for line in GROOM_SCENE.splitlines()[-2:]:
+        assert line in text
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "PGYS10 groom 1 P 2 1 2 0 0 0 0 0",
+        "PGYS10 groom 1 P 2 1 1 0 0 0 0",
+        "PGYS10 groom 1 P 3 0 1 0",
+        "PGYS10 groom 1 id 0 0 1 0.5",
+        "PGYS10 groom 2 P 1 0 1 0",
+        "PGYS10 groom 1 P 1 0 1 1e39",
+        "PGYS10 groom -1",
+    ],
+)
+@pytest.mark.usefixtures("type_tables")
+def test_convert_refuses_damaged_strand_data(words: str, tmp_path: Path) -> None:
+    path = tmp_path / "groom.ma"
+    lines = GROOM_SCENE.splitlines()
+    lines[-1] = (
+        b'\tsetAttr ".pds" -type "pgYetiMayaStrandData" ' + words.encode() + b";"
+    )
+    path.write_bytes(b"\n".join(lines) + b"\n")
+    dump = tmp_path / "plugins.json"
+    dump.write_text(
+        json.dumps({**GROOM_DUMP, "data_types": GROOM_DATA_TYPES}), encoding="ascii"
+    )
+    py_maya_scene.add_node_types(dump)
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).convert("mb")
+
+
 LAYERED = b"""//Maya ASCII 2025ff03 scene
 requires maya "2025ff03";
 currentUnit -l centimeter -a degree -t film;
@@ -957,7 +1053,16 @@ def test_typed_values_count_every_range(tmp_path: Path) -> None:
 
 @pytest.mark.usefixtures("type_tables")
 @pytest.mark.parametrize(
-    "text", ["[]", "{}", '{"types": null}', '{"types": []}', '{"types": {"x": 1}}']
+    "text",
+    [
+        "[]",
+        "{}",
+        '{"types": null}',
+        '{"types": []}',
+        '{"types": {"x": 1}}',
+        '{"types": {}, "data_types": {"x": 1}}',
+        '{"types": {}, "data_types": {"x": "100000000"}}',
+    ],
 )
 def test_add_node_types_refuses_other_json(text: str, tmp_path: Path) -> None:
     dump = tmp_path / "plugins.json"
