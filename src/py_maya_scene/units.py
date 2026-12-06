@@ -4,6 +4,7 @@ units, centimetres, radians and ticks."""
 from __future__ import annotations
 
 import math
+import re
 from typing import NamedTuple
 
 TICKS_PER_SECOND = 141120000
@@ -50,6 +51,8 @@ _FPS = {
     "hour": 1 / 3600,
     "29.97df": 30000 / 1001,
 }
+# Rates Maya names `<N>fps`, `2fps` to `48000fps`, `23.976fps`
+_RATE = re.compile(r"([0-9]+(?:\.[0-9]+)?)fps")
 
 
 def short_unit_name(name: str) -> str:
@@ -74,9 +77,10 @@ def frames_per_second(time_unit: str) -> float:
     """Frames per second of a time unit (`film`, `23.976fps`)."""
     if time_unit in _FPS:
         return _FPS[time_unit]
-    if not time_unit.endswith("fps"):
+    match = _RATE.fullmatch(time_unit)
+    rate = float(match.group(1)) if match else 0.0
+    if not 0 < rate < math.inf:
         raise ValueError(f"unknown time unit {time_unit!r}")
-    rate = float(time_unit[:-3])
     # Fractional rates are the NTSC ones, a whole rate times 1000/1001
     whole = round(rate * 1.001)
     if rate != whole and abs(whole * 1000 / 1001 - rate) < 0.001:
@@ -108,6 +112,11 @@ class Units(NamedTuple):
     @property
     def ticks_per_frame(self) -> float:
         return TICKS_PER_SECOND / frames_per_second(self.time)
+
+    def check(self) -> None:
+        """`ValueError` for a unit Maya does not have."""
+        for kind in ("linear", "angle", "time"):
+            self.size(kind)
 
     def size(self, kind: str | None) -> float:
         """Internal units (centimetres, radians, ticks) per scene unit of a
