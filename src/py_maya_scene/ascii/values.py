@@ -634,7 +634,7 @@ class _MeshValue(Words):
                 for _ in range(self.count()):
                     name = self.string()
                     components = [self.string() for _ in range(self.count())]
-                    tags.append((name, sc.encode_components(components)))
+                    tags.append((name, sc.encode_components(components, True)))
                 sections = geo.encode_mesh_tags(tags)
             else:
                 raise NotImplementedError(f"mesh value word {keyword} in {self.where}")

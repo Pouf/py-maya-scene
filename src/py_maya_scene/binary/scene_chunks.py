@@ -489,9 +489,11 @@ def decode_components(value: bytes) -> list[str]:
     return texts
 
 
-def encode_components(texts: list[str]) -> bytes:
-    """A `CMP#` value from `.ma` strings, ranges of one component in a row
-    grouped in one entry. A `*` keeps an end index of 0, which Maya ignores."""
+def encode_components(texts: list[str], grouped: bool = False) -> bytes:
+    """A `CMP#` value from `.ma` strings, one entry per string as Maya stores
+    a list it reads from `.ma`. With `grouped`, ranges of one component in a
+    row share an entry, as in `MESH` tags. A `*` keeps an end index of 0,
+    which Maya ignores."""
     entries: list[tuple[bytes, list[bytes]]] = []
     for text in texts:
         name, bracket, rest = text.partition("[")
@@ -506,7 +508,7 @@ def encode_components(texts: list[str]) -> bytes:
             else:
                 start, _, end = index.partition(":")
                 words += [int(start), int(end or start)]
-        if not entries or entries[-1][0] != tag:
+        if not grouped or not entries or entries[-1][0] != tag:
             entries.append((tag, []))
         entries[-1][1].append(pack_numbers("I", words))
     parts = [_U32.pack(len(entries))]
