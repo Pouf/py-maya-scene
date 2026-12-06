@@ -252,6 +252,33 @@ def test_convert_places_gui_types_generic_values_and_empty_data(
     assert b'setAttr ".ic" -type "componentList" 0;' in text
 
 
+SPLIT_RING = b"""//Maya ASCII 2022 scene
+requires maya "2022";
+currentUnit -l centimeter -a degree -t film;
+createNode polySplitRing -n "split";
+\tsetAttr ".ics" -type "componentList" 3 "e[5]" "e[1:2]" "e[5]";
+"""
+
+
+def test_convert_writes_a_component_list_entry_per_string(tmp_path: Path) -> None:
+    """Maya stores a list it reads from `.ma` with one entry per string, so
+    the order and a repeated range survive."""
+    path = tmp_path / "ring.ma"
+    path.write_bytes(SPLIT_RING)
+    scene = py_maya_scene.parse(path)
+    raws = [
+        sc.split_attribute(chunk.data)[2]
+        for _, chunk in _chunks(_binary(scene))
+        if chunk.tag == b"CMP#"
+    ]
+    one_range = sc.encode_u32(1)
+    entries = [
+        b"CMDE" + one_range + sc.pack_numbers("I", pair)
+        for pair in ((5, 5), (1, 2), (5, 5))
+    ]
+    assert raws == [sc.encode_u32(3) + b"".join(entries)]
+
+
 CREASES = b"""//Maya ASCII 2022 scene
 requires maya "2022";
 currentUnit -l centimeter -a degree -t film;
