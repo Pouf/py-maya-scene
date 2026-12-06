@@ -569,10 +569,12 @@ class _MeshValue(Words):
         for _ in range(self.count(3)):
             first, second, smooth = self.integers(3)
             edges += [first if smooth else first | geo.HARD, second]
-        self.expect('"faces"')
         faces = []
-        for _ in range(self.count()):
-            faces += face_words([self.integers(self.count())])
+        # Maya leaves the faces out of an empty mesh
+        if self.next_is('"faces"'):
+            self.word()
+            for _ in range(self.count()):
+                faces += face_words([self.integers(self.count())])
         if self.position < len(self.texts) and self.texts[self.position][0] != '"':
             # Maya writes the holes of a face after it, but reads them as faces
             raise NotImplementedError(f"mesh value with holes in {self.where}")
@@ -743,7 +745,8 @@ def _mesh_words(mesh: geo.Mesh, linear: float) -> str:
     for loops in loops_of_faces:
         for loop in loops:
             faces += [str(len(loop))] + [str(e) for e in loop]
-    lines += _wrapped(['"faces"', str(len(loops_of_faces))], faces)
+    if loops_of_faces:
+        lines += _wrapped(['"faces"', str(len(loops_of_faces))], faces)
     if mesh.normals:
         normals = [float_literal(v) for v in mesh.normals]
         lines += _wrapped(['"normals"', str(len(mesh.normals) // 3)], normals)
