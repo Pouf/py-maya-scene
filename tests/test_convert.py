@@ -984,6 +984,14 @@ GROOM_DUMP = {
 GROOM_DATA_TYPES = {"pgYetiMayaData": "0007f7fb", "pgYetiMayaStrandData": "0007f7fc"}
 
 
+def _add_groom_types(tmp_path: Path) -> list[str]:
+    dump = tmp_path / "plugins.json"
+    dump.write_text(
+        json.dumps({**GROOM_DUMP, "data_types": GROOM_DATA_TYPES}), encoding="ascii"
+    )
+    return py_maya_scene.add_node_types(dump)
+
+
 @pytest.mark.usefixtures("type_tables")
 def test_convert_places_yeti_data_once_its_type_ids_are_added(tmp_path: Path) -> None:
     """Yeti's XML and strand data convert once a dump gives the ids of their
@@ -995,13 +1003,13 @@ def test_convert_places_yeti_data_once_its_type_ids_are_added(tmp_path: Path) ->
     py_maya_scene.add_node_types(dump)
     with pytest.raises(NotImplementedError):
         py_maya_scene.parse(path).convert("mb")
-    dump.write_text(
-        json.dumps({**GROOM_DUMP, "data_types": GROOM_DATA_TYPES}), encoding="ascii"
-    )
-    assert py_maya_scene.add_node_types(dump) == []
+    assert _add_groom_types(tmp_path) == []
     binary = py_maya_scene.parse(path).convert("mb")
     (plugin,) = binary.plugins
-    assert plugin.node_types == ["testGroomNode", *GROOM_DATA_TYPES]
+    assert plugin.node_types == ["testGroomNode"]
+    (chunk,) = binary._storage._header_chunks(b"PLUG")
+    listed = sc.decode_plugin(chunk.data).node_types
+    assert list(listed.values()) == ["testGroomNode", *GROOM_DATA_TYPES]
     values = {}
     for group, chunk in _chunks(binary._storage.to_bytes()):
         if group.form_type == bytes.fromhex("0007f7fd") and chunk.tag != b"CREA":
@@ -1019,6 +1027,25 @@ def test_convert_places_yeti_data_once_its_type_ids_are_added(tmp_path: Path) ->
         ]
     )
     assert values["pds"] == (bytes.fromhex("0007f7fc"), 0x20, strands)
+    for scene in (binary, py_maya_scene.parse(path)):
+        with pytest.raises(NotImplementedError):
+            scene.node("groom").attr("pds").value  # noqa: B018
+    text = binary.convert("ma")._storage.to_bytes()
+    for line in GROOM_SCENE.splitlines()[-2:]:
+        assert line in text
+
+
+@pytest.mark.usefixtures("type_tables")
+def test_convert_finds_data_types_plug_leaves_out(tmp_path: Path) -> None:
+    """Maya saving without the plugin lists no data type in `PLUG`, the
+    dump's ids place the values both ways all the same."""
+    path = tmp_path / "groom.ma"
+    flags = b' -dataType "pgYetiMayaData" -dataType "pgYetiMayaStrandData"'
+    path.write_bytes(GROOM_SCENE.replace(flags, b""))
+    _add_groom_types(tmp_path)
+    binary = py_maya_scene.parse(path).convert("mb")
+    (chunk,) = binary._storage._header_chunks(b"PLUG")
+    assert list(sc.decode_plugin(chunk.data).node_types.values()) == ["testGroomNode"]
     text = binary.convert("ma")._storage.to_bytes()
     for line in GROOM_SCENE.splitlines()[-2:]:
         assert line in text
@@ -1044,11 +1071,7 @@ def test_convert_refuses_damaged_strand_data(words: str, tmp_path: Path) -> None
         b'\tsetAttr ".pds" -type "pgYetiMayaStrandData" ' + words.encode() + b";"
     )
     path.write_bytes(b"\n".join(lines) + b"\n")
-    dump = tmp_path / "plugins.json"
-    dump.write_text(
-        json.dumps({**GROOM_DUMP, "data_types": GROOM_DATA_TYPES}), encoding="ascii"
-    )
-    py_maya_scene.add_node_types(dump)
+    _add_groom_types(tmp_path)
     with pytest.raises(ValueError):
         py_maya_scene.parse(path).convert("mb")
 

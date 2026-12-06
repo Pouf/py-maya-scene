@@ -76,6 +76,7 @@ from .base import (
     ReferenceRecord,
     RelationshipRecord,
     SceneStorage,
+    data_type_names,
     file_type_for,
 )
 
@@ -102,7 +103,11 @@ class MbAttribute(AttributeRecord):
 
     @property
     def type(self) -> str:
-        return self._chunk.tag.decode("ascii").rstrip()
+        text = self._chunk.tag.decode("latin-1")
+        if text.isascii() and text.isprintable():
+            return text.rstrip()
+        # Plugin data values are tagged with their data type id
+        return f"0x{int.from_bytes(self._chunk.tag, 'big'):08X}"
 
     def get_value(self) -> AttributeValue:
         _, _, raw = split_attribute(self._chunk.data)
@@ -493,13 +498,14 @@ class MbScene(SceneStorage):
         plugins = []
         for chunk in self._header_chunks(b"PLUG"):
             plugin = decode_plugin(chunk.data)
+            # PLUG lists the plugin's data types too
+            data_types = data_type_names(plugin.requires)
+            node_types = []
+            for name in plugin.node_types.values():
+                if name not in data_types:
+                    node_types.append(name)
             plugins.append(
-                Plugin(
-                    plugin.name,
-                    plugin.version,
-                    list(plugin.node_types.values()),
-                    plugin.requires,
-                )
+                Plugin(plugin.name, plugin.version, node_types, plugin.requires)
             )
         return plugins
 

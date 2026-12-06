@@ -46,6 +46,7 @@ from ..data.node_types import DEFAULT_NODES
 from ..mel import number
 from ..resolvers.attribute_specs import FLOAT_KINDS
 from ..resolvers.schema import DATA_TYPE_IDS, TYPE_IDS
+from ..storage.base import data_type_names
 from ..storage.ma import (
     AddAttr,
     MaInstance,
@@ -81,7 +82,6 @@ _MESH_READS = MESH_ATTRIBUTES | {"uvst", "clst", "cuvs", "ccls", "gtag"}
 # Data types whose empty value Maya leaves out when it saves either format
 _EMPTY_DATA = ("TdataCompound", "newParticles")
 _LAST_MODIFIED = re.compile(r"//Last modified: ([^\r\n]*)")
-_DATA_TYPE = re.compile(r'-(?:dataType|dt) "([^"]*)"')
 
 
 def to_mb(ma: MaScene) -> bytes:
@@ -200,7 +200,7 @@ class _Builder:
                     )
                 node_types[TYPE_IDS[name]] = name
             # Maya lists the data types whose ids it knows, none without the plugin
-            for name in _DATA_TYPE.findall(plugin.requires):
+            for name in data_type_names(plugin.requires):
                 if name in DATA_TYPE_IDS:
                     node_types[DATA_TYPE_IDS[name]] = name
             plug = sc.Plugin(plugin.name, plugin.version, plugin.requires, node_types)
