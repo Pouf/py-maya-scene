@@ -419,7 +419,7 @@ for color_set, representation in (
         for i in vertices
     ]
     coloured_mesh.setVertexColors(colours, vertices, rep=representation)
-# A mesh value with no UV set, which only MEL text makes: a shape keeps map1
+# A mesh value with no UV set, which only MEL text makes. A shape keeps map1
 holder = cmds.createNode("network", name="noUvHolder")
 cmds.addAttr(holder, longName="meshData", shortName="md", dataType="mesh")
 mel.eval(
