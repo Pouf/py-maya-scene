@@ -8,6 +8,7 @@ Setters write through to the storage; untouched records are never re-encoded.
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
@@ -28,6 +29,7 @@ class RecordFlags(NamedTuple):
 
 
 _MAYA_FILE_TYPES = {".ma": "mayaAscii", ".mb": "mayaBinary"}
+_DATA_TYPE = re.compile(r'-(?:dataType|dt) "([^"]*)"')
 
 
 def file_type_for(path: str, current: str) -> str:
@@ -37,6 +39,11 @@ def file_type_for(path: str, current: str) -> str:
         return current
     extension = path[path.rfind(".") :].lower() if "." in path else ""
     return _MAYA_FILE_TYPES.get(extension, current)
+
+
+def data_type_names(requires: str) -> list[str]:
+    """The plugin data types a `requires` text names with `-dataType`."""
+    return _DATA_TYPE.findall(requires)
 
 
 class Plugin(NamedTuple):

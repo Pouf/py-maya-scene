@@ -30,6 +30,7 @@ from ..binary.scene_chunks import (
 )
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
 from ..mel import float_literal, number_literal, quote
+from ..resolvers.schema import DATA_TYPE_IDS
 from ..storage.mb import MbAttribute
 from ..units import ANGLE_NAMES, LINEAR_NAMES, scene_value
 from .common import (
@@ -294,14 +295,21 @@ class _Writer:
         elif tag == b"LATT":
             value = lattice_words(geo.decode_lattice(raw))
         else:
-            # A plugin data value, tagged with its type id
-            data_type = self.mb._plugin_types.get(int.from_bytes(tag, "big"))
+            # A plugin data value, tagged with its type id. Maya leaves the
+            # data types out of PLUG when it saves without the plugin
+            type_id = int.from_bytes(tag, "big")
+            data_type = self.mb._plugin_types.get(type_id)
+            if data_type is None:
+                for known, known_id in DATA_TYPE_IDS.items():
+                    if known_id == type_id:
+                        data_type = known
+                        break
             if data_type == "pgYetiMayaData":
                 value = quote(sc.decode_text(raw))
             elif data_type == "pgYetiMayaStrandData":
                 value = strand_data_words(decode_strand_data(raw))
             else:
-                what = data_type or tag.decode("latin-1")
+                what = data_type or f"0x{type_id:08X}"
                 raise NotImplementedError(f"{what} values of {name}")
             return [" ".join(words + [target, f"-type {quote(data_type)}", value])]
         return [" ".join(words + [target, f"-type {quote(DT_NAMES[tag])}", value])]
