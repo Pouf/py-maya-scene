@@ -69,6 +69,8 @@ class _Writer:
         self.lines.append(("\t" if indent else "") + text + ";")
 
     def write(self) -> bytes:
+        units = self.units
+        units.check()
         changed = self.mb._header_chunks(b"CHNG")
         lines = [
             f"//Maya ASCII {self.version} scene",
@@ -89,7 +91,6 @@ class _Writer:
             self.add(
                 f"requires{plugin.requires} {quote(plugin.name)} {quote(plugin.version)}"
             )
-        units = self.units
         self.add(
             f"currentUnit -l {LINEAR_NAMES[units.linear]} -a {ANGLE_NAMES[units.angle]} -t {units.time}"
         )

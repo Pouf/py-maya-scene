@@ -43,3 +43,19 @@ def test_frames_per_second() -> None:
     assert frames_per_second("48000fps") == 48000
     with pytest.raises(ValueError):
         frames_per_second("weekly")
+
+
+@pytest.mark.parametrize(
+    "time",
+    ["0fps", "inffps", "nanfps", "1e400fps", "-24fps", "24 fps", "1_0fps", "٢٤fps"],
+)
+def test_unknown_rates_are_refused(time: str) -> None:
+    with pytest.raises(ValueError):
+        Units(time=time).check()
+
+
+def test_unknown_units_are_refused() -> None:
+    Units("in", "rad", "pal").check()
+    for units in (Units(linear="parsec"), Units(angle="grad")):
+        with pytest.raises(ValueError):
+            units.check()
