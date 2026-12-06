@@ -16,6 +16,7 @@ from ..ascii.values import (
     read_matrix,
     read_strings,
 )
+from ..attribute_paths import check_path
 from ..binary.scene_chunks import (
     ADDED_TYPES,
     COMPOUND_TAGS,
@@ -215,7 +216,11 @@ class SetAttr:
             raise ValueError("setAttr with no attribute")
         self.name_position = position
         """Position of the attribute, the first string."""
-        self.name = document.read(tokens[position].text)[1:]
+        text = document.read(tokens[position].text)
+        if not text.startswith("."):
+            raise ValueError(f"setAttr {text!r} names no attribute of its node")
+        self.name = text[1:]
+        check_path(self.name)
 
     def state(self, flag: str) -> bool | None:
         """The on or off state of `-l`, `-k` or `-cb`, None when not stated."""

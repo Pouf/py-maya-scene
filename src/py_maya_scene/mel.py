@@ -9,11 +9,33 @@ from .binary.scene_chunks import float32, float32_or_infinity
 _ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r"}
 _UNESCAPES = {v[1]: k for k, v in _ESCAPES.items()}
 _LITERAL = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
+# A bare word as `.ma` files are read. `//` starts a comment, and a lone `(`,
+# `+` or `)` joins the string literals around it
+_BARE = r'(?!//|[(+)](?![^\s;"]))[^\s;"]+'
+_BARE_WORD = re.compile(_BARE)
+# Bare words and string literals, each after one space, as the reader joins them
+_WORDS = re.compile(rf"(?: (?:{_LITERAL.pattern}|{_BARE}))*", re.S)
 
 
 def quote(text: str) -> str:
     """`text` as a MEL string literal."""
+    if "\x00" in text:
+        raise ValueError(f"{text!r} holds a NUL character")
     return '"' + "".join(_ESCAPES.get(c, c) for c in text) + '"'
+
+
+def bare_word(text: str) -> str:
+    """`text`, which must read back as one bare word, else `ValueError`."""
+    if not _BARE_WORD.fullmatch(text):
+        raise ValueError(f"{text!r} is not a MEL bare word")
+    return text
+
+
+def check_words(text: str) -> None:
+    """`ValueError` unless `text` reads back as itself, bare words and
+    string literals each after one space."""
+    if not _WORDS.fullmatch(text):
+        raise ValueError(f"{text!r} is not MEL words")
 
 
 def unquote(literal: str) -> str:

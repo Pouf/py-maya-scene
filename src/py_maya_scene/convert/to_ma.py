@@ -17,7 +17,7 @@ from ..ascii.values import (
     strings_words,
     surface_words,
 )
-from ..attribute_paths import element_width, index_text, split_range
+from ..attribute_paths import check_path, element_width, index_text, split_range
 from ..binary import Chunk, GroupChunk
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
@@ -29,7 +29,7 @@ from ..binary.scene_chunks import (
     CREA_SHARED,
 )
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
-from ..mel import float_literal, number_literal, quote
+from ..mel import bare_word, check_words, float_literal, number_literal, quote
 from ..resolvers.schema import DATA_TYPE_IDS
 from ..storage.mb import MbAttribute
 from ..units import ANGLE_NAMES, LINEAR_NAMES, scene_value
@@ -39,6 +39,7 @@ from .common import (
     TAG_TYPES,
     Specs,
     addattr_words,
+    check_count,
     check_numbers,
     element_kinds,
     is_mesh,
@@ -73,10 +74,14 @@ class _Writer:
         units = self.units
         units.check()
         changed = self.mb._header_chunks(b"CHNG")
+        modified = sc.decode_text(changed[0].data) if changed else ""
+        for text in (self.version, self.name, modified):
+            if "\n" in text or "\r" in text:
+                raise ValueError(f"{text!r} spans more than one line")
         lines = [
             f"//Maya ASCII {self.version} scene",
             f"//Name: {self.name}",
-            f"//Last modified: {sc.decode_text(changed[0].data) if changed else ''}",
+            f"//Last modified: {modified}",
             "//Codeset: 1252",
         ]
         groups = [g for g in self.mb._root.chunks if isinstance(g, GroupChunk)]
@@ -89,6 +94,7 @@ class _Writer:
         self.add(f"requires maya {quote(self.version)}")
         for chunk in self.mb._header_chunks(b"PLUG"):
             plugin = sc.decode_plugin(chunk.data)
+            check_words(plugin.requires)
             self.add(
                 f"requires{plugin.requires} {quote(plugin.name)} {quote(plugin.version)}"
             )
@@ -97,8 +103,13 @@ class _Writer:
         )
         for key, value in self.mb.file_info.items():
             self.add(f"fileInfo {quote(key)} {quote(value)}")
-        for group in groups[1:-1]:
-            if group.form_type in (b"FRDI", b"FREF"):
+        header, trailer = self.mb._header, self.mb._trailer
+        for group in groups:
+            if (
+                group is header
+                or group is trailer
+                or group.form_type in (b"FRDI", b"FREF")
+            ):
                 continue
             if group.form_type == b"PING":
                 self.instances(group)
@@ -106,7 +117,7 @@ class _Writer:
                 self.links(group)
             else:
                 self.node(group)
-        for item in groups[-1].chunks:
+        for item in trailer.chunks:
             if isinstance(item, Chunk) and item.tag == b"DATS":
                 kind, structure = sc.decode_data_structure(item.data)
                 self.add(f"dataStructure -fmt {quote(kind)} -as {quote(structure)}")
@@ -181,7 +192,7 @@ class _Writer:
         next_attr = iter(attrs)
         if group.form_type == b"SLCT":
             node_name = sc.decode_text(first.data)
-            self.add(f"select -ne {node_name}")
+            self.add(f"select -ne {bare_word(node_name)}")
             node_type = DEFAULT_NODES.get(node_name[1:], "")
             specs = node_specs(node_type, self.version, added)
             crea = None
@@ -193,7 +204,7 @@ class _Writer:
             )
             if not node_type:
                 raise ValueError(f"unknown node type id 0x{type_id:08X} of {crea.name}")
-            words = ["createNode", node_type]
+            words = ["createNode", bare_word(node_type)]
             if crea.flags & CREA_SHARED:
                 words.append("-s")
             words.append(f"-n {quote(crea.name)}")
@@ -239,6 +250,8 @@ class _Writer:
     ) -> list[str]:
         """The `setAttr` statements of an attribute chunk."""
         name, flags, raw = sc.split_attribute(chunk.data)
+        # A name `.ma` would not read back
+        check_path(name)
         words = ["setAttr"] + self.flag_words(chunk, name, flags, specs)
         tag = chunk.tag
         target = quote("." + name)
@@ -331,10 +344,9 @@ class _Writer:
         decoded = sc.decode_numbers(tag, flags, raw, kinds)
         assert decoded is not None
         numbers, found = decoded
-        if not kinds:
-            check_numbers(
-                [n for n, k in zip(numbers, found) if k != "time"], kinds, name
-            )
+        check_numbers(numbers, kinds, name)
+        if value_type is not None:
+            check_count(len(numbers), name, value_type, len(kinds), name)
         sizes: dict[str | None, float] = {}
         texts = []
         for value, kind in zip(numbers, found):

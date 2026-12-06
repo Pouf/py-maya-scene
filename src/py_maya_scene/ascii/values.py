@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.plugin_data import STRAND_WIDTHS, StrandChannel, StrandData
-from ..mel import float_literal, number, number_literal, quote
+from ..mel import bare_word, float_literal, number, number_literal, quote
 from ..units import scene_value
 
 if TYPE_CHECKING:
@@ -234,7 +234,7 @@ def edits_words(edits: sc.ReferenceEdits, version: str) -> str:
                 if version[:4] < "2024":
                     bare = _BARE_EDIT_STRINGS.get(edit.kind, ())
                 for position, text in enumerate(edit.strings):
-                    words.append(text if position in bare else quote(text))
+                    words.append(bare_word(text) if position in bare else quote(text))
     return " ".join(words)
 
 
@@ -376,10 +376,15 @@ def read_strand_data(document: Document, texts: list[str]) -> StrandData:
 
 def strand_data_words(data: StrandData) -> str:
     """Floats with 6 significant digits, as Yeti writes them."""
-    words = [data.format, data.name, str(len(data.channels))]
+    words = [bare_word(data.format), bare_word(data.name), str(len(data.channels))]
     for channel in data.channels:
         items = len(channel.values) // STRAND_WIDTHS[channel.kind]
-        words += [channel.name, str(channel.kind), str(channel.flag), str(items)]
+        words += [
+            bare_word(channel.name),
+            str(channel.kind),
+            str(channel.flag),
+            str(items),
+        ]
         if channel.kind == 0:
             words += [str(v) for v in channel.values]
         else:
