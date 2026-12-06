@@ -8,7 +8,7 @@ from numbers import Real
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from ..attribute_paths import Component, element_width, leaf_name, parse_path, path_name
-from ..binary.scene_chunks import ReferenceEdits, float32
+from ..binary.scene_chunks import ReferenceEdits, float32_or_infinity
 from ..resolvers.attribute_specs import FLOAT_KINDS, INT_KINDS, NUMBER_KINDS
 from ..resolvers.file_attributes import file_attribute_names, type_chain
 from ..storage.base import RecordFlags
@@ -326,7 +326,7 @@ class Attribute:
                 raise ValueError(f"{self} holds {number}, not a whole number")
             return int(round(number))
         if kind in FLOAT_KINDS:
-            return float32(number)
+            return float32_or_infinity(number)
         return float(number)
 
     def _default(self, attribute: str) -> Any:
