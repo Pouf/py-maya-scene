@@ -296,6 +296,17 @@ def attr_from_addattr(arguments: AddAttr) -> Attr:
     )
 
 
+def check_count(count: int, name: str, value_type: str, size: int, where: str) -> None:
+    """Refuse a numeric compound value with other than `size` numbers per
+    element of `name`."""
+    elements = 1
+    for _, index in parse_path(name):
+        if index is not None:
+            elements *= index[1] - index[0] + 1
+    if count != elements * size:
+        raise ValueError(f"{count} numbers for {elements} {value_type} in {where}")
+
+
 def check_numbers(
     numbers: Sequence[float], kinds: Sequence[str | None], where: str
 ) -> None:

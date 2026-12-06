@@ -23,7 +23,7 @@ from ..ascii.values import (
     read_strings,
     read_surface,
 )
-from ..attribute_paths import parse_path, split_range
+from ..attribute_paths import split_range
 from ..binary import AnyChunk, Chunk, GroupChunk, write_mb
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
@@ -43,7 +43,7 @@ from ..binary.scene_chunks import (
     join_attribute,
 )
 from ..data.node_types import DEFAULT_NODES
-from ..mel import number
+from ..mel import bare_word, number
 from ..resolvers.attribute_specs import FLOAT_KINDS
 from ..resolvers.schema import DATA_TYPE_IDS, TYPE_IDS
 from ..storage.base import data_type_names
@@ -64,6 +64,7 @@ from .common import (
     MESH_ATTRIBUTES,
     Specs,
     attr_from_addattr,
+    check_count,
     check_numbers,
     element_kinds,
     is_mesh,
@@ -265,7 +266,8 @@ class _Builder:
     def node(self, node: MaNode) -> GroupChunk:
         document = self.document
         if node.is_default:
-            first = Chunk(b"SLCT", encode_text(document.tokens(node._index)[-1].text))
+            word = bare_word(document.tokens(node._index)[-1].text)
+            first = Chunk(b"SLCT", encode_text(word))
             node_type = DEFAULT_NODES.get(node.name, "")
             form_type = b"SLCT"
         else:
@@ -393,14 +395,7 @@ class _Builder:
         if value_type in COMPOUND_TAGS:
             tag = COMPOUND_TAGS[value_type]
             kinds = typed_kinds(specs, name, value_type)
-            elements = 1
-            for _, index in parse_path(name):
-                if index is not None:
-                    elements *= index[1] - index[0] + 1
-            if len(texts) != elements * len(kinds):
-                raise ValueError(
-                    f"{len(texts)} numbers for {elements} {value_type} in {where}"
-                )
+            check_count(len(texts), name, value_type, len(kinds), where)
             return tag, self.pack(tag, [number(t) for t in texts], kinds)
         if value_type == "string":
             if not texts:
