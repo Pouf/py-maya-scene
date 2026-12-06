@@ -513,6 +513,12 @@ def test_range_records_hold_the_multis_flags(tmp_path: Path) -> None:
         )
 
 
+def test_float_beyond_its_range_reads_infinite(tmp_path: Path) -> None:
+    path = tmp_path / "huge.ma"
+    path.write_bytes(b'createNode lambert -n "m";\n\tsetAttr ".dc" -1e300;\n')
+    assert py_maya_scene.parse(path).node("m").attr("dc").value == -math.inf
+
+
 @pytest.mark.parametrize("ext", ["mb", "ma"])
 def test_clear_bit_on_data_record(ext: str) -> None:
     # Maya 2022 reports `aiImage.cs` keyable, its `.mb` record has the bit clear
