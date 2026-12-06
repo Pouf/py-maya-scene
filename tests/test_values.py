@@ -159,3 +159,20 @@ _DAMAGED: list[tuple[str, Callable[[], object]]] = [
 def test_damaged_value_words_are_refused(read: Callable[[], object]) -> None:
     with pytest.raises(ValueError):
         read()
+
+
+# Mesh values with no UV set in the pre-2022 grammar, with no "vt" and no "lt".
+# Maya 2022 and 2025 read them with no UV set and store them as our conversion does
+_OLD_NO_UV = [
+    ['"v"', "0", '"e"', "0"],
+    ['"v"', "3", "0", "0", "0", "1", "0", "0", "0", "1", "0",
+     '"e"', "3", "0", "1", '"smooth"', "1", "2", '"smooth"', "2", "0", '"smooth"',
+     '"face"', '"l"', "3", "0", "1", "2"],
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("texts", _OLD_NO_UV, ids=["empty", "face"])
+def test_old_mesh_value_with_no_uv_set(texts: list[str]) -> None:
+    mesh = read_mesh(_DOCUMENT, texts, 1.0, "m.i")
+    assert mesh.uv_sets == []
+    assert mesh_words(mesh, 1.0, "2018ff09", "m.i").split() == texts

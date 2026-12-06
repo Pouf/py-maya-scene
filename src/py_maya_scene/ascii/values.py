@@ -506,7 +506,8 @@ def mesh_words(mesh: geo.Mesh, linear: float, version: str, where: str) -> str:
 class _MeshValue(Words):
     """A `-type "mesh"` value. Maya 2022 and later write `"verts"`,
     `"edges"` and `"faces"` then named sections, older versions `"v"`,
-    `"vt"` and `"e"` then a `"face"` with its `"l"` and `"lt"` per face."""
+    `"vt"` and `"e"` then a `"face"` with its `"l"` and `"lt"` per face,
+    with no `"vt"` and no `"lt"` when the mesh has no UV set."""
 
     def __init__(self, document: Document, texts: list[str], where: str) -> None:
         super().__init__(texts, f"mesh value in {where}")
@@ -639,10 +640,10 @@ class _MeshValue(Words):
             self.word()
             if self.counted(3):
                 raise NotImplementedError(f"mesh value vn normals in {self.where}")
-        if not self.next_is('"vt"'):
-            raise NotImplementedError(f"mesh value without vt in {self.where}")
-        self.word()
-        uvs = self.counted(2)
+        uvs = None
+        if self.next_is('"vt"'):
+            self.word()
+            uvs = self.counted(2)
         self.expect('"e"')
         edges = []
         for _ in range(self.count(3)):
@@ -657,14 +658,17 @@ class _MeshValue(Words):
             self.expect('"face"')
             self.expect('"l"')
             faces += face_words([self.integers(self.count())])
+            if uvs is None:
+                continue
             self.expect('"lt"')
             ids += self.integers(self.count())
             if len(ids) != len(faces):
                 raise ValueError(
                     f"mesh value lt of another size than l in {self.where}"
                 )
+        uv_sets: list[geo.UVSet] = [] if uvs is None else [("map1", uvs, ids)]
         return geo.Mesh(
-            points, edges, faces, [], 0, 0, [("map1", uvs, ids)], 0, [],
+            points, edges, faces, [], 0, 0, uv_sets, 0, [],
             None, None, None, [], b"",
         )  # fmt: skip
 
@@ -751,31 +755,38 @@ def _mesh_words(mesh: geo.Mesh, linear: float) -> str:
 
 def _old_mesh_words(mesh: geo.Mesh, linear: float, where: str) -> str:
     """A `mesh` value as Maya writes it before Maya 2022, which holds the
-    points, one UV set, the edges and faces of one loop."""
+    points, at most one UV set, the edges and faces of one loop."""
     loops_of_faces = face_loops(mesh)
+    uv_set = mesh.uv_sets[0] if mesh.uv_sets else None
     if (
         mesh.normals
         or mesh.colour_sets
-        or len(mesh.uv_sets) != 1
-        or mesh.uv_sets[0][0] != "map1"
+        or len(mesh.uv_sets) > 1
         or mesh.edge_creases is not None
         or mesh.vertex_creases is not None
         or mesh.invisible_faces is not None
         or mesh.pins
         or mesh.sections
         or any(len(loops) != 1 for loops in loops_of_faces)
-        or len(mesh.uv_sets[0][2]) != len(mesh.faces)
-        or min(mesh.uv_sets[0][2], default=0) < 0
+        or (
+            uv_set is not None
+            and (
+                uv_set[0] != "map1"
+                or len(uv_set[2]) != len(mesh.faces)
+                or min(uv_set[2], default=0) < 0
+            )
+        )
     ):
         raise NotImplementedError(f"mesh value of {where} beyond the pre-2022 grammar")
-    _, uvs, ids = mesh.uv_sets[0]
     lines = ["", "", f'\t\t"v"\t{len(mesh.points) // 3}']
     for i in range(0, len(mesh.points), 3):
         point = [float_literal(v / linear) for v in mesh.points[i : i + 3]]
         lines.append("\t\t" + "\t".join(point))
-    lines += ["", f'\t\t"vt"\t{len(uvs) // 2}']
-    for i in range(0, len(uvs), 2):
-        lines.append("\t\t" + "\t".join(float_literal(v) for v in uvs[i : i + 2]))
+    if uv_set is not None:
+        uvs = uv_set[1]
+        lines += ["", f'\t\t"vt"\t{len(uvs) // 2}']
+        for i in range(0, len(uvs), 2):
+            lines.append("\t\t" + "\t".join(float_literal(v) for v in uvs[i : i + 2]))
     lines += ["", f'\t\t"e"\t{len(mesh.edges) // 2}']
     for i in range(0, len(mesh.edges), 2):
         first = mesh.edges[i]
@@ -784,12 +795,14 @@ def _old_mesh_words(mesh: geo.Mesh, linear: float, where: str) -> str:
     corner = 0
     for loops in loops_of_faces:
         loop = loops[0]
-        face_ids = ids[corner : corner + len(loop)]
-        corner += len(loop)
         lines += ["", '\t\t"face"']
         lines.append(
             "\t\t" + "\t".join(['"l"', str(len(loop))] + [str(e) for e in loop])
         )
+        if uv_set is None:
+            continue
+        face_ids = uv_set[2][corner : corner + len(loop)]
+        corner += len(loop)
         lines.append(
             "\t\t" + "\t".join(['"lt"', str(len(loop))] + [str(i) for i in face_ids])
         )
