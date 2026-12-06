@@ -9,10 +9,11 @@ from typing import Callable, Iterator
 import pytest
 
 import py_maya_scene
-from py_maya_scene.ascii.values import mesh_words
-from py_maya_scene.binary import Chunk, GroupChunk, read_mb
+from py_maya_scene.ascii.values import edits_words, mesh_words, strand_data_words
+from py_maya_scene.binary import Chunk, GroupChunk, read_mb, walk
 from py_maya_scene.binary import geometry as geo
 from py_maya_scene.binary import scene_chunks as sc
+from py_maya_scene.binary.plugin_data import StrandChannel, StrandData
 from py_maya_scene.convert.common import AT_CODES, DT_TAGS, MESH_ATTRIBUTES, is_mesh
 from py_maya_scene.data.attribute_specs import ATTRIBUTE_SPECS
 from py_maya_scene.data.node_types import (
@@ -21,6 +22,7 @@ from py_maya_scene.data.node_types import (
     PARENT_TYPES,
     TYPE_NAMES,
 )
+from py_maya_scene.mel import check_words
 from py_maya_scene.models import Scene
 from py_maya_scene.resolvers import schema
 from py_maya_scene.storage.mb import MbScene
@@ -1064,6 +1066,38 @@ def test_convert_finds_data_types_plug_leaves_out(tmp_path: Path) -> None:
         assert line in text
 
 
+# Words that would not read back as one bare word
+_NOT_WORDS = ["", "a b", "a;b", '"q"', "//c", "(", "+"]
+
+
+@pytest.mark.parametrize("name", _NOT_WORDS)
+def test_strand_words_must_read_back(name: str) -> None:
+    channel = StrandChannel(name, 1, 0, [1.0])
+    with pytest.raises(ValueError):
+        strand_data_words(StrandData("PGYS10", "groom", [channel]))
+    with pytest.raises(ValueError):
+        strand_data_words(StrandData("PGYS10", name, []))
+
+
+@pytest.mark.parametrize("name", _NOT_WORDS)
+def test_bare_edit_words_must_read_back(name: str) -> None:
+    """Maya 2018 to 2022 write the node of an addAttr edit as a bare word."""
+    edit = sc.ReferenceEdit(1, None, [name, "note", "nt", ""])
+    edits = sc.ReferenceEdits("aRN", [[("aRN", [edit])], []])
+    assert edits_words(edits, "2024")
+    with pytest.raises(ValueError):
+        edits_words(edits, "2022")
+
+
+@pytest.mark.parametrize(
+    "text", [' -nodeType "a";x', '  -nodeType "a"', ' "a" + "b"', ' ( "a"', " -nt\t(a)"]
+)
+def test_requires_words_must_read_back(text: str) -> None:
+    check_words(' -nodeType "a b" -dataType "c" (a)')
+    with pytest.raises(ValueError):
+        check_words(text)
+
+
 @pytest.mark.parametrize(
     "words",
     [
@@ -1140,6 +1174,108 @@ def test_convert_refuses_what_it_cannot_place() -> None:
         scene.convert("mb")
     with pytest.raises(ValueError):
         scene.convert("obj")
+
+
+def _first_chunk(storage: MbScene, tag: bytes) -> Chunk:
+    for _, chunk in walk(storage._root):
+        if isinstance(chunk, Chunk) and chunk.tag == tag:
+            return chunk
+    raise AssertionError(tag)
+
+
+def _replace(tag: bytes, data: bytes) -> Callable[[MbScene], None]:
+    return lambda storage: setattr(_first_chunk(storage, tag), "data", data)
+
+
+def _add_plugin(requires: str, node_types: dict[int, str]) -> Callable[[MbScene], None]:
+    plugin = sc.Plugin("aPlugin", "1.0", requires, node_types)
+    chunk = Chunk(b"PLUG", sc.encode_plugin(plugin))
+    return lambda storage: storage._header.chunks.append(chunk)
+
+
+def _renamed_value(storage: MbScene) -> None:
+    chunk = _first_chunk(storage, b"DBLE")
+    _, flags, raw = sc.split_attribute(chunk.data)
+    chunk.data = sc.join_attribute("", flags, raw)
+
+
+def _nul_string(storage: MbScene) -> None:
+    chunk = _first_chunk(storage, b"STR ")
+    name, flags, _ = sc.split_attribute(chunk.data)
+    chunk.data = sc.join_attribute(name, flags, b"a\x00b\x00")
+
+
+def _short_double3(storage: MbScene) -> None:
+    chunk = _first_chunk(storage, b"DBL3")
+    chunk.data = chunk.data[:-8]
+
+
+def _double2_tag(storage: MbScene) -> None:
+    _first_chunk(storage, b"DBL3").tag = b"DBL2"
+
+
+# Damaged `.mb` headers, names and values that would write a `.ma` Maya reads
+# otherwise, or that would not convert back
+_DAMAGED_MB: list[tuple[str, Callable[[MbScene], None]]] = [
+    ("linear unit", _replace(b"LUNI", b"parsec")),
+    ("time unit", _replace(b"TUNI", b"0fps")),
+    ("date", _replace(b"CHNG", b"today\nx")),
+    ("version", _replace(b"VERS", b"2025\nx")),
+    ("default node name", _replace(b"SLCT", b":time1 x;y")),
+    ("unknown default node", _replace(b"SLCT", b":parsec")),
+    ("requires", _add_plugin(' -nodeType "a";x', {})),
+    ("plugin type name", _add_plugin("", {schema.TYPE_IDS["transform"]: "a b"})),
+    ("attribute name", _renamed_value),
+    ("NUL in a string", _nul_string),
+    ("short double3", _short_double3),
+    ("double2 of 3 numbers", _double2_tag),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "damage", [d for _, d in _DAMAGED_MB], ids=[n for n, _ in _DAMAGED_MB]
+)
+def test_convert_refuses_damaged_mb(
+    damage: Callable[[MbScene], None], tmp_path: Path
+) -> None:
+    storage = MbScene((SAMPLES / "maya2025" / "geometry.mb").read_bytes())
+    damage(storage)
+    path = tmp_path / "damaged.mb"
+    path.write_bytes(storage.to_bytes())
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).convert("ma")
+
+
+# Damaged `.ma` statements that would write a `.mb` Maya reads otherwise
+_DAMAGED_MA = [
+    ("linear unit", b"-l centimeter", b"-l parsec"),
+    ("quoted default node", b"select -ne :time1;", b'select -ne ":time1";'),
+    ("NUL in an edit", b'"|renamedGrp|e:refCube"', b'"|renamedGrp|e:ref\x00Cube"'),
+    ("attribute of no node", b'setAttr ".', b'setAttr "9.'),
+    ("empty attribute name", b'setAttr ".', b'setAttr "..'),
+]
+
+
+@pytest.mark.parametrize(
+    "old, new", [d[1:] for d in _DAMAGED_MA], ids=[d[0] for d in _DAMAGED_MA]
+)
+def test_convert_refuses_damaged_ma(old: bytes, new: bytes, tmp_path: Path) -> None:
+    data = (SAMPLES / "maya2025" / "refedits_renamed.ma").read_bytes()
+    assert old in data
+    path = tmp_path / "damaged.ma"
+    path.write_bytes(data.replace(old, new, 1))
+    with pytest.raises(ValueError):
+        py_maya_scene.parse(path).convert("mb")
+
+
+def test_convert_keeps_what_follows_the_last_header(tmp_path: Path) -> None:
+    """A file whose trailer is missing loses nothing."""
+    storage = MbScene((SAMPLES / "maya2025" / "units.mb").read_bytes())
+    storage._root.chunks.remove(storage._trailer)
+    path = tmp_path / "no_trailer.mb"
+    path.write_bytes(storage.to_bytes())
+    scene = py_maya_scene.parse(path)
+    assert len(scene.convert("ma").connections) == len(scene.connections) > 0
 
 
 def _mesh(edges: list[int], current_uv: int) -> geo.Mesh:

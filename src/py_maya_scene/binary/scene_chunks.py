@@ -85,8 +85,8 @@ def decode_crea(data: bytes) -> Crea:
 
 
 def encode_crea(crea: Crea) -> bytes:
-    parent = b"" if crea.parent is None else encode_text(crea.parent) + b"\x00"
-    return bytes((crea.flags,)) + encode_text(crea.name) + b"\x00" + parent + crea.uuid
+    parent = b"" if crea.parent is None else encode_string(crea.parent)
+    return bytes((crea.flags,)) + encode_string(crea.name) + parent + crea.uuid
 
 
 def format_uuid(raw: bytes) -> str:
@@ -115,7 +115,7 @@ def split_attribute(data: bytes) -> tuple[str, int, bytes]:
 
 
 def join_attribute(name: str, flags: int, value: bytes) -> bytes:
-    return encode_text(name) + b"\x00" + bytes((flags,)) + value
+    return encode_string(name) + bytes((flags,)) + value
 
 
 def decode_double(value: bytes) -> float:
@@ -549,6 +549,8 @@ def decode_string(value: bytes) -> str:
 
 
 def encode_string(text: str) -> bytes:
+    if "\x00" in text:
+        raise ValueError(f"{text!r} holds a NUL character")
     return encode_text(text) + b"\x00"
 
 
@@ -984,7 +986,7 @@ def decode_metadata(data: bytes) -> str:
 
 
 def encode_metadata(text: str) -> bytes:
-    return _METADATA_HEAD + encode_text(text) + b"\x00"
+    return _METADATA_HEAD + encode_string(text)
 
 
 # Edit kind > number of strings after it

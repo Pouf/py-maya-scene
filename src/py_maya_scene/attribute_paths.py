@@ -10,7 +10,8 @@ from typing import Optional, Tuple
 Component = Tuple[str, Optional[Tuple[int, int]]]
 
 # An attribute name with an optional index or index range, like `pt[0:9]`
-_COMPONENT = re.compile(r"([^.\[\]]+)(?:\[(\d+)(?::(\d+))?\])?")
+_COMPONENT = re.compile(r"([^.\[\]]+)(?:\[([0-9]+)(?::([0-9]+))?\])?")
+_PATH = re.compile(rf"{_COMPONENT.pattern}(?:\.{_COMPONENT.pattern})*")
 _INDEX = re.compile(r"\[[^\]]*\]")
 
 
@@ -32,6 +33,12 @@ def parse_path(name: str) -> list[Component]:
         else:
             components.append((attribute, (int(first), int(last or first))))
     return components
+
+
+def check_path(name: str) -> None:
+    """`ValueError` unless `name` is an attribute path."""
+    if not _PATH.fullmatch(name):
+        raise ValueError(f"{name!r} is not an attribute path")
 
 
 def path_name(path: list[Component]) -> str:
