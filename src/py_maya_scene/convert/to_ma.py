@@ -13,6 +13,7 @@ from ..ascii.values import (
     mesh_words,
     poly_faces_words,
     sparse_words,
+    strand_data_words,
     strings_words,
     surface_words,
 )
@@ -20,6 +21,7 @@ from ..attribute_paths import element_width, index_text, split_range
 from ..binary import Chunk, GroupChunk
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
+from ..binary.plugin_data import decode_strand_data
 from ..binary.scene_chunks import (
     ALTERED_BIT,
     CREA_LOCKED,
@@ -291,7 +293,16 @@ class _Writer:
         elif tag == b"LATT":
             value = lattice_words(geo.decode_lattice(raw))
         else:
-            raise NotImplementedError(f"{tag.decode('latin-1')} values of {name}")
+            # A plugin data value, tagged with its type id
+            data_type = self.mb._plugin_types.get(int.from_bytes(tag, "big"))
+            if data_type == "pgYetiMayaData":
+                value = quote(sc.decode_text(raw))
+            elif data_type == "pgYetiMayaStrandData":
+                value = strand_data_words(decode_strand_data(raw))
+            else:
+                what = data_type or tag.decode("latin-1")
+                raise NotImplementedError(f"{what} values of {name}")
+            return [" ".join(words + [target, f"-type {quote(data_type)}", value])]
         return [" ".join(words + [target, f"-type {quote(DT_NAMES[tag])}", value])]
 
     def numbers(
