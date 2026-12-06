@@ -435,8 +435,9 @@ the scene's linear unit:
 Maya 2019 writes `"v"` count and points, `"vt"` count and u v, `"e"`
 count and per edge 2 vertices and `"smooth"` or `"hard"`, then per face
 `"face"`, `"l"` with an edge count and the edges, and `"lt"` with a count
-and the UV indices of its one UV set. It has no words for anything else.
-Maya 2020 and 2021 were not checked.
+and the UV indices of its one UV set. A mesh with no UV set has no `"vt"`
+and no `"lt"`, and Maya 2022 and 2025 read it with no set. It has no words
+for anything else. Maya 2020 and 2021 were not checked.
 
 When Maya reads a mesh value from `.ma`, it sets the normals flag, makes
 every colour set RGBA, gives no index list to a set with no values and loads
