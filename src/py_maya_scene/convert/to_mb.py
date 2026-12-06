@@ -104,6 +104,7 @@ class _Builder:
         return self.document.read(token.text)
 
     def build(self) -> bytes:
+        self.units.check()
         document = self.document
         references: list[GroupChunk] = []
         top_references: list[GroupChunk] = []
