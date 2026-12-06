@@ -61,7 +61,9 @@ the plugin. Two production type ids (`0x58000300`, `0x58000301`) are not
 listed by any `PLUG` chunk of their files. A `.ma` names plugin node types in
 its `requires` statements but never their ids. A `.mb` node whose form type is
 not the id the plugin registers opens as an `unknown` node with no values,
-plugin loaded or not.
+plugin loaded or not. `PLUG` lists the plugin's data types the same way,
+after its node types. Maya 2022 saving a file without the plugin keeps the
+`requires` flags but lists no type ids.
 
 A few node types exist in GUI Maya only, mayapy cannot create them.
 `nodeGraphEditorInfo` (`NGEI`), the Node Editor's saved tabs, is the one
@@ -474,6 +476,33 @@ surfaces of the fixture, probe and production twins.
 `-type "lattice"`: three u16 division counts (s, t, u), then x, y, z and a
 weight of 1 as doubles per point, with no point count. `.ma` writes the
 divisions, the point count, then x, y, z per point.
+
+### Plugin data values
+
+The chunk of a plugin data value is tagged with the data type's id, as
+`PLUG` lists it. Its bytes are what the plugin writes, so each type needs a
+reader of its own. Measured on Yeti 2.2.10 grooms that Maya 2018 saved in
+both formats:
+
+- `pgYetiMayaData` holds a base64 XML text. `.ma` writes it as one string,
+  `.mb` holds the same bytes with no ending null. Maya leaves flag bit `0x20`
+  clear on every such chunk of the production `.mb` files.
+- `pgYetiMayaStrandData` holds a groom's strands. `.ma` writes bare words, a
+  format word, `PGYS10` so far, the groom's name and a channel count, then
+  per channel its name, kind, flag, item count and numbers. Kind 0 holds
+  whole numbers, 1 floats and 2 float triples. `.mb` holds the same in
+  little-endian order, a string as a u32 length then its bytes, counts as
+  u32, kinds, flags and whole numbers as i32, floats as float32. `.ma`
+  spells floats like `%g`, with 6 significant digits, so it holds less than
+  the `.mb`. Maya's own `.ma` is token for token the `%g` of its `.mb`
+  floats, 29039 of 29039. Maya 2018 with Yeti loaded reads those words into
+  the same float32 values a direct conversion writes. Yeti keeps channels by
+  name, so a save may reorder them, and it drops `s` and `t` when the
+  groom's mesh is not loaded.
+
+Maya 2018 with Yeti 2.2.10 saving 8 production `.ma` grooms as `.mb` writes
+the same `PLUG` chunk as a direct conversion, with the three data type ids,
+and the same bytes for every other chunk of the Yeti nodes, 2321 of 2321.
 
 ### Component lists (`CMP#`)
 

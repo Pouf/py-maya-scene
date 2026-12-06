@@ -4,10 +4,11 @@ centimetres in the stored values, `linear` is centimetres per scene unit."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
+from ..binary.plugin_data import STRAND_WIDTHS, StrandChannel, StrandData
 from ..mel import float_literal, number, number_literal, quote
 from ..units import scene_value
 
@@ -343,6 +344,47 @@ def lattice_words(lattice: geo.Lattice) -> str:
         points += [number_literal(v) for v in lattice.points[start : start + 3]]
     words = [str(d) for d in lattice.divisions] + [str(len(points) // 3)]
     return " ".join(words + points)
+
+
+# Plugin data
+
+
+def read_strand_data(document: Document, texts: list[str]) -> StrandData:
+    """A format word, the groom's name and a channel count, then per channel
+    its name, kind, flag, item count and numbers, all bare words."""
+    words = Words(texts, "strand data")
+    format_word = document.read(words.word())
+    name = document.read(words.word())
+    channels = []
+    # A channel takes 4 words at least
+    for _ in range(words.count(4)):
+        channel = document.read(words.word())
+        kind = words.integer()
+        flag = words.integer()
+        if kind not in STRAND_WIDTHS:
+            raise ValueError(f"strand channel {channel} of kind {kind}")
+        size = STRAND_WIDTHS[kind] * words.count(STRAND_WIDTHS[kind])
+        values: Sequence[float]
+        if kind == 0:
+            values = words.integers(size)
+        else:
+            values = [float(t) for t in words.take(size)]
+        channels.append(StrandChannel(channel, kind, flag, values))
+    words.end()
+    return StrandData(format_word, name, channels)
+
+
+def strand_data_words(data: StrandData) -> str:
+    """Floats with 6 significant digits, as Yeti writes them."""
+    words = [data.format, data.name, str(len(data.channels))]
+    for channel in data.channels:
+        items = len(channel.values) // STRAND_WIDTHS[channel.kind]
+        words += [channel.name, str(channel.kind), str(channel.flag), str(items)]
+        if channel.kind == 0:
+            words += [str(v) for v in channel.values]
+        else:
+            words += [f"{v:g}" for v in channel.values]
+    return " ".join(words)
 
 
 # Mesh faces, as `.mb` and `polyFaces` store them

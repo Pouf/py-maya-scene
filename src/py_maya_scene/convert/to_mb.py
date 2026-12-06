@@ -19,6 +19,7 @@ from ..ascii.values import (
     read_mesh,
     read_poly_faces,
     read_sparse,
+    read_strand_data,
     read_strings,
     read_surface,
 )
@@ -26,6 +27,7 @@ from ..attribute_paths import parse_path, split_range
 from ..binary import AnyChunk, Chunk, GroupChunk, write_mb
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
+from ..binary.plugin_data import encode_strand_data
 from ..binary.scene_chunks import (
     ALTERED_BIT,
     COMPOUND_TAGS,
@@ -43,7 +45,7 @@ from ..binary.scene_chunks import (
 from ..data.node_types import DEFAULT_NODES
 from ..mel import number
 from ..resolvers.attribute_specs import FLOAT_KINDS
-from ..resolvers.schema import TYPE_IDS
+from ..resolvers.schema import DATA_TYPE_IDS, TYPE_IDS
 from ..storage.ma import (
     AddAttr,
     MaInstance,
@@ -79,6 +81,7 @@ _MESH_READS = MESH_ATTRIBUTES | {"uvst", "clst", "cuvs", "ccls", "gtag"}
 # Data types whose empty value Maya leaves out when it saves either format
 _EMPTY_DATA = ("TdataCompound", "newParticles")
 _LAST_MODIFIED = re.compile(r"//Last modified: ([^\r\n]*)")
+_DATA_TYPE = re.compile(r'-(?:dataType|dt) "([^"]*)"')
 
 
 def to_mb(ma: MaScene) -> bytes:
@@ -195,6 +198,10 @@ class _Builder:
                         f"node type {name} of plugin {plugin.name}"
                     )
                 node_types[TYPE_IDS[name]] = name
+            # Maya lists the data types whose ids it knows, none without the plugin
+            for name in _DATA_TYPE.findall(plugin.requires):
+                if name in DATA_TYPE_IDS:
+                    node_types[DATA_TYPE_IDS[name]] = name
             plug = sc.Plugin(plugin.name, plugin.version, plugin.requires, node_types)
             chunks.append(Chunk(b"PLUG", sc.encode_plugin(plug)))
         return GroupChunk(b"FOR8", b"HEAD", list(chunks))
@@ -362,6 +369,9 @@ class _Builder:
         if not values and statement.value_type is None:
             return chunks + [Chunk(b"FLGS", join_attribute(name, byte, b""))]
         tag, raw = self.value(statement, specs, node_type)
+        # Maya leaves FLAG_BYTE off Yeti's XML data
+        if statement.value_type == "pgYetiMayaData":
+            byte &= ~FLAG_BYTE
         return chunks + [Chunk(tag, join_attribute(name, byte, raw))]
 
     def value(
@@ -420,6 +430,14 @@ class _Builder:
         if value_type == "mesh":
             mesh = read_mesh(self.document, texts, self.units.centimetres, where)
             return b"MESH", geo.encode_mesh(mesh)
+        if value_type == "pgYetiMayaData":
+            if len(texts) != 1:
+                raise ValueError(f"{len(texts)} words for {where}")
+            text = self.text(statement.values[0])
+            return _data_tag(value_type, where), sc.encode_text(text)
+        if value_type == "pgYetiMayaStrandData":
+            strands = read_strand_data(self.document, texts)
+            return _data_tag(value_type, where), encode_strand_data(strands)
         raise NotImplementedError(f"{value_type} values of {where}")
 
     def pack(self, tag: bytes, numbers: list[float], kinds: list[str | None]) -> bytes:
@@ -443,6 +461,13 @@ class _Builder:
                 internal.append((index, _internal(value, kind, size)))
             elements.append(internal)
         return sc.encode_sparse(elements)
+
+
+def _data_tag(data_type: str, where: str) -> bytes:
+    """The tag of a plugin data value, its type id."""
+    if data_type not in DATA_TYPE_IDS:
+        raise NotImplementedError(f"{data_type} values of {where}")
+    return DATA_TYPE_IDS[data_type].to_bytes(4, "big")
 
 
 def _internal(value: float, kind: str | None, size: float) -> float:
