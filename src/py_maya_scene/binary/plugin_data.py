@@ -25,8 +25,8 @@ class StrandChannel(NamedTuple):
 
 
 class StrandData(NamedTuple):
-    """`pgYetiMayaStrandData`, the strands of a Yeti groom: a format word, the
-    groom's name, then its channels. Little-endian, unlike the chunks."""
+    """`pgYetiMayaStrandData`, the strands of a Yeti groom. A format word,
+    the groom's name, then its channels, little-endian unlike the chunks."""
 
     format: str
     name: str
