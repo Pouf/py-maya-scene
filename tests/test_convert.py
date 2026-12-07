@@ -88,6 +88,9 @@ def test_codecs_rebuild_the_bytes(path: Path) -> None:
             decode, encode = GEOMETRY[chunk.tag]
             raw = sc.split_attribute(data)[2]
             assert encode(decode(raw)) == raw  # ty: ignore[invalid-argument-type]
+            if chunk.tag == b"NRBS":
+                trim = geo.decode_nurbs_surface(raw).trim
+                assert geo.encode_trim(geo.decode_trim(trim)) == trim
         elif chunk.tag == b"I64#":
             raw = sc.split_attribute(data)[2]
             assert sc.pack_numbers("q", sc.decode_int64s(raw)) == raw
@@ -152,6 +155,8 @@ def _state(scene: Scene) -> dict[str, object]:
             root = attribute.name.split("[")[0]
             if is_mesh(node.type) and root in MESH_ATTRIBUTES | {"o", "ci"}:
                 continue  # one MESH chunk in .mb, compared apart
+            if node.type == "nurbsSurface" and root == "tf":
+                continue  # in the cc record in .mb, compared apart
             try:
                 value: object = attribute.value
             except (NotImplementedError, KeyError, ValueError):
@@ -213,6 +218,10 @@ def test_round_trip_keeps_the_geometry(path: Path) -> None:
             # `.ma` to `.mb` puts them in the geometry too
             assert isinstance(again, geo.Mesh)
             again = again._replace(sections=b"")
+        if isinstance(value, geo.NurbsSurface) and isinstance(again, geo.NurbsSurface):
+            # Trim curve points take a unit change, to the last bit
+            value = list(value[:-1]) + [geo.decode_trim(value.trim)]
+            again = list(again[:-1]) + [geo.decode_trim(again.trim)]
         assert _same(list(again), list(value)), key  # ty: ignore[invalid-argument-type]
 
 
@@ -236,6 +245,64 @@ def test_convert_array_values_as_maya(version: str) -> None:
     assert _array_values(_binary(py_maya_scene.parse(path.with_suffix(".ma")))) == maya
     back = py_maya_scene.parse(path.with_suffix(".mb")).convert("ma")
     assert _array_values(_binary(back)) == maya
+
+
+def _surfaces(data: bytes) -> dict[str, list[object]]:
+    """The `NRBS` records of a `.mb`, by node, with their trim faces decoded."""
+    found = {}
+    for group, chunk in _chunks(data):
+        first = group.chunks[0]
+        if chunk.tag == b"NRBS" and isinstance(first, Chunk):
+            surface = geo.decode_nurbs_surface(sc.split_attribute(chunk.data)[2])
+            parts = list(surface[:-1]) + [geo.decode_trim(surface.trim)]
+            found[sc.decode_crea(first.data).name] = parts
+    return found
+
+
+@pytest.mark.parametrize("version", ["maya2022", "maya2025"])
+def test_convert_trims_as_maya(version: str) -> None:
+    """The `cc` and `tf[n]` statements of Maya's `.ma` give the `NRBS`
+    records of Maya's `.mb`, to the last bit of a unit change."""
+    path = SAMPLES / version / "trims"
+    maya = _surfaces(path.with_suffix(".mb").read_bytes())
+    ours = _surfaces(_binary(py_maya_scene.parse(path.with_suffix(".ma"))))
+    assert maya.keys() == ours.keys()
+    faces = 0
+    for name, surface in maya.items():
+        assert _same(ours[name], surface), name
+        faces += len(surface[-1])  # ty: ignore[invalid-argument-type]
+    assert faces == 7
+
+
+def test_convert_refuses_trims_maya_drops(tmp_path: Path) -> None:
+    """Maya's `.ma` keeps the trims of a surface shape's `cc` only."""
+    storage = MbScene((SAMPLES / "maya2025" / "trims.mb").read_bytes())
+    chunk = _first_chunk(storage, b"NRBS")
+    _, flags, raw = sc.split_attribute(chunk.data)
+    assert geo.decode_nurbs_surface(raw).trim != b"N"
+    chunk.data = sc.join_attribute("cached", flags, raw)
+    path = tmp_path / "trims.mb"
+    path.write_bytes(storage.to_bytes())
+    with pytest.raises(ValueError, match="trimmed"):
+        py_maya_scene.parse(path).convert("ma")
+
+
+@pytest.mark.parametrize(
+    "old, new, error",
+    [
+        (b'".tf[0]"', b'".tf[1]"', ValueError),
+        (b'setAttr ".tf[0]"', b'setAttr -l on ".tf[0]"', NotImplementedError),
+    ],
+    ids=["out of order", "flags"],
+)
+def test_convert_refuses_damaged_trim_faces(
+    old: bytes, new: bytes, error: type[Exception], tmp_path: Path
+) -> None:
+    data = (SAMPLES / "maya2025" / "trims.ma").read_bytes()
+    path = tmp_path / "trims.ma"
+    path.write_bytes(data.replace(old, new, 1))
+    with pytest.raises(error):
+        py_maya_scene.parse(path).convert("mb")
 
 
 EDITOR_TABS = b"""//Maya ASCII 2022 scene

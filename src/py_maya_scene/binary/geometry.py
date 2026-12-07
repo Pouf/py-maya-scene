@@ -233,8 +233,7 @@ class NurbsCurve(NamedTuple):
     points: list[float]
 
 
-def decode_nurbs_curve(value: bytes) -> NurbsCurve:
-    cursor = Cursor(value)
+def _read_curve(cursor: Cursor) -> NurbsCurve:
     degree, spans, form = cursor.u32(), cursor.u32(), cursor.u32()
     rational = bool(cursor.array("B", 1)[0])
     dimension = cursor.u32()
@@ -243,9 +242,15 @@ def decode_nurbs_curve(value: bytes) -> NurbsCurve:
     knots = cursor.array("d", cursor.u32())
     count = cursor.u32() * (dimension + rational)
     points = cursor.array("d", count)
+    return NurbsCurve(degree, spans, form, rational, dimension, knots, points)
+
+
+def decode_nurbs_curve(value: bytes) -> NurbsCurve:
+    cursor = Cursor(value)
+    curve = _read_curve(cursor)
     if cursor.pos != len(value):
         raise ValueError("unexpected bytes after a NURBS curve")
-    return NurbsCurve(degree, spans, form, rational, dimension, knots, points)
+    return curve
 
 
 def encode_nurbs_curve(curve: NurbsCurve) -> bytes:
@@ -267,7 +272,7 @@ def encode_nurbs_curve(curve: NurbsCurve) -> bytes:
 class NurbsSurface(NamedTuple):
     """`NRBS`, degree, spans and form in u and v, control points in
     centimetres (x y z, plus the weight when rational). `trim` is `N` for an
-    untrimmed surface, else `T` and the trim curves, not decoded."""
+    untrimmed surface, else `T` and the trim faces (`decode_trim`)."""
 
     degree_u: int
     degree_v: int
@@ -332,6 +337,85 @@ def encode_nurbs_surface(surface: NurbsSurface) -> bytes:
             surface.trim,
         )
     )
+
+
+class TrimEdge(NamedTuple):
+    """An edge of a trim boundary, as curves in object space then as curves
+    in the surface's UV space, each followed by numbers whose meaning is not
+    known, a double, a u32 and an int32, then a u32 and a double."""
+
+    curves: list[NurbsCurve]
+    numbers: tuple[float, int, int]
+    uv_curves: list[NurbsCurve]
+    uv_numbers: tuple[int, float]
+
+
+class TrimBoundary(NamedTuple):
+    """`kind` 0 for the outer boundary of a face and 1 for a hole, then a
+    number per edge whose meaning is not known."""
+
+    kind: int
+    edge_numbers: list[int]
+    edges: list[TrimEdge]
+
+
+class TrimFace(NamedTuple):
+    """A region a trimmed surface keeps, `flipped` after a reverse."""
+
+    flipped: bool
+    boundaries: list[TrimBoundary]
+
+
+def decode_trim(trim: bytes) -> list[TrimFace]:
+    """The trim faces of a surface's `trim` bytes, none when untrimmed."""
+    if trim == b"N":
+        return []
+    cursor = Cursor(trim)
+    if cursor.take(1) != b"T":
+        raise ValueError("unexpected end of a NURBS surface")
+    faces = []
+    for _ in range(cursor.u32()):
+        flipped = bool(cursor.array("B", 1)[0])
+        boundaries = []
+        for _ in range(cursor.u32()):
+            kind, count = cursor.u32(), cursor.u32()
+            edge_numbers = cursor.array("I", count)
+            edges = []
+            for _ in range(count):
+                curves = [_read_curve(cursor) for _ in range(cursor.u32())]
+                numbers = (cursor.double(), cursor.u32(), cursor.array("i", 1)[0])
+                uv_curves = [_read_curve(cursor) for _ in range(cursor.u32())]
+                uv_numbers = (cursor.u32(), cursor.double())
+                edges.append(TrimEdge(curves, numbers, uv_curves, uv_numbers))
+            boundaries.append(TrimBoundary(kind, edge_numbers, edges))
+        faces.append(TrimFace(flipped, boundaries))
+    if not faces:
+        raise ValueError("trimmed NURBS surface with no trim face")
+    if cursor.pos != len(trim):
+        raise ValueError("unexpected bytes after the trim faces")
+    return faces
+
+
+def encode_trim(faces: list[TrimFace]) -> bytes:
+    if not faces:
+        return b"N"
+    parts = [b"T", encode_u32(len(faces))]
+    for face in faces:
+        parts += [bytes((face.flipped,)), encode_u32(len(face.boundaries))]
+        for boundary in face.boundaries:
+            parts += [encode_u32(boundary.kind), encode_u32(len(boundary.edges))]
+            parts.append(pack_numbers("I", boundary.edge_numbers))
+            for edge in boundary.edges:
+                parts.append(encode_u32(len(edge.curves)))
+                parts += [encode_nurbs_curve(curve) for curve in edge.curves]
+                number, first, second = edge.numbers
+                parts += [pack_numbers("d", [number]), encode_u32(first)]
+                parts.append(pack_numbers("i", [second]))
+                parts.append(encode_u32(len(edge.uv_curves)))
+                parts += [encode_nurbs_curve(curve) for curve in edge.uv_curves]
+                first, number = edge.uv_numbers
+                parts += [encode_u32(first), pack_numbers("d", [number])]
+    return b"".join(parts)
 
 
 class Lattice(NamedTuple):
