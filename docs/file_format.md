@@ -268,7 +268,19 @@ inches, metres and degrees, its `.ma` saved again as `.mb`.
 | `I32#`, `DBL#`, `FLT#` | int32, double or 32-bit float values with no count, the chunk size gives it (`Int32Array`, `doubleArray`, `floatArray`) |
 | `PNT#` | 4 doubles per point, no count |
 | `VEC#` | 3 doubles per vector, no count |
+| `MAT#` | 16 doubles per matrix, no count (`matrixArray`) |
+| `I64#` | int64 values, no count (`Int64Array`) |
 | `MATR` | 16 doubles, or 328 bytes for an `xform` matrix |
+
+`.ma` writes a `matrixArray` as a count then 16 numbers per matrix, never
+converted to the scene's units. It writes an `Int64Array` as a count of
+32-bit halves, then the low and the high half of each number, both
+unsigned (`-1` is `2 4294967295 4294967295`). Maya reads the low half as a
+signed number, so when its top bit is set the high half reads as all ones,
+whatever it says. It drops the last half of an odd count and wraps halves
+beyond 32 bits. Measured with MEL `setAttr` on Maya 2022 and 2025, whose
+`.ma` files reopen to the same `.mb` records. py_maya_scene refuses the
+halves Maya would read otherwise.
 
 `.ma` writes a range of more than a few hundred elements as several
 statements (`.uvst[0].uvsp[0:249]`, then `[250:499]`, and `polyFaces` every

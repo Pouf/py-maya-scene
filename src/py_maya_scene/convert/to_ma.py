@@ -8,6 +8,7 @@ from ..ascii.values import (
     component_data_words,
     curve_words,
     edits_words,
+    int64_words,
     lattice_words,
     matrix_words,
     mesh_words,
@@ -274,7 +275,9 @@ class _Writer:
             value = strings_words(sc.decode_string_array(raw), braces)
         elif tag == b"CMP#":
             value = strings_words(sc.decode_components(raw))
-        elif tag in (b"I32#", b"DBL#", b"PNT#", b"VEC#"):
+        elif tag == b"I64#":
+            value = int64_words(sc.decode_int64s(raw), name)
+        elif tag in (b"I32#", b"DBL#", b"PNT#", b"VEC#", b"MAT#"):
             data = sc.decode_data(tag, raw)
             assert isinstance(data, list)
             numbers = []
