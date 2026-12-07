@@ -185,6 +185,8 @@ def test_int64_words() -> None:
         " 2147483647 2147483647"
     )
     assert read_int64s(words.split(), "n.a") == values
+    assert int64_words([], "n.a") == "0"
+    assert read_int64s(["0"], "n.a") == []
     with pytest.raises(ValueError):
         int64_words([(1 << 32) + (1 << 31)], "n.a")
 
