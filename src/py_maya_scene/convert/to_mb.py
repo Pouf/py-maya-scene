@@ -14,6 +14,7 @@ from ..ascii.values import (
     read_component_data,
     read_curve,
     read_edits,
+    read_int64s,
     read_lattice,
     read_matrix,
     read_mesh,
@@ -412,6 +413,8 @@ class _Builder:
             return tag, sc.encode_data(tag, read_array(texts, ARRAY_SIZES[value_type]))
         if value_type == "matrix":
             return b"MATR", sc.encode_data(b"MATR", read_matrix(texts))
+        if value_type == "Int64Array":
+            return b"I64#", sc.pack_numbers("q", read_int64s(texts, where))
         if value_type == "dataReferenceEdits":
             edits, _ = read_edits(self.document, texts)
             return b"REFE", sc.encode_reference_edits(edits)

@@ -88,7 +88,10 @@ def test_codecs_rebuild_the_bytes(path: Path) -> None:
             decode, encode = GEOMETRY[chunk.tag]
             raw = sc.split_attribute(data)[2]
             assert encode(decode(raw)) == raw  # ty: ignore[invalid-argument-type]
-        elif chunk.tag in (b"I32#", b"DBL#", b"PNT#", b"VEC#", b"CMP#"):
+        elif chunk.tag == b"I64#":
+            raw = sc.split_attribute(data)[2]
+            assert sc.pack_numbers("q", sc.decode_int64s(raw)) == raw
+        elif chunk.tag in (b"I32#", b"DBL#", b"PNT#", b"VEC#", b"MAT#", b"CMP#"):
             raw = sc.split_attribute(data)[2]
             if chunk.tag == b"CMP#":
                 assert sc.decode_components(
@@ -211,6 +214,28 @@ def test_round_trip_keeps_the_geometry(path: Path) -> None:
             assert isinstance(again, geo.Mesh)
             again = again._replace(sections=b"")
         assert _same(list(again), list(value)), key  # ty: ignore[invalid-argument-type]
+
+
+def _array_values(data: bytes) -> dict[tuple[str, str], bytes]:
+    found = {}
+    for group, chunk in _chunks(data):
+        first = group.chunks[0]
+        if chunk.tag in (b"I64#", b"MAT#") and isinstance(first, Chunk):
+            name = sc.split_attribute(chunk.data)[0]
+            found[(sc.decode_crea(first.data).name, name)] = chunk.data
+    return found
+
+
+@pytest.mark.parametrize("version", ["maya2022", "maya2025"])
+def test_convert_array_values_as_maya(version: str) -> None:
+    """Int64Array and matrixArray values of Maya's `.ma` give the records of
+    Maya's `.mb`, which go to `.ma` and back unchanged."""
+    path = SAMPLES / version / "arrays"
+    maya = _array_values(path.with_suffix(".mb").read_bytes())
+    assert len(maya) == 7
+    assert _array_values(_binary(py_maya_scene.parse(path.with_suffix(".ma")))) == maya
+    back = py_maya_scene.parse(path.with_suffix(".mb")).convert("ma")
+    assert _array_values(_binary(back)) == maya
 
 
 EDITOR_TABS = b"""//Maya ASCII 2022 scene
