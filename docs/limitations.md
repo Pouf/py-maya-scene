@@ -108,7 +108,9 @@ converted.
 - Refused with `ValueError`:
   - numbers of an attribute no schema knows, such as those of plugin nodes
     with no dump added, unless they are 0, since their unit is not known;
-  - text code page 1252 cannot hold, in a `.ma`.
+  - text code page 1252 cannot hold, in a `.ma`;
+  - mesh values with holes, in a `.ma` of Maya 2022 or later, since Maya
+    reads one loop per face.
 - Written differently from Maya, read the same by Maya 2022 and 2025:
   - numbers in their shortest exact form;
   - component lists grouped as `.ma` lists them;
@@ -116,8 +118,7 @@ converted.
   - a mesh's geometry chunk named `ci` whenever the mesh has `pt` tweaks.
 - Lost as in Maya's own conversion: `vtxFace` component lists in `.ma`, pinned
   UVs of a UV set that follows a set without pins, the colours of
-  alpha-only colour sets, the colour set representation of mesh values, the
-  holes of mesh values written to `.ma`, which Maya loads as faces, and
+  alpha-only colour sets, the colour set representation of mesh values, and
   whether a mesh's geometry holds its component tags (`.ma` gives them as
   `gtag` records only, and both Maya and `.ma` > `.mb` put them in the
   geometry).
