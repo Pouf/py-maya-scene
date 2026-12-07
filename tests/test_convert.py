@@ -863,13 +863,14 @@ createNode mesh -n "tShape" -p "t";
 """  # fmt: skip
 
 
-def test_convert_writes_mesh_value_holes_as_maya(tmp_path: Path) -> None:
-    """A mesh value's face with a hole goes to `.ma` as its loops in turn,
-    the text Maya writes for it."""
+def test_convert_refuses_mesh_value_holes_to_ma(tmp_path: Path) -> None:
+    """Maya reads one loop per face, so a mesh value's face with a hole has
+    no `.ma` text that reads back."""
     path = tmp_path / "holed.ma"
     path.write_bytes(HOLED_SHAPE)
     mesh = _meshes(py_maya_scene.parse(path))[("tShape", "o")]
-    assert '"faces" 1 4 0 1 2 3 4 4 5 6 7' in mesh_words(mesh, 1.0, "2022", "holed")
+    with pytest.raises(ValueError):
+        mesh_words(mesh, 1.0, "2022", "holed")
 
 
 PLUGIN_SCENE = b"""//Maya ASCII 2022 scene
