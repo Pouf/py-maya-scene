@@ -291,6 +291,15 @@ def test_convert_trims_as_maya(version: str) -> None:
     assert faces == 7
 
 
+def test_convert_keeps_trims_before_cc_flags(tmp_path: Path) -> None:
+    """A flags-only `cc` statement after the trim faces leaves them on the surface."""
+    marker = b'createNode transform -n "squareHole";'
+    flags = b'\tsetAttr -l on ".cc";\n' + marker
+    path = _patched(tmp_path, "trims.ma", marker, flags)
+    surfaces = _surfaces(_binary(py_maya_scene.parse(path)))
+    assert len(surfaces[("planarHoleShape", "cc")][1]) == 1
+
+
 def test_convert_refuses_trims_maya_drops(tmp_path: Path) -> None:
     """Maya's `.ma` keeps the trims of a surface shape's `cc` only."""
     storage = MbScene((SAMPLES / "maya2025" / "trims.mb").read_bytes())

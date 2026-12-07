@@ -319,12 +319,12 @@ class _Builder:
                 self.trim_face(statement, trim_faces)
                 continue
             chunks.extend(self.setattr(statement, specs, node_type))
-            if node_type == "nurbsSurface" and statement.name == "cc":
+            if statement.name == "cc" and chunks[-1].tag == b"NRBS":
                 surface_at = len(chunks) - 1
         if mesh is not None and mesh.position is not None:
             chunks[mesh.position] = mesh.chunk(self)
         if trim_faces:
-            if surface_at is None or chunks[surface_at].tag != b"NRBS":
+            if surface_at is None:
                 raise ValueError(f"trim faces with no surface in {node.name}")
             name, flags, raw = sc.split_attribute(chunks[surface_at].data)
             trim = geo.encode_trim(trim_faces)
