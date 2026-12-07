@@ -272,7 +272,7 @@ def encode_nurbs_curve(curve: NurbsCurve) -> bytes:
 class NurbsSurface(NamedTuple):
     """`NRBS`, degree, spans and form in u and v, control points in
     centimetres (x y z, plus the weight when rational). `trim` is `N` for an
-    untrimmed surface, else `T` and the trim faces (`decode_trim`)."""
+    untrimmed surface, else `T` and the trim faces `decode_trim` reads."""
 
     degree_u: int
     degree_v: int
@@ -403,8 +403,7 @@ def encode_trim(faces: list[TrimFace]) -> bytes:
     for face in faces:
         parts += [bytes((face.flipped,)), encode_u32(len(face.boundaries))]
         for boundary in face.boundaries:
-            parts += [encode_u32(boundary.kind), encode_u32(len(boundary.edges))]
-            parts.append(pack_numbers("I", boundary.edge_numbers))
+            parts += [encode_u32(boundary.kind), _counted("I", boundary.edge_numbers)]
             for edge in boundary.edges:
                 parts.append(encode_u32(len(edge.curves)))
                 parts += [encode_nurbs_curve(curve) for curve in edge.curves]
