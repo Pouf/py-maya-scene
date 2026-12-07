@@ -17,6 +17,11 @@ if TYPE_CHECKING:
     from .scene import Scene
 
 
+def _below(path: str, shape: bool) -> str:
+    """`path` and the separator before its children, `->|` after a shape."""
+    return path + ("->|" if shape else "|")
+
+
 class Node:
     """A node the file creates, or a default node whose attributes it edits."""
 
@@ -100,9 +105,7 @@ class Node:
 
     @property
     def _is_shape(self) -> bool:
-        """True for a DAG node that is not a transform. Maya puts the nodes
-        under a shape, such as curves drawn on a surface, after `->` in their
-        paths (`|plane|planeShape->|curve1`)."""
+        """A DAG node that is not a transform, whose children come after `->`."""
         return self.is_dag and not self.is_transform
 
     @property
@@ -115,9 +118,8 @@ class Node:
         # Walk up, not recurse: rigs nest joints hundreds of levels deep
         chain: list[Node] = []
         node = self
+        # The parent's path and the separator before its children
         prefix: str | None = None
-        # Whether `prefix` is the path of a shape
-        shape = False
         while True:
             chain.append(node)
             parent_name = node.parent_name
@@ -125,17 +127,15 @@ class Node:
                 break
             if parent_name.startswith("|"):
                 # An absolute path is the parent's path already
-                prefix = parent_name
-                shape = self.scene._names_shape(parent_name)
+                prefix = _below(parent_name, self.scene._names_shape(parent_name))
                 break
             parent = self.scene._find(parent_name, primary=True)
             if parent is None:
                 # Parent outside this file (a referenced node): the best known path
-                prefix = f"|{parent_name}"
+                prefix = f"|{parent_name}|"
                 break
             if "|" in parent_name or id(parent) in cache:
-                prefix = parent.path
-                shape = parent._is_shape
+                prefix = _below(parent.path, parent._is_shape)
                 break
             if len(chain) > len(self.scene._nodes):
                 raise ValueError(f"the parents of {self.name} form a loop")
@@ -144,10 +144,10 @@ class Node:
             if prefix is None:
                 path = f"|{node.name}" if node.is_dag else node.name
             else:
-                path = f"{prefix}{'->|' if shape else '|'}{node.name}"
+                path = prefix + node.name
             cache[id(node)] = path
-            prefix = path
-            shape = node._is_shape
+            if node is not self:
+                prefix = _below(path, node._is_shape)
         return cache[id(self)]
 
     @property
@@ -178,15 +178,13 @@ class Node:
             paths = []
             for parent_name, parent in parents:
                 if parent is None:
-                    prefix = (
-                        parent_name
-                        if parent_name.startswith("|")
-                        else f"|{parent_name}"
-                    )
-                    paths.append(f"{prefix}|{node.name}")
+                    absolute = parent_name.startswith("|")
+                    prefix = parent_name if absolute else f"|{parent_name}"
+                    shape = absolute and self.scene._names_shape(parent_name)
+                    paths.append(_below(prefix, shape) + node.name)
                 else:
-                    separator = "->|" if parent._is_shape else "|"
-                    paths += [f"{p}{separator}{node.name}" for p in cache[id(parent)]]
+                    for parent_path in cache[id(parent)]:
+                        paths.append(_below(parent_path, parent._is_shape) + node.name)
             cache[id(node)] = paths or [node.path]
         return cache[id(self)]
 

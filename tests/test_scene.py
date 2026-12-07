@@ -806,3 +806,39 @@ def test_failed_write_leaves_the_file(
     monkeypatch.undo()
     assert target.read_bytes() == source
     assert [p.name for p in tmp_path.iterdir()] == [target.name]
+
+
+# A shape and a transform sharing a name, nodes parented by path under each
+SHAPE_NAMES = b"""//Maya ASCII 2022 scene
+requires maya "2022";
+currentUnit -l centimeter -a degree -t film;
+createNode transform -n "a";
+createNode nurbsSurface -n "s" -p "a";
+createNode transform -n "b";
+createNode transform -n "s" -p "b";
+createNode transform -n "c" -p "|a|s";
+createNode transform -n "d" -p "|b|s";
+createNode transform -n "e" -p "c";
+createNode transform -n "f";
+createNode nurbsSurface -n "x" -p "f";
+createNode transform -n "x" -p "|f|x";
+createNode transform -n "y";
+createNode nurbsSurface -n "y" -p "f";
+createNode transform -n "z" -p "|y";
+"""
+
+
+def test_paths_under_a_shape(tmp_path: Path) -> None:
+    """Nodes under a shape come after `->`, and Maya's partial names find them."""
+    path = tmp_path / "shapes.ma"
+    path.write_bytes(SHAPE_NAMES)
+    scene = py_maya_scene.parse(path)
+    assert scene.node("c").path == "|a|s->|c"
+    assert scene.node("d").path == "|b|s|d"
+    assert scene.node("e").path == "|a|s->|c|e"
+    assert scene.node("s->c") is scene.node("c")
+    assert scene.node("a|s->|c|e") is scene.node("e")
+    # A node named like the shape above it
+    assert [n.path for n in scene.nodes if n.name == "x"] == ["|f|x", "|f|x->|x"]
+    # Under a root transform named like a shape elsewhere
+    assert scene.node("z").path == "|y|z"
