@@ -153,6 +153,15 @@ def test_in_strings(ext: str) -> None:
 
 
 @pytest.mark.parametrize("ext", FORMATS)
+def test_in_strings_under_a_shape(ext: str) -> None:
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / f"underworld.{ext}")
+    note = scene.node("holder").attr("bnm")
+    note.value = "|a|planeShape->|curve1.tx"
+    scene.node("|a|planeShape").rename("planeA", in_strings=True)
+    assert note.value == "|a|planeA->|curve1.tx"
+
+
+@pytest.mark.parametrize("ext", FORMATS)
 def test_rename_survives_save(ext: str, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"refedits.{ext}")
     scene.node("localGrp").name = "renamedGrp"
