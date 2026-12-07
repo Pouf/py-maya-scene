@@ -547,7 +547,7 @@ def mesh_words(mesh: geo.Mesh, linear: float, version: str, where: str) -> str:
     """A `mesh` value in the grammar of Maya `version`."""
     if version[:4] < "2022":
         return _old_mesh_words(mesh, linear, where)
-    return _mesh_words(mesh, linear)
+    return _mesh_words(mesh, linear, where)
 
 
 class _MeshValue(Words):
@@ -731,10 +731,10 @@ def _wrapped(words: list[str], values: list[str]) -> list[str]:
     return lines
 
 
-def _mesh_words(mesh: geo.Mesh, linear: float) -> str:
-    """A `mesh` value as Maya 2022 and later write it. Maya writes every loop
-    of a face but reads them as faces, and the colour set representation and
-    the normals flag are not written."""
+def _mesh_words(mesh: geo.Mesh, linear: float, where: str) -> str:
+    """A `mesh` value as Maya 2022 and later write it, with no holes since
+    Maya reads one loop per face. The colour set representation and the
+    normals flag are not written."""
     lines = _wrapped(
         ['"verts"', str(len(mesh.points) // 3)],
         [float_literal(v / linear) for v in mesh.points],
@@ -748,8 +748,9 @@ def _mesh_words(mesh: geo.Mesh, linear: float) -> str:
     loops_of_faces = face_loops(mesh)
     faces = []
     for loops in loops_of_faces:
-        for loop in loops:
-            faces += [str(len(loop))] + [str(e) for e in loop]
+        if len(loops) != 1:
+            raise ValueError(f"mesh value with holes in {where}")
+        faces += [str(len(loops[0]))] + [str(e) for e in loops[0]]
     if loops_of_faces:
         lines += _wrapped(['"faces"', str(len(loops_of_faces))], faces)
     if mesh.normals:

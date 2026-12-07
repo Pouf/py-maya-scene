@@ -32,7 +32,7 @@ Everything below works the same on `.mb` and `.ma` (Maya 2018 to 2025), through 
 * Renaming reference nodes and default nodes
 * `replace_strings` on `.ma` files
 * Mesh geometry, NURBS, component lists and values Maya computes are converted but not given as attribute values
-* Converting trimmed NURBS surfaces, mesh values with holes from `.ma` and plugin data (Yeti)
+* Converting trimmed NURBS surfaces, mesh values with holes and plugin data (Yeti)
 
 ### Planned
 * A `maya.cmds`-like API on a scene file
