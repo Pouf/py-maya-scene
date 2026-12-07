@@ -195,7 +195,8 @@ class Scene:
         return list(self._nodes)
 
     def node(self, name: str) -> Node:
-        """The node named `name`: a unique short name, or a DAG path."""
+        """The node named `name`: a unique short name, or a DAG path, with
+        `->` for the nodes under a shape (`|plane|planeShape->|curve1`)."""
         node = self._find(name)
         if node is None:
             raise KeyError(f"no node named {name!r}")
@@ -204,7 +205,7 @@ class Scene:
     def _find(self, name: str, primary: bool = False) -> Node | None:
         """The node named `name` (short name or DAG path, any of an instanced
         node's paths unless `primary`)."""
-        short = name.rsplit("|", 1)[-1].lstrip(":")
+        short = name.replace("->", "|").rsplit("|", 1)[-1].lstrip(":")
         candidates = self._names().get(short, [])
         if name.startswith("|"):
             # A full path names one node: primary paths first, they are cheap
@@ -212,6 +213,12 @@ class Scene:
             if not exact and not primary:
                 exact = [n for n in candidates if name in n.paths]
             candidates = exact
+        elif "->" in name:
+            candidates = [
+                n
+                for n in candidates
+                if any(_ends_with(p, name) for p in ([n.path] if primary else n.paths))
+            ]
         elif "|" in name:
             suffix = f"|{name}"
             candidates = [
@@ -222,6 +229,16 @@ class Scene:
         if len(candidates) > 1:
             raise ValueError(f"{name!r} matches several nodes")
         return candidates[0] if candidates else None
+
+    def _names_shape(self, path: str) -> bool:
+        """Whether the DAG path `path` names a shape. The nodes sharing its
+        short name settle it without computing paths when they agree."""
+        short = path.rsplit("|", 1)[-1].lstrip(":")
+        kinds = {n._is_shape for n in self._names().get(short, [])}
+        if len(kinds) < 2:
+            return kinds == {True}
+        node = self._find(path, primary=True)
+        return node is not None and node._is_shape
 
     @property
     def connections(self) -> list[Connection]:
@@ -422,7 +439,7 @@ class Scene:
         for node in self._nodes:
             names = [] if node.is_default else [node.name]
             if node.parent_name is not None:
-                names.extend(node.parent_name.split("|"))
+                names.extend(node.parent_name.replace("->|", "|").split("|"))
             for name in names:
                 if not name or name in seen or name.lstrip(":") in defaults:
                     continue
@@ -529,6 +546,21 @@ def _uses_frames(node: Node) -> bool:
             except (NotImplementedError, ValueError):
                 return False
     return False
+
+
+def _ends_with(path: str, name: str) -> bool:
+    """Whether `path` ends with the partial name `name` of an underworld
+    node, level by level across `->`. Maya names one by its shape, `->` then
+    its own name in that shape's underworld, leaving out the transform above
+    a shape there (`planeA->curve1Shape`, `a|planeShape->|curve1`)."""
+    levels = path.split("->|")
+    parts = name.split("->")
+    if len(levels) != len(parts):
+        return False
+    for level, part in zip(levels, parts):
+        if not f"|{level.lstrip('|')}".endswith(f"|{part.lstrip('|')}"):
+            return False
+    return True
 
 
 def _resolved(path: str) -> str:

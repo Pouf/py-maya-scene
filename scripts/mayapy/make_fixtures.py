@@ -517,6 +517,33 @@ for shape in cmds.ls(type="nurbsSurface"):
 save("trims")
 
 
+# underworld: curves drawn on a surface sit under its shape, after `->` in
+# their paths. Planes a and b share their shape and curve names so that
+# Maya writes paths, c has names of its own
+def plane_with_curve(transform, shape, curve, trimmed):
+    surface = cmds.nurbsPlane(name=transform, constructionHistory=False)[0]
+    shape_path = cmds.listRelatives(surface, shapes=True, fullPath=True)[0]
+    cmds.rename(shape_path, shape)
+    points = [(0.3, 0.3), (0.7, 0.3), (0.7, 0.7), (0.3, 0.7), (0.3, 0.3)]
+    drawn = cmds.curveOnSurface(surface, uv=points, degree=1)
+    drawn = cmds.rename(drawn, curve)
+    drawn_shape = cmds.listRelatives(drawn, shapes=True, fullPath=True)[0]
+    cmds.rename(drawn_shape, curve + "Shape")
+    if trimmed:
+        curve_path = cmds.ls(drawn, long=True)[0]
+        cmds.trim(surface, curve_path, locatorU=0.5, locatorV=0.5, selected=1)
+
+
+cmds.file(new=True, force=True)
+plane_with_curve("a", "planeShape", "curve1", True)
+plane_with_curve("b", "planeShape", "curve1", True)
+plane_with_curve("c", "soloShape", "soloCurve", False)
+holder = cmds.createNode("network", name="holder")
+cmds.addAttr(holder, longName="watch", attributeType="double")
+cmds.connectAttr("|a|planeShape->|curve1.tx", holder + ".watch")
+save("underworld")
+
+
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):
     cmds.file(os.path.join(OUT, source), open=True, force=True)
@@ -534,6 +561,11 @@ save_renamed(
     "refedits.mb",
     [("localGrp", "renamedGrp"), ("localLoc", "renamedLoc")],
     "refedits_renamed",
+)
+save_renamed(
+    "underworld.mb",
+    [("|a|planeShape", "planeA"), ("|b|planeShape->|curve1", "curveB")],
+    "underworld_renamed",
 )
 cmds.file(os.path.join(OUT, "rename_probe.mb"), open=True, force=True)
 for old, new in [
