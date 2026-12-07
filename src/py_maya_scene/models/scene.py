@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple, Union
 from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import ReferenceEdit, ReferenceEdits
 from ..convert import to_ma, to_mb
+from ..dag_paths import ends_with, last_name, path_parts
 from ..data.node_types import DEFAULT_NODES
 from ..mel import number, string_setattr_arguments, string_setattr_value
 from ..metadata import ContentRow, ContentTable
@@ -71,6 +72,8 @@ class Scene:
         self._all_references = [Reference(r, self) for r in _storage.references()]
         self._nodes = [Node(r, self) for r in _storage.nodes()]
         self._by_name: dict[str, list[Node]] | None = None
+        # By name, whether the node under each stored parent name is a shape
+        self._name_parents: dict[str, dict[str, bool]] = {}
         self._path_cache: dict[int, str] = {}
         self._paths_cache: dict[int, list[str]] = {}
         self._extra_parents: dict[int, list[str]] | None = None
@@ -146,6 +149,8 @@ class Scene:
         if not names[old_name]:
             del names[old_name]
         names.setdefault(node.name, []).append(node)
+        # A rename rewrites the stored parent names of other nodes
+        self._name_parents.clear()
         for stale in moved:
             self._path_cache.pop(id(stale), None)
             self._paths_cache.pop(id(stale), None)
@@ -195,8 +200,8 @@ class Scene:
         return list(self._nodes)
 
     def node(self, name: str) -> Node:
-        """The node named `name`: a unique short name, or a DAG path, with
-        `->` for the nodes under a shape (`|plane|planeShape->|curve1`)."""
+        """The node named `name`: a unique short name, or a DAG path. The
+        nodes under a shape come after `->`, as in `|plane|planeShape->|curve1`."""
         node = self._find(name)
         if node is None:
             raise KeyError(f"no node named {name!r}")
@@ -205,7 +210,7 @@ class Scene:
     def _find(self, name: str, primary: bool = False) -> Node | None:
         """The node named `name` (short name or DAG path, any of an instanced
         node's paths unless `primary`)."""
-        short = name.replace("->", "|").rsplit("|", 1)[-1].lstrip(":")
+        short = last_name(name).lstrip(":")
         candidates = self._names().get(short, [])
         if name.startswith("|"):
             # A full path names one node: primary paths first, they are cheap
@@ -217,7 +222,7 @@ class Scene:
             candidates = [
                 n
                 for n in candidates
-                if any(_ends_with(p, name) for p in ([n.path] if primary else n.paths))
+                if any(ends_with(p, name) for p in ([n.path] if primary else n.paths))
             ]
         elif "|" in name:
             suffix = f"|{name}"
@@ -231,14 +236,28 @@ class Scene:
         return candidates[0] if candidates else None
 
     def _names_shape(self, path: str) -> bool:
-        """Whether the DAG path `path` names a shape. The nodes sharing its
-        short name settle it without computing paths when they agree."""
-        short = path.rsplit("|", 1)[-1].lstrip(":")
-        kinds = {n._is_shape for n in self._names().get(short, [])}
-        if len(kinds) < 2:
-            return kinds == {True}
-        node = self._find(path, primary=True)
-        return node is not None and node._is_shape
+        """Whether the DAG path `path` names a shape: the node of that name
+        whose stored parent is the path's parent, else the kind all nodes of
+        that name share. No path is computed, a node's own path asks this of
+        its parent."""
+        short = last_name(path).lstrip(":")
+        parents = self._name_parents.get(short)
+        if parents is None:
+            # Stored parent name, "" at the root, and whether the node is a shape
+            parents = {}
+            for node in self._names().get(short, []):
+                parents[node.parent_name or ""] = node._is_shape
+            self._name_parents[short] = parents
+        parent_path = path[: path.rindex("|")]
+        if parent_path.endswith("->"):
+            parent_path = parent_path[:-2]
+        shape = parents.get(parent_path)
+        if shape is None:
+            # Files give a parent by its short name only when it is unique
+            shape = parents.get(last_name(parent_path))
+        if shape is None:
+            shape = set(parents.values()) == {True}
+        return shape
 
     @property
     def connections(self) -> list[Connection]:
@@ -439,7 +458,7 @@ class Scene:
         for node in self._nodes:
             names = [] if node.is_default else [node.name]
             if node.parent_name is not None:
-                names.extend(node.parent_name.replace("->|", "|").split("|"))
+                names.extend(path_parts(node.parent_name)[::2])
             for name in names:
                 if not name or name in seen or name.lstrip(":") in defaults:
                     continue
@@ -467,6 +486,7 @@ class Scene:
             self._storage.set_metadata(table.text)
         # Names changed under the caches
         self._by_name = None
+        self._name_parents.clear()
         self._path_cache.clear()
         self._paths_cache.clear()
         self._extra_parents = None
@@ -546,21 +566,6 @@ def _uses_frames(node: Node) -> bool:
             except (NotImplementedError, ValueError):
                 return False
     return False
-
-
-def _ends_with(path: str, name: str) -> bool:
-    """Whether `path` ends with the partial name `name` of an underworld
-    node, level by level across `->`. Maya names one by its shape, `->` then
-    its own name in that shape's underworld, leaving out the transform above
-    a shape there (`planeA->curve1Shape`, `a|planeShape->|curve1`)."""
-    levels = path.split("->|")
-    parts = name.split("->")
-    if len(levels) != len(parts):
-        return False
-    for level, part in zip(levels, parts):
-        if not f"|{level.lstrip('|')}".endswith(f"|{part.lstrip('|')}"):
-            return False
-    return True
 
 
 def _resolved(path: str) -> str:
