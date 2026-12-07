@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, List, Union
 from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import ReferenceEdits
 from ..dag_paths import SEPARATOR, ends_with, last_name
+from ..data.node_types import DEFAULT_NODES
 from ..mel import string_setattr_arguments, string_setattr_value
 
 if TYPE_CHECKING:
@@ -234,6 +235,9 @@ def _rewrite_reference(text: str, rewrite: Rewrite) -> str:
 
 
 def _check_free(names: dict[str, list[Node]], node: Node, new_name: str) -> None:
+    # Every scene has Maya's default nodes, the file names them or not
+    if new_name in DEFAULT_NODES and new_name not in names:
+        raise ValueError(f"a node named {new_name!r} already exists")
     parent_path = node.path.rsplit("|", 1)[0]
     for other in names.get(new_name, ()):
         if other is node:
