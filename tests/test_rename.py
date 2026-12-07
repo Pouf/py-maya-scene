@@ -187,6 +187,8 @@ def test_rename_survives_save(ext: str, tmp_path: Path) -> None:
         ("|grpA", "bad name", "invalid node name"),
         ("|grpA", "a|b", "invalid node name"),
         ("time1", "clock", "default node"),
+        # A default node every scene has, which this file does not name
+        ("cubeSet", "defaultShaderList1", "already exists"),
     ],
 )
 def test_rename_refusals(ext: str, old: str, new: str, error: str) -> None:
