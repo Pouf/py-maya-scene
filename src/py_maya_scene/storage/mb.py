@@ -60,6 +60,7 @@ from ..binary.scene_chunks import (
     trailer_offset,
     type_id_of,
 )
+from ..dag_paths import path_parts
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
 from ..metadata import CODEPAGE
 from ..resolvers.attribute_specs import NUMBER_KINDS
@@ -547,13 +548,12 @@ class MbScene(SceneStorage):
         def swap_node(name: str) -> str:
             # Name by name along a DAG path, keeping Maya's default nodes
             # (`:time1`, `|persp|perspShape`) wherever they are named
-            if "->|" in name:
-                return "->|".join(swap_node(part) for part in name.split("->|"))
-            if "|" in name:
-                return "|".join(
-                    swap_node(part) if part else "" for part in name.split("|")
-                )
-            return name if name.lstrip(":") in defaults else swap(name)
+            parts = path_parts(name)
+            for index in range(0, len(parts), 2):
+                part = parts[index]
+                if part and part.lstrip(":") not in defaults:
+                    parts[index] = swap(part)
+            return "".join(parts)
 
         def swap_plug(plug: str) -> str:
             # Node names hold no ".": the rest is the attribute, kept
