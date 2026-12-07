@@ -23,6 +23,7 @@ from ..ascii.values import (
     read_strand_data,
     read_strings,
     read_surface,
+    read_trim_face,
 )
 from ..attribute_paths import split_range
 from ..binary import AnyChunk, Chunk, GroupChunk, write_mb
@@ -282,6 +283,9 @@ class _Builder:
         mesh: _MeshStatements | None = None
         if is_mesh(node_type):
             mesh = _MeshStatements()
+        # A surface shape's `cc` record, which holds its `tf[n]` trim faces
+        surface_at: int | None = None
+        trim_faces: list[geo.TrimFace] = []
         # Maya writes the continuations of a long range with no `-type`. The
         # type of the last range of each attribute, and the index after it
         value_types: dict[str, tuple[str, int]] = {}
@@ -311,10 +315,42 @@ class _Builder:
                     value_types[base] = (statement.value_type, last + 1)
             if mesh is not None and mesh.add(statement, chunks):
                 continue
+            if node_type == "nurbsSurface" and base == "tf":
+                self.trim_face(statement, trim_faces)
+                continue
             chunks.extend(self.setattr(statement, specs, node_type))
+            if node_type == "nurbsSurface" and statement.name == "cc":
+                surface_at = len(chunks) - 1
         if mesh is not None and mesh.position is not None:
             chunks[mesh.position] = mesh.chunk(self)
+        if trim_faces:
+            if surface_at is None or chunks[surface_at].tag != b"NRBS":
+                raise ValueError(f"trim faces with no surface in {node.name}")
+            name, flags, raw = sc.split_attribute(chunks[surface_at].data)
+            trim = geo.encode_trim(trim_faces)
+            raw = geo.encode_nurbs_surface(
+                geo.decode_nurbs_surface(raw)._replace(trim=trim)
+            )
+            chunks[surface_at] = Chunk(b"NRBS", join_attribute(name, flags, raw))
         return GroupChunk(b"FOR8", form_type, list(chunks))
+
+    def trim_face(self, statement: _SetAttr, faces: list[geo.TrimFace]) -> None:
+        """Keep a `tf[n]` trim face. A `-s` statement on `tf` gives nothing
+        `.mb` keeps."""
+        name = statement.name
+        if (
+            statement.locked
+            or statement.altered
+            or statement.keyable is not None
+            or statement.channel_box is not None
+        ):
+            raise NotImplementedError(f"flags on {name}")
+        if name == "tf" and statement.value_type is None and not statement.values:
+            return
+        if statement.value_type != "nurbsTrimface" or name != f"tf[{len(faces)}]":
+            raise ValueError(f"unexpected trim face statement {name}")
+        texts = [t.text for t in statement.values]
+        faces.append(read_trim_face(texts, self.units.centimetres))
 
     def crea(self, node: MaNode) -> sc.Crea:
         tokens = self.document.tokens(node._index)

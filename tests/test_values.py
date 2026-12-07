@@ -28,8 +28,10 @@ from py_maya_scene.ascii.values import (
     read_sparse,
     read_strings,
     read_surface,
+    read_trim_face,
     strings_words,
     surface_words,
+    trim_face_words,
 )
 from py_maya_scene.binary import geometry as geo
 from py_maya_scene.binary.scene_chunks import float32_or_infinity
@@ -62,6 +64,8 @@ def _written(
         return curve_words(read_curve(texts, linear), linear)
     if value_type == "nurbsSurface":
         return surface_words(read_surface(texts, linear), linear)
+    if value_type == "nurbsTrimface":
+        return trim_face_words(read_trim_face(texts, linear), linear)
     if value_type == "lattice":
         return lattice_words(read_lattice(texts))
     if value_type == "mesh":

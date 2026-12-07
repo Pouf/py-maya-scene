@@ -94,7 +94,6 @@ converted.
 `Scene.convert()` gives the same scene to Maya, not Maya's own bytes.
 
 - Refused with `NotImplementedError`:
-  - trimmed NURBS surfaces;
   - mesh values (`-type "mesh"`) with holes in a `.ma`, since Maya reads
     their loops as faces, and in files of Maya 2019 and earlier, mesh
     values their grammar cannot hold (several UV sets, colours, normals,
@@ -112,7 +111,9 @@ converted.
     reads one loop per face;
   - `Int64Array` numbers whose low half has its top bit set and whose high
     half is not all ones, since Maya reads the low half of a `.ma` as signed,
-    and `.ma` halves in odd counts or beyond 32 bits.
+    and `.ma` halves in odd counts or beyond 32 bits;
+  - trimmed NURBS surfaces held by any attribute but the `cc` of a
+    `nurbsSurface` node, whose trims Maya's own `.ma` loses.
 - Written differently from Maya, read the same by Maya 2022 and 2025:
   - numbers in their shortest exact form;
   - component lists grouped as `.ma` lists them;

@@ -303,18 +303,23 @@ def _point_words(
     return texts
 
 
-def read_curve(texts: list[str], linear: float) -> geo.NurbsCurve:
-    words = Words(texts, "nurbsCurve value")
+def _read_curve(words: Words, linear: float) -> geo.NurbsCurve:
     degree, spans, form = words.integers(3)
     rational = words.word() == "yes"
     dimension = words.integer()
     if dimension < 1:
-        raise ValueError(f"nurbsCurve value of dimension {dimension}")
+        raise ValueError(f"{words.what} of dimension {dimension}")
     knots = words.counted()
     size = dimension + rational
     points = _points(words.counted(size), size, dimension, linear)
-    words.end()
     return geo.NurbsCurve(degree, spans, form, rational, dimension, knots, points)
+
+
+def read_curve(texts: list[str], linear: float) -> geo.NurbsCurve:
+    words = Words(texts, "nurbsCurve value")
+    curve = _read_curve(words, linear)
+    words.end()
+    return curve
 
 
 def curve_words(curve: geo.NurbsCurve, linear: float) -> str:
@@ -328,7 +333,7 @@ def curve_words(curve: geo.NurbsCurve, linear: float) -> str:
 
 
 def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
-    """An untrimmed surface."""
+    """A surface with no trim face, `.ma` gives them as `tf[n]` statements."""
     words = Words(texts, "nurbsSurface value")
     degree_u, degree_v, form_u, form_v = words.integers(4)
     rational = words.word() == "yes"
@@ -353,7 +358,7 @@ def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
 
 
 def surface_words(surface: geo.NurbsSurface, linear: float) -> str:
-    """An untrimmed surface, the trim curves are not decoded."""
+    """A surface without its trim faces."""
     size = surface.dimension + surface.rational
     words = [str(surface.degree_u), str(surface.degree_v)]
     words += [str(surface.form_u), str(surface.form_v)]
@@ -362,6 +367,45 @@ def surface_words(surface: geo.NurbsSurface, linear: float) -> str:
         words += [str(len(knots))] + [number_literal(k) for k in knots]
     words.append(str(len(surface.points) // size))
     words += _point_words(surface.points, size, surface.dimension, linear)
+    return " ".join(words)
+
+
+def read_trim_face(texts: list[str], linear: float) -> geo.TrimFace:
+    """A `tf[n]` value of a trimmed surface. Maya writes the points of the
+    curves in UV space in the scene's linear unit too."""
+    words = Words(texts, "nurbsTrimface value")
+    flipped = words.word() == "yes"
+    boundaries = []
+    for _ in range(words.count()):
+        kind = words.integer()
+        count = words.count()
+        edge_numbers = words.integers(count)
+        edges = []
+        for _ in range(count):
+            curves = [_read_curve(words, linear) for _ in range(words.count())]
+            numbers = (number(words.word()), words.integer(), words.integer())
+            uv_curves = [_read_curve(words, linear) for _ in range(words.count())]
+            uv_numbers = (words.integer(), number(words.word()))
+            edges.append(geo.TrimEdge(curves, numbers, uv_curves, uv_numbers))
+        boundaries.append(geo.TrimBoundary(kind, edge_numbers, edges))
+    words.end()
+    return geo.TrimFace(flipped, boundaries)
+
+
+def trim_face_words(face: geo.TrimFace, linear: float) -> str:
+    words = ["yes" if face.flipped else "no", str(len(face.boundaries))]
+    for boundary in face.boundaries:
+        words += [str(boundary.kind), str(len(boundary.edges))]
+        words += [str(n) for n in boundary.edge_numbers]
+        for edge in boundary.edges:
+            words.append(str(len(edge.curves)))
+            words += [curve_words(curve, linear) for curve in edge.curves]
+            value, first, second = edge.numbers
+            words += [number_literal(value), str(first), str(second)]
+            words.append(str(len(edge.uv_curves)))
+            words += [curve_words(curve, linear) for curve in edge.uv_curves]
+            first, value = edge.uv_numbers
+            words += [str(first), number_literal(value)]
     return " ".join(words)
 
 

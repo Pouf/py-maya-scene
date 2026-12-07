@@ -476,9 +476,36 @@ and in v, u32 form in u and in v, a rational byte, a u32 3, the u knots and
 the v knots each after a u32 count, a u32 control point count and the
 points, then a byte, `N` on untrimmed surfaces and `T` on trimmed ones.
 `.ma` leaves out the spans and the 3. In every record the spans equal the
-knot count minus twice the degree, plus one. A trimmed surface's record
-goes on after the `T` with its trim curves, which `.ma` writes as separate
-`tf[n]` statements (`-type "nurbsTrimface"`). That part is not decoded yet.
+knot count minus twice the degree, plus one.
+
+A trimmed surface's record goes on after the `T` with a u32 count of trim
+faces, the regions the surface keeps. `.ma` writes each face as a
+`tf[n]` statement (`-type "nurbsTrimface"`) right after `cc`, with
+`setAttr -s <count> ".tf"` first when there are several. Both formats hold
+the same values in the same order, `.ma` with no face count:
+
+| Field | `.mb` |
+|---|---|
+| Flipped, `yes` after `reverseSurface` | byte |
+| Boundary count, then per boundary | u32 |
+| Kind, 0 for the outer boundary of the face, 1 for a hole | u32 |
+| Edge count, then a number per edge, 0 in every probe | u32 each |
+| Per edge, a count of curves in object space, then each curve | u32, curves as `NRBC` |
+| A number, 0 or 0.001, then two, 0 or 1 and -1 | double, u32, int32 |
+| A count of curves in the surface's UV space, then each curve | u32, curves as `NRBC` |
+| A number, 1, then another, 0 or 0.001 | u32, double |
+
+The meaning of the numbers is not known. `.ma` writes the points of every
+trim curve in the scene's linear unit, the 2-dimensional ones in UV space
+too, and the other numbers as they are. Maya writes trim faces only for
+the `cc` of a `nurbsSurface` node. A trimmed surface value on any other
+attribute loses its trims in Maya's own `.ma`. A shape with history holds
+neither `cc` nor `tf`. `.mb` saved right after a `trim` or
+`reverseSurface` with no history holds the surface from before it, until
+something reads the shape, where `.ma` holds the new one. Checked on Maya
+2022 and 2025 with holes, kept and dropped regions, two faces, an island
+in a hole, a rational trim curve and a reversed surface, in metres. Maya's
+`.ma` reopens to the same records, to the last bit of the unit change.
 
 The values match the `.ma` twins for all 1623 curves and 67 untrimmed
 surfaces of the fixture, probe and production twins.

@@ -460,6 +460,63 @@ for name, numbers in (
 save("arrays")
 
 
+# trims: trimmed surfaces, in metres so that trim curve points change with
+# the unit. `trim -selected 1` drops the regions at the locators, 0 keeps them
+def trimmed_plane(name, squares, locators, selected):
+    """A plane trimmed by squares drawn on it, deleted after the trim so
+    that no curve stays under the surface."""
+    surface = cmds.nurbsPlane(
+        name=name, width=10, patchesU=4, patchesV=4, constructionHistory=False
+    )[0]
+    curves = []
+    for low, high in squares:
+        points = [(low, low), (high, low), (high, high), (low, high), (low, low)]
+        curves.append(cmds.curveOnSurface(surface, uv=points, degree=1))
+    cmds.trim(
+        [surface] + curves,
+        locatorU=[u for u, _ in locators],
+        locatorV=[v for _, v in locators],
+        selected=selected,
+        constructionHistory=False,
+    )
+    cmds.delete(curves)
+    return surface
+
+
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="m")
+rational = cmds.curve(
+    name="rationalOuter",
+    degree=2,
+    pointWeight=[
+        (0, 0, 0, 1),
+        (5, 0, 0, 0.5),
+        (5, 0, 5, 1),
+        (0, 0, 5, 0.5),
+        (0, 0, 0, 1),
+    ],
+    knot=[0, 0, 1, 2, 3, 3],
+)
+inner = cmds.circle(name="innerCircle", normal=(0, 1, 0), center=(2.5, 0, 2.5))[0]
+cmds.planarSrf(rational, inner, name="planarHole", constructionHistory=False)
+cmds.delete(rational, inner)
+trimmed_plane("squareHole", [(0.3, 0.7)], [(0.5, 0.5)], 1)
+trimmed_plane("twoRegions", [(0.1, 0.4), (0.6, 0.9)], [(0.25, 0.25), (0.75, 0.75)], 0)
+trimmed_plane("island", [(0.2, 0.8), (0.4, 0.6)], [(0.1, 0.1), (0.5, 0.5)], 0)
+surface = trimmed_plane("flipped", [(0.3, 0.7)], [(0.5, 0.5)], 0)
+cmds.reverseSurface(
+    surface, direction=0, constructionHistory=False, replaceOriginal=True
+)
+# With history the shape holds neither `cc` nor `tf`
+outline = cmds.circle(name="historyOutline", normal=(0, 1, 0), center=(10, 0, 0))[0]
+cmds.planarSrf(outline, name="trimHistory")
+# A `.mb` saved right after `trim` or `reverseSurface` with no history holds
+# the surface from before them, until something reads it
+for shape in cmds.ls(type="nurbsSurface"):
+    cmds.getAttr(shape + ".spansU")
+save("trims")
+
+
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):
     cmds.file(os.path.join(OUT, source), open=True, force=True)

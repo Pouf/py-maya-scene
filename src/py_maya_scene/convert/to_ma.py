@@ -17,6 +17,7 @@ from ..ascii.values import (
     strand_data_words,
     strings_words,
     surface_words,
+    trim_face_words,
 )
 from ..attribute_paths import check_path, element_width, index_text, split_range
 from ..binary import Chunk, GroupChunk
@@ -305,9 +306,23 @@ class _Writer:
             value = curve_words(curve, self.units.centimetres)
         elif tag == b"NRBS":
             surface = geo.decode_nurbs_surface(raw)
-            if surface.trim != b"N":
-                raise NotImplementedError(f"trimmed NURBS surface in {name}")
-            value = surface_words(surface, self.units.centimetres)
+            linear = self.units.centimetres
+            value = surface_words(surface, linear)
+            faces = geo.decode_trim(surface.trim)
+            if faces:
+                # Maya's `.ma` keeps the trims of a surface shape's own `cc` only
+                if node_type != "nurbsSurface" or name != "cc":
+                    raise ValueError(f"trimmed NURBS surface value in {name}")
+                statement = " ".join(words + [target, '-type "nurbsSurface"', value])
+                statements = [statement]
+                if len(faces) > 1:
+                    statements.append(f'setAttr -s {len(faces)} ".tf"')
+                for index, face in enumerate(faces):
+                    face_value = trim_face_words(face, linear)
+                    statements.append(
+                        f'setAttr ".tf[{index}]" -type "nurbsTrimface" {face_value}'
+                    )
+                return statements
         elif tag == b"LATT":
             value = lattice_words(geo.decode_lattice(raw))
         else:

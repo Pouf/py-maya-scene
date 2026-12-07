@@ -461,7 +461,7 @@ class Scene:
 
         Records keep their order and values move between the formats' units.
         Raises `NotImplementedError` on what conversion does not handle yet
-        (trimmed NURBS surfaces, plugin node types with no known type id) and
+        (plugin node types with no known type id, plugin data) and
         `ValueError` on what it cannot place exactly.
         """
         self._sync_content_table()
