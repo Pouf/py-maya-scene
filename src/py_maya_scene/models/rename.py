@@ -224,7 +224,7 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
 
 
 def _is_below(path: str, ancestor: str) -> bool:
-    return path.startswith(ancestor + "|")
+    return path.startswith(ancestor + "|") or path.startswith(ancestor + "->|")
 
 
 def _rewrite_reference(text: str, rewrite: Rewrite) -> str:
