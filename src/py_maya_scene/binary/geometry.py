@@ -233,9 +233,16 @@ class NurbsCurve(NamedTuple):
     points: list[float]
 
 
+def _read_flag(cursor: Cursor, what: str) -> bool:
+    byte = cursor.array("B", 1)[0]
+    if byte > 1:
+        raise ValueError(f"{what} byte {byte}")
+    return bool(byte)
+
+
 def _read_curve(cursor: Cursor) -> NurbsCurve:
     degree, spans, form = cursor.u32(), cursor.u32(), cursor.u32()
-    rational = bool(cursor.array("B", 1)[0])
+    rational = _read_flag(cursor, "NURBS curve rational")
     dimension = cursor.u32()
     if not dimension:
         raise ValueError("NURBS curve of dimension 0")
@@ -291,7 +298,7 @@ class NurbsSurface(NamedTuple):
 def decode_nurbs_surface(value: bytes) -> NurbsSurface:
     cursor = Cursor(value)
     numbers = [cursor.u32() for _ in range(6)]
-    rational = bool(cursor.array("B", 1)[0])
+    rational = _read_flag(cursor, "NURBS surface rational")
     dimension = cursor.u32()
     if not dimension:
         raise ValueError("NURBS surface of dimension 0")
@@ -375,7 +382,7 @@ def decode_trim(trim: bytes) -> list[TrimFace]:
         raise ValueError("unexpected end of a NURBS surface")
     faces = []
     for _ in range(cursor.u32()):
-        flipped = bool(cursor.array("B", 1)[0])
+        flipped = _read_flag(cursor, "trim face flipped")
         boundaries = []
         for _ in range(cursor.u32()):
             kind, count = cursor.u32(), cursor.u32()

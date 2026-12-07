@@ -70,6 +70,12 @@ class Words:
     def integer(self) -> int:
         return int(self.word())
 
+    def boolean(self) -> bool:
+        word = self.word()
+        if word not in ("yes", "no"):
+            raise ValueError(f"{self.what} with {word} for yes or no")
+        return word == "yes"
+
     def count(self, size: int = 1) -> int:
         """A count of items of `size` words each, which must all follow."""
         count = self.integer()
@@ -305,7 +311,7 @@ def _point_words(
 
 def _read_curve(words: Words, linear: float) -> geo.NurbsCurve:
     degree, spans, form = words.integers(3)
-    rational = words.word() == "yes"
+    rational = words.boolean()
     dimension = words.integer()
     if dimension < 1:
         raise ValueError(f"{words.what} of dimension {dimension}")
@@ -336,7 +342,7 @@ def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
     """A surface with no trim face, `.ma` gives them as `tf[n]` statements."""
     words = Words(texts, "nurbsSurface value")
     degree_u, degree_v, form_u, form_v = words.integers(4)
-    rational = words.word() == "yes"
+    rational = words.boolean()
     knots_u = words.counted()
     knots_v = words.counted()
     points = _points(words.counted(3 + rational), 3 + rational, 3, linear)
@@ -374,7 +380,7 @@ def read_trim_face(texts: list[str], linear: float) -> geo.TrimFace:
     """A `tf[n]` value of a trimmed surface. Maya writes the points of the
     curves in UV space in the scene's linear unit too."""
     words = Words(texts, "nurbsTrimface value")
-    flipped = words.word() == "yes"
+    flipped = words.boolean()
     boundaries = []
     for _ in range(words.count()):
         kind = words.integer()

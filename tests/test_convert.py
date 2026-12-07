@@ -300,6 +300,11 @@ def test_convert_keeps_trims_before_cc_flags(tmp_path: Path) -> None:
     assert len(surfaces[("planarHoleShape", "cc")][1]) == 1
 
 
+def test_trim_flipped_byte_is_refused() -> None:
+    with pytest.raises(ValueError, match="flipped"):
+        geo.decode_trim(b"T\x00\x00\x00\x01\x02\x00\x00\x00\x00")
+
+
 def test_convert_refuses_trims_maya_drops(tmp_path: Path) -> None:
     """Maya's `.ma` keeps the trims of a surface shape's `cc` only."""
     storage = MbScene((SAMPLES / "maya2025" / "trims.mb").read_bytes())
@@ -1331,6 +1336,12 @@ def _double2_tag(storage: MbScene) -> None:
     _first_chunk(storage, b"DBL3").tag = b"DBL2"
 
 
+def _rational_byte(storage: MbScene) -> None:
+    chunk = _first_chunk(storage, b"NRBC")
+    name, flags, raw = sc.split_attribute(chunk.data)
+    chunk.data = sc.join_attribute(name, flags, raw[:12] + b"\x02" + raw[13:])
+
+
 # Damaged `.mb` headers, names and values that would write a `.ma` Maya reads
 # otherwise, or that would not convert back
 _DAMAGED_MB: list[tuple[str, Callable[[MbScene], None]]] = [
@@ -1346,6 +1357,7 @@ _DAMAGED_MB: list[tuple[str, Callable[[MbScene], None]]] = [
     ("NUL in a string", _nul_string),
     ("short double3", _short_double3),
     ("double2 of 3 numbers", _double2_tag),
+    ("rational byte", _rational_byte),
 ]  # fmt: skip
 
 

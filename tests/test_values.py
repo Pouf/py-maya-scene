@@ -145,6 +145,8 @@ _DAMAGED: list[tuple[str, Callable[[], object]]] = [
     ("curve cut", lambda: read_curve(["3", "1", "0", "no", "3"], 1.0)),
     ("curve points", lambda: read_curve(["1", "1", "0", "no", "3", "2", "0", "1", "2", "0", "0", "0"], 1.0)),
     ("curve dimension", lambda: read_curve(["1", "1", "0", "no", "0", "2", "0", "1", "0"], 1.0)),
+    ("curve rational word", lambda: read_curve(["1", "1", "0", "true", "1", "2", "0", "1", "2", "0", "1"], 1.0)),
+    ("trim face flipped word", lambda: read_trim_face(["true", "0"], 1.0)),
     ("surface cut", lambda: read_surface(["3", "3", "0", "0", "no", "2"], 1.0)),
     ("lattice cut", lambda: read_lattice(["2", "2"])),
     ("lattice points", lambda: read_lattice(["2", "2", "2", "8", "0", "0", "0"])),
