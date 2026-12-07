@@ -547,6 +547,8 @@ class MbScene(SceneStorage):
         def swap_node(name: str) -> str:
             # Name by name along a DAG path, keeping Maya's default nodes
             # (`:time1`, `|persp|perspShape`) wherever they are named
+            if "->|" in name:
+                return "->|".join(swap_node(part) for part in name.split("->|"))
             if "|" in name:
                 return "|".join(
                     swap_node(part) if part else "" for part in name.split("|")

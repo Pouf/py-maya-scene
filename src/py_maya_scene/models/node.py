@@ -99,6 +99,13 @@ class Node:
         return self._record.is_transform
 
     @property
+    def _is_shape(self) -> bool:
+        """True for a DAG node that is not a transform. Maya puts the nodes
+        under a shape, such as curves drawn on a surface, after `->` in their
+        paths (`|plane|planeShape->|curve1`)."""
+        return self.is_dag and not self.is_transform
+
+    @property
     def path(self) -> str:
         """Long name: the full DAG path for DAG nodes, the name otherwise."""
         cache = self.scene._path_cache
@@ -109,6 +116,8 @@ class Node:
         chain: list[Node] = []
         node = self
         prefix: str | None = None
+        # Whether `prefix` is the path of a shape
+        shape = False
         while True:
             chain.append(node)
             parent_name = node.parent_name
@@ -117,6 +126,7 @@ class Node:
             if parent_name.startswith("|"):
                 # An absolute path is the parent's path already
                 prefix = parent_name
+                shape = self.scene._names_shape(parent_name)
                 break
             parent = self.scene._find(parent_name, primary=True)
             if parent is None:
@@ -125,6 +135,7 @@ class Node:
                 break
             if "|" in parent_name or id(parent) in cache:
                 prefix = parent.path
+                shape = parent._is_shape
                 break
             if len(chain) > len(self.scene._nodes):
                 raise ValueError(f"the parents of {self.name} form a loop")
@@ -133,9 +144,10 @@ class Node:
             if prefix is None:
                 path = f"|{node.name}" if node.is_dag else node.name
             else:
-                path = f"{prefix}|{node.name}"
+                path = f"{prefix}{'->|' if shape else '|'}{node.name}"
             cache[id(node)] = path
             prefix = path
+            shape = node._is_shape
         return cache[id(self)]
 
     @property
@@ -173,7 +185,8 @@ class Node:
                     )
                     paths.append(f"{prefix}|{node.name}")
                 else:
-                    paths += [f"{p}|{node.name}" for p in cache[id(parent)]]
+                    separator = "->|" if parent._is_shape else "|"
+                    paths += [f"{p}{separator}{node.name}" for p in cache[id(parent)]]
             cache[id(node)] = paths or [node.path]
         return cache[id(self)]
 

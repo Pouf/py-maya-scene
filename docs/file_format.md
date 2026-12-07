@@ -693,6 +693,15 @@ Measured by renaming nodes in Maya and saving:
   back into a short name.
 - Reference edits and the `externalContentTable` always name DAG nodes by
   absolute path, other nodes by name.
+- A node under a shape, such as a curve drawn on a surface, is in the
+  shape's underworld. Its path goes on after `->`:
+  `-p "|a|planeShape"` for the curve, `-p "|a|planeShape->|curve1"` for
+  its shape, `connectAttr "|a|planeShape->|curve1|curveShape1.ws"`, and
+  `|ns:child|ns:planeShape->|ns:curve1` in reference edits. `.mb` stores
+  the same names. Maya's commands show partial names such as
+  `a|planeShape->|curve1` and `planeA->curve1Shape`, the last one leaving
+  out the transform above the shape. Measured on Maya 2022 and 2025, with
+  names shared by two planes and after renames.
 - Default nodes keep the root namespace prefix (`:initialShadingGroup`).
 - `cmds.rename` on a transform also renames its direct shape children whose
   name starts with the old name, by replacing that prefix (`boxShape`,

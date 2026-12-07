@@ -30,6 +30,12 @@ CASES = [
         ["local", "renamed"],
     ),
     (
+        "underworld",
+        [("|a|planeShape", "planeA"), ("|b|planeShape->|curve1", "curveB")],
+        "underworld_renamed",
+        ["plane", "curve"],
+    ),
+    (
         "rename_probe",
         [
             ("|root|a", "x"),
@@ -78,7 +84,10 @@ def test_rename_matches_maya(
     expected: str,
     tokens: list[str],
 ) -> None:
-    scene = py_maya_scene.parse(SAMPLES / version / f"{base}.{ext}")
+    source = SAMPLES / version / f"{base}.{ext}"
+    if not source.exists():
+        pytest.skip(f"no {base} fixture for {version}")
+    scene = py_maya_scene.parse(source)
     for old, new in renames:
         scene.node(old).name = new
     ours = _touched(scene, tokens)
