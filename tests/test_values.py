@@ -11,6 +11,7 @@ from py_maya_scene.ascii.values import (
     component_data_words,
     curve_words,
     edits_words,
+    int64_words,
     lattice_words,
     matrix_words,
     mesh_words,
@@ -19,6 +20,7 @@ from py_maya_scene.ascii.values import (
     read_component_data,
     read_curve,
     read_edits,
+    read_int64s,
     read_lattice,
     read_matrix,
     read_mesh,
@@ -52,6 +54,8 @@ def _written(
         return strings_words(read_strings(document, texts), texts[:1] == ["{"])
     if value_type == "matrix":
         return matrix_words(read_matrix(texts))
+    if value_type == "Int64Array":
+        return int64_words(read_int64s(texts, ""), "")
     if value_type == "dataReferenceEdits":
         return edits_words(read_edits(document, texts)[0], version)
     if value_type == "nurbsCurve":
@@ -150,6 +154,11 @@ _DAMAGED: list[tuple[str, Callable[[], object]]] = [
     ("strings count", lambda: read_strings(_DOCUMENT, ["2", '"a"'])),
     ("strings left over", lambda: read_strings(_DOCUMENT, ["1", '"a"', '"b"'])),
     ("array count", lambda: read_array(["3", "1", "2"], 1)),
+    ("int64 odd halves", lambda: read_int64s(["3", "1", "2", "5"], "n.a")),
+    ("int64 half beyond 32 bits", lambda: read_int64s(["2", "4294967296", "0"], "n.a")),
+    ("int64 half below 32 bits", lambda: read_int64s(["2", "-2147483649", "0"], "n.a")),
+    # Maya reads the low half as signed, so this is -2147483648
+    ("int64 low top bit", lambda: read_int64s(["2", "2147483648", "0"], "n.a")),
     ("mesh cut", lambda: read_mesh(_DOCUMENT, ['"verts"', "0", '"edges"'], 1.0, "m.i")),
     ("mesh count", lambda: read_mesh(_DOCUMENT, ['"verts"', "-1"], 1.0, "m.i")),
 ]  # fmt: skip
@@ -159,6 +168,21 @@ _DAMAGED: list[tuple[str, Callable[[], object]]] = [
 def test_damaged_value_words_are_refused(read: Callable[[], object]) -> None:
     with pytest.raises(ValueError):
         read()
+
+
+def test_int64_words() -> None:
+    """Each number as its unsigned low then high half. A number whose low
+    half has its top bit set and whose high half is not all ones reads back
+    otherwise in Maya, so it is refused."""
+    values = [1, -1, -(1 << 31), -(1 << 63), 0x7FFFFFFF7FFFFFFF]
+    words = int64_words(values, "n.a")
+    assert words == (
+        "10 1 0 4294967295 4294967295 2147483648 4294967295 0 2147483648"
+        " 2147483647 2147483647"
+    )
+    assert read_int64s(words.split(), "n.a") == values
+    with pytest.raises(ValueError):
+        int64_words([(1 << 32) + (1 << 31)], "n.a")
 
 
 # Mesh values with no UV set in the pre-2022 grammar, with no "vt" and no "lt".

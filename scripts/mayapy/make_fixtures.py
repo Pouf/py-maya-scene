@@ -429,6 +429,36 @@ mel.eval(
 )
 save("geometry")
 
+# arrays: Int64Array and matrixArray values, in millimetres so that a unit
+# conversion would show. MEL gives each 64-bit number as its low and high
+# 32-bit halves, Python setAttr sets no matrixArray
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="mm")
+int64s = cmds.createNode("network", name="int64s")
+for name, words in (
+    ("small", "4 1 2 3 4"),
+    ("minusOne", "2 4294967295 4294967295"),
+    ("lowTopBit", "2 2147483648 4294967295"),
+    ("highOnly", "2 0 2147483648"),
+    ("none", "0"),
+):
+    cmds.addAttr(int64s, longName=name, dataType="Int64Array")
+    mel.eval('setAttr -type "Int64Array" int64s.%s %s' % (name, words))
+matrix_arrays = cmds.createNode("network", name="matrixArrays")
+for name, numbers in (
+    ("two", [matrix, [0.5, 0.25, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0.1, 0.2, 0.3, 1]]),
+    ("none", []),
+):
+    cmds.addAttr(matrix_arrays, longName=name, dataType="matrixArray")
+    selection = om.MSelectionList()
+    selection.add(matrix_arrays + "." + name)
+    array = om.MMatrixArray()
+    for values in numbers:
+        array.append(om.MMatrix(values))
+    data = om.MFnMatrixArrayData().create(array)
+    selection.getPlug(0).setMObject(data)
+save("arrays")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):

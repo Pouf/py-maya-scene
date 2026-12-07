@@ -103,14 +103,16 @@ converted.
     unless `py_maya_scene.add_node_types()` was given a dump of their plugin;
   - plugin data types, such as Yeti's, but for empty values Maya leaves out
     itself;
-  - `Int64Array` and `matrixArray` values, whose attributes convert;
   - `.ma` statements and flags Maya does not write.
 - Refused with `ValueError`:
   - numbers of an attribute no schema knows, such as those of plugin nodes
     with no dump added, unless they are 0, since their unit is not known;
   - text code page 1252 cannot hold, in a `.ma`;
   - mesh values with holes, in a `.ma` of Maya 2022 or later, since Maya
-    reads one loop per face.
+    reads one loop per face;
+  - `Int64Array` numbers whose low half has its top bit set and whose high
+    half is not all ones, since Maya reads the low half of a `.ma` as signed,
+    and `.ma` halves in odd counts or beyond 32 bits.
 - Written differently from Maya, read the same by Maya 2022 and 2025:
   - numbers in their shortest exact form;
   - component lists grouped as `.ma` lists them;

@@ -30,6 +30,7 @@ ARRAY_SIZES = {
     "Int32Array": 1,
     "pointArray": 4,
     "vectorArray": 3,
+    "matrixArray": 16,
 }
 
 
@@ -147,6 +148,43 @@ def read_array(texts: list[str], size: int) -> list[float]:
     values = words.counted(size)
     words.end()
     return values
+
+
+def _int64(low: int, high: int, where: str) -> int:
+    """The number of two 32-bit halves. Maya reads the low half as a signed
+    number, which sets every bit of the high half when its top bit is set."""
+    if low & 0x80000000 and high != 0xFFFFFFFF:
+        raise ValueError(
+            f"Int64Array halves {low} {high} Maya reads otherwise in {where}"
+        )
+    value = high << 32 | low
+    return value - (1 << 64) if value >> 63 else value
+
+
+def read_int64s(texts: list[str], where: str) -> list[int]:
+    """A count of 32-bit halves, then the low and high half of each number."""
+    words = Words(texts, f"Int64Array in {where}")
+    halves = words.integers(words.count())
+    words.end()
+    if len(halves) % 2:
+        raise ValueError(f"Int64Array of {len(halves)} halves in {where}")
+    values = []
+    for half in halves:
+        if not -(1 << 31) <= half < 1 << 32:
+            raise ValueError(f"Int64Array half {half} in {where}")
+    for low, high in zip(halves[::2], halves[1::2]):
+        values.append(_int64(low & 0xFFFFFFFF, high & 0xFFFFFFFF, where))
+    return values
+
+
+def int64_words(values: list[int], where: str) -> str:
+    """Int64Array numbers as Maya writes them, unsigned halves."""
+    texts = [str(2 * len(values))]
+    for value in values:
+        low, high = value & 0xFFFFFFFF, value >> 32 & 0xFFFFFFFF
+        _int64(low, high, where)
+        texts += [str(low), str(high)]
+    return " ".join(texts)
 
 
 # Sparse lists, a multi child under a multi range with no `-type` (`wl[0:13].w`)
