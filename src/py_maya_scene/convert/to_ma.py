@@ -305,24 +305,7 @@ class _Writer:
             curve = geo.decode_nurbs_curve(raw)
             value = curve_words(curve, self.units.centimetres)
         elif tag == b"NRBS":
-            surface = geo.decode_nurbs_surface(raw)
-            linear = self.units.centimetres
-            value = surface_words(surface, linear)
-            faces = geo.decode_trim(surface.trim)
-            if faces:
-                # Maya's `.ma` keeps the trims of a surface shape's own `cc` only
-                if node_type != "nurbsSurface" or name != "cc":
-                    raise ValueError(f"trimmed NURBS surface value in {name}")
-                statement = " ".join(words + [target, '-type "nurbsSurface"', value])
-                statements = [statement]
-                if len(faces) > 1:
-                    statements.append(f'setAttr -s {len(faces)} ".tf"')
-                for index, face in enumerate(faces):
-                    face_value = trim_face_words(face, linear)
-                    statements.append(
-                        f'setAttr ".tf[{index}]" -type "nurbsTrimface" {face_value}'
-                    )
-                return statements
+            return self.surface(name, words, raw, node_type)
         elif tag == b"LATT":
             value = lattice_words(geo.decode_lattice(raw))
         else:
@@ -396,6 +379,26 @@ class _Writer:
             return literal(scene_value(value, kind, size), kind)
 
         return sparse_words(sc.decode_sparse(raw), shown)
+
+    def surface(
+        self, name: str, words: list[str], raw: bytes, node_type: str
+    ) -> list[str]:
+        """The `setAttr` of a surface, then one per trim face. Maya's `.ma`
+        keeps the trims of a surface shape's own `cc` only."""
+        surface = geo.decode_nurbs_surface(raw)
+        linear = self.units.centimetres
+        value = surface_words(surface, linear)
+        target = quote("." + name)
+        statements = [" ".join(words + [target, '-type "nurbsSurface"', value])]
+        faces = geo.decode_trim(surface.trim)
+        if faces and (node_type != "nurbsSurface" or name != "cc"):
+            raise ValueError(f"trimmed NURBS surface value in {name}")
+        if len(faces) > 1:
+            statements.append(f'setAttr -s {len(faces)} ".tf"')
+        for index, face in enumerate(faces):
+            value = trim_face_words(face, linear)
+            statements.append(f'setAttr ".tf[{index}]" -type "nurbsTrimface" {value}')
+        return statements
 
     def mesh(
         self, name: str, words: list[str], raw: bytes, group: GroupChunk, node_type: str

@@ -56,14 +56,22 @@ def _binary(scene: Scene) -> bytes:
     return scene.convert("mb")._storage.to_bytes()
 
 
+def _records(data: bytes, tags: tuple[bytes, ...]) -> dict[tuple[str, str], Chunk]:
+    """The records of `.mb` bytes tagged `tags`, by node and attribute."""
+    found = {}
+    for group, chunk in _chunks(data):
+        first = group.chunks[0]
+        if chunk.tag in tags and isinstance(first, Chunk):
+            name = sc.split_attribute(chunk.data)[0]
+            found[(sc.decode_crea(first.data).name, name)] = chunk
+    return found
+
+
 def _meshes(scene: Scene) -> dict[tuple[str, str], geo.Mesh]:
     """The `MESH` records of `scene` converted to `.mb`, by node and attribute."""
     found = {}
-    for group, chunk in _chunks(_binary(scene)):
-        first = group.chunks[0]
-        if chunk.tag == b"MESH" and isinstance(first, Chunk):
-            name, _, raw = sc.split_attribute(chunk.data)
-            found[(sc.decode_crea(first.data).name, name)] = geo.decode_mesh(raw)
+    for key, chunk in _records(_binary(scene), (b"MESH",)).items():
+        found[key] = geo.decode_mesh(sc.split_attribute(chunk.data)[2])
     return found
 
 
@@ -220,18 +228,19 @@ def test_round_trip_keeps_the_geometry(path: Path) -> None:
             again = again._replace(sections=b"")
         if isinstance(value, geo.NurbsSurface) and isinstance(again, geo.NurbsSurface):
             # Trim curve points take a unit change, to the last bit
-            value = list(value[:-1]) + [geo.decode_trim(value.trim)]
-            again = list(again[:-1]) + [geo.decode_trim(again.trim)]
+            value, again = _trims(value), _trims(again)
         assert _same(list(again), list(value)), key  # ty: ignore[invalid-argument-type]
+
+
+def _trims(surface: geo.NurbsSurface) -> tuple[geo.NurbsSurface, list[geo.TrimFace]]:
+    """The surface without its trim bytes, and its trim faces."""
+    return surface._replace(trim=b""), geo.decode_trim(surface.trim)
 
 
 def _array_values(data: bytes) -> dict[tuple[str, str], bytes]:
     found = {}
-    for group, chunk in _chunks(data):
-        first = group.chunks[0]
-        if chunk.tag in (b"I64#", b"MAT#") and isinstance(first, Chunk):
-            name = sc.split_attribute(chunk.data)[0]
-            found[(sc.decode_crea(first.data).name, name)] = chunk.data
+    for key, chunk in _records(data, (b"I64#", b"MAT#")).items():
+        found[key] = chunk.data
     return found
 
 
@@ -247,16 +256,24 @@ def test_convert_array_values_as_maya(version: str) -> None:
     assert _array_values(_binary(back)) == maya
 
 
-def _surfaces(data: bytes) -> dict[str, list[object]]:
-    """The `NRBS` records of a `.mb`, by node, with their trim faces decoded."""
+def _surfaces(
+    data: bytes,
+) -> dict[tuple[str, str], tuple[geo.NurbsSurface, list[geo.TrimFace]]]:
+    """The `NRBS` records of a `.mb`, with their trim faces decoded."""
     found = {}
-    for group, chunk in _chunks(data):
-        first = group.chunks[0]
-        if chunk.tag == b"NRBS" and isinstance(first, Chunk):
-            surface = geo.decode_nurbs_surface(sc.split_attribute(chunk.data)[2])
-            parts = list(surface[:-1]) + [geo.decode_trim(surface.trim)]
-            found[sc.decode_crea(first.data).name] = parts
+    for key, chunk in _records(data, (b"NRBS",)).items():
+        raw = sc.split_attribute(chunk.data)[2]
+        found[key] = _trims(geo.decode_nurbs_surface(raw))
     return found
+
+
+def _patched(tmp_path: Path, sample: str, old: bytes, new: bytes) -> Path:
+    """A Maya 2025 fixture with `old` replaced once by `new`."""
+    data = (SAMPLES / "maya2025" / sample).read_bytes()
+    assert old in data
+    path = tmp_path / sample
+    path.write_bytes(data.replace(old, new, 1))
+    return path
 
 
 @pytest.mark.parametrize("version", ["maya2022", "maya2025"])
@@ -268,9 +285,9 @@ def test_convert_trims_as_maya(version: str) -> None:
     ours = _surfaces(_binary(py_maya_scene.parse(path.with_suffix(".ma"))))
     assert maya.keys() == ours.keys()
     faces = 0
-    for name, surface in maya.items():
-        assert _same(ours[name], surface), name
-        faces += len(surface[-1])  # ty: ignore[invalid-argument-type]
+    for key, surface in maya.items():
+        assert _same(ours[key], surface), key
+        faces += len(surface[1])
     assert faces == 7
 
 
@@ -298,9 +315,7 @@ def test_convert_refuses_trims_maya_drops(tmp_path: Path) -> None:
 def test_convert_refuses_damaged_trim_faces(
     old: bytes, new: bytes, error: type[Exception], tmp_path: Path
 ) -> None:
-    data = (SAMPLES / "maya2025" / "trims.ma").read_bytes()
-    path = tmp_path / "trims.ma"
-    path.write_bytes(data.replace(old, new, 1))
+    path = _patched(tmp_path, "trims.ma", old, new)
     with pytest.raises(error):
         py_maya_scene.parse(path).convert("mb")
 
