@@ -37,7 +37,8 @@ _STATEMENT = re.compile(
 # Comment lines are skipped, the first statement carries the header comments
 _TOKEN = re.compile(rf'{_STRING}|//[^\n]*|[^\s;"]+', re.S)
 _CODESET = re.compile(r"//Codeset: (\S+)")
-_TOKENS_CACHED = 4096
+# Tokens kept, of the statements read last. A mesh statement holds millions
+_TOKENS_CACHED = 65536
 
 
 class Token(NamedTuple):
@@ -101,6 +102,7 @@ class Document:
         # Tokens of the statements read last, since plugs read a statement's
         # name, flags and values separately
         self._tokens_cache: OrderedDict[int, list[Token]] = OrderedDict()
+        self._tokens_cached = 0
         self.parsed = len(self._ends)
         """Number of statements read from the file. Added ones are numbered after."""
         # Statements added after a parsed one, numbered after the parsed ones
@@ -144,8 +146,11 @@ class Document:
             return cached
         tokens = self._tokenize(index)
         self._tokens_cache[index] = tokens
-        if len(self._tokens_cache) > _TOKENS_CACHED:
-            self._tokens_cache.popitem(last=False)
+        self._tokens_cached += len(tokens)
+        # The statement read last stays, however long
+        while self._tokens_cached > _TOKENS_CACHED and len(self._tokens_cache) > 1:
+            _, dropped = self._tokens_cache.popitem(last=False)
+            self._tokens_cached -= len(dropped)
         return tokens
 
     def _tokenize(self, index: int) -> list[Token]:
@@ -195,7 +200,7 @@ class Document:
             token = tokens[position]
             text = text[: token.start] + replacements[position] + text[token.end :]
         self._edited[index] = text
-        self._tokens_cache.pop(index, None)
+        self._tokens_cached -= len(self._tokens_cache.pop(index, ()))
 
     def insert_after(self, index: int, text: str) -> int:
         """Add the statement `text`, with the whitespace before it, right after
