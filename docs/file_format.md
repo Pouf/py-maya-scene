@@ -73,9 +73,11 @@ files hold, in 73 of 298 production `.mb` and 221 of 822 production `.ma`.
 
 - `FRDI` (`file -rdi`): one per reference at every depth, the references of
   referenced files included. A u32 depth (1 for this file's own references),
-  then `path\0namespace\0`, a flag byte (1 so far), a deferred flag (1 for
-  `-dr 1`), `refNode\0`, padding, the `-op` options string, the file type
-  (`mayaBinary`, `mayaAscii`).
+  then `path\0namespace\0`, a flag byte, a deferred flag (1 for `-dr 1`),
+  `refNode\0`, padding, the `-op` options string, the file type
+  (`mayaBinary`, `mayaAscii`). The flag byte is 1 for a namespace (`-ns`) and
+  2 for a reference made without one (`-dns -rpr`), whose renaming prefix
+  then takes the place of the namespace.
 - `FREF` (`file -r`): one per top-level reference, the same layout without the
   depth. Its deferred flag is always 1, like the `-dr 1` of every `file -r`
   line; only `FRDI` tells deferred references apart.
@@ -752,7 +754,8 @@ file has no reference).
   string; strings use `-type "string"`, string arrays `-type "stringArray"`
   with a count, reference edits `-type "dataReferenceEdits"`.
 - References: `file -rdi <depth> -ns "ns" [-dr 1] -rfn "RN" [-op "..."] -typ
-  "<type>" "path"` at every depth, and `file -r` for the top level. `-typ`
+  "<type>" "path"` at every depth, and `file -r` for the top level. A
+  reference made without a namespace has `-dns -rpr "prefix"` for `-ns`. `-typ`
   must match the file: a `.ma` path with `-typ "mayaBinary"` loads nothing,
   silently (the reference still reports loaded). The same holds for the file
   type string of `.mb` `FRDI`/`FREF`.
