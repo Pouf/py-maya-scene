@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from .binary.scene_chunks import float32, float32_or_infinity
 
@@ -84,9 +85,11 @@ def number_literal(value: float, boolean: bool = False) -> str:
     return "0" if text == "-0" else text
 
 
+@lru_cache(maxsize=65536)
 def float_literal(value: float) -> str:
     """The shortest text that reads back as the same 32-bit float, `inf`
-    beyond its range as Maya stores it."""
+    beyond its range as Maya stores it. Scenes repeat their numbers, so the
+    last texts are kept."""
     single = float32_or_infinity(value)
     for digits in range(6, 10):
         text = f"{single:.{digits}g}"
