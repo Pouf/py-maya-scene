@@ -519,6 +519,7 @@ class MaNode(NodeRecord):
 
     def set_parent_name(self, value: str) -> None:
         self._replace_flag("-p", value)
+        self._storage._parents = None
 
     @property
     def type_name(self) -> str:

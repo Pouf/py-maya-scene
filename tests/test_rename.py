@@ -239,6 +239,20 @@ def test_deep_hierarchy(tmp_path: Path) -> None:
     assert saved.node(last).paths == ["|root" + deepest[3:], f"|other|{last}"]
 
 
+def test_renamed_parent_of_an_unknown_type_stays_dag(tmp_path: Path) -> None:
+    # A type the tables lack is a DAG node when a node names it as parent
+    lines = [
+        'createNode unknownPluginLocator -n "holder";',
+        'createNode transform -n "child" -p "holder";',
+    ]
+    path = tmp_path / "plugin.ma"
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+    scene = py_maya_scene.parse(path)
+    assert scene.node("holder").is_dag
+    scene.node("holder").name = "renamed"
+    assert scene.node("renamed").is_dag
+
+
 @pytest.mark.parametrize("ext", FORMATS)
 def test_rename_to_same_name_writes_nothing(ext: str, tmp_path: Path) -> None:
     path = SAMPLES / "maya2024" / f"names.{ext}"
