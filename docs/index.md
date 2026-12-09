@@ -35,7 +35,7 @@ for dependency in scene.dependencies():
 scene.node("box").name = "crate"
 
 # Save to a new file
-scene.save("shot_edited.mb")
+scene.save_as("shot_edited.mb")
 ```
 
 See the [Quick Start guide](quickstart.md) for examples.
