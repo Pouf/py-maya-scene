@@ -75,10 +75,11 @@ out of attribute records, where `.ma` writes `setAttr` statements.
 
 ## replace_strings
 
-`Scene.replace_strings` works on `.mb` files only. A `.ma` file is text, where
-a plain text replace does the same. A node name the replace would make
-illegal (empty, a space, a leading digit) is refused before anything is
-written, since Maya drops such nodes with their children and connections.
+A node name the replace would make illegal (empty, a space, a leading digit)
+is refused before anything is written, since Maya drops such nodes with their
+children and connections. A `.ma` file also refuses a string its code page
+cannot hold, and a reference edit word it writes without quotes that would no
+longer read as one word.
 
 ## Files that are refused
 

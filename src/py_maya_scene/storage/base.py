@@ -12,7 +12,14 @@ import re
 from abc import ABC, abstractmethod
 from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
-from ..binary.scene_chunks import AddedAttribute, DataValue, ReferenceEdits
+from ..binary.scene_chunks import (
+    AddedAttribute,
+    DataValue,
+    ReferenceEdit,
+    ReferenceEdits,
+)
+from ..dag_paths import path_parts
+from ..data.node_types import DEFAULT_NODES
 from ..metadata import path_crc
 from ..units import Units
 
@@ -280,6 +287,75 @@ class RelationshipRecord(ABC):
     def mentions(self, text: str) -> bool: ...
 
 
+# What each reference edit string holds, by edit kind: a node name ("n"), a
+# plug ("p"), MEL values ("v"), or an attribute name or flags ("-", kept).
+# Kind 5 depends on its side: both ends referenced (0), or one (3, 4)
+_EDIT_ROLES = {0: "nn-", 1: "n---", 2: "n-v", 3: "pp-", 4: "n--", 8: "n-", 9: "n-"}
+_CONNECT_ROLES_BOTH, _CONNECT_ROLES_ONE = "npppp-", "npp-"
+
+
+class Replacer:
+    """What `Scene.replace_strings` does to a string, by what it holds.
+    `changed` counts the strings `replace` changed."""
+
+    def __init__(
+        self, replace: Callable[[str], str], nodes: Sequence[NodeRecord]
+    ) -> None:
+        self._replace = replace
+        self._defaults = set(DEFAULT_NODES)
+        for node in nodes:
+            if node.is_default:
+                self._defaults.add(node.name)
+        self.changed = 0
+
+    def text(self, text: str) -> str:
+        new = self._replace(text)
+        if new != text:
+            self.changed += 1
+        return new
+
+    def node(self, name: str) -> str:
+        # Name by name along a DAG path, keeping Maya's default nodes
+        # (`:time1`, `|persp|perspShape`) wherever they are named
+        parts = path_parts(name)
+        for index in range(0, len(parts), 2):
+            part = parts[index]
+            if part and part.lstrip(":") not in self._defaults:
+                parts[index] = self.text(part)
+        return "".join(parts)
+
+    def plug(self, plug: str) -> str:
+        # Node names hold no ".": the rest is the attribute, kept
+        node, dot, attribute = plug.partition(".")
+        return self.node(node) + dot + attribute
+
+    def _edit(self, edit: ReferenceEdit) -> ReferenceEdit:
+        if edit.kind == 5:
+            roles = _CONNECT_ROLES_BOTH if edit.side == 0 else _CONNECT_ROLES_ONE
+        else:
+            roles = _EDIT_ROLES[edit.kind]
+        strings = []
+        for role, string in zip(roles, edit.strings):
+            if role == "n":
+                string = self.node(string)
+            elif role == "p":
+                string = self.plug(string)
+            elif role == "v":
+                string = self.text(string)
+            strings.append(string)
+        return edit._replace(strings=strings)
+
+    def edits(self, edits: ReferenceEdits) -> ReferenceEdits:
+        owner = self.node(edits.owner)
+        sections = []
+        for section in edits.sections:
+            groups = []
+            for node, group in section:
+                groups.append((self.node(node), [self._edit(e) for e in group]))
+            sections.append(groups)
+        return ReferenceEdits(owner, sections)
+
+
 class SceneStorage(ABC):
     """A whole file."""
 
@@ -338,10 +414,10 @@ class SceneStorage(ABC):
         if path:
             path_crc(text, self.codepage)
 
+    @abstractmethod
     def replace_strings(self, replace: Callable[[str], str]) -> int:
         """Put names, paths and string values through `replace` (see
         `Scene.replace_strings`), the metadata excepted; return how many changed."""
-        raise NotImplementedError("replacing strings is only supported in .mb files")
 
     @abstractmethod
     def to_bytes(self) -> bytes: ...
