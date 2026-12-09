@@ -138,11 +138,11 @@ class _Writer:
         chunk = group.chunks[0]
         assert isinstance(chunk, Chunk)
         ref = sc.decode_reference_chunk(chunk.data, with_depth)
-        words = [
-            "file",
-            f"-rdi {ref.depth}" if with_depth else "-r",
-            f"-ns {quote(ref.namespace)}",
-        ]
+        words = ["file", f"-rdi {ref.depth}" if with_depth else "-r"]
+        if ref.flag == sc.RENAMING_PREFIX:
+            words.append(f"-dns -rpr {quote(ref.namespace)}")
+        else:
+            words.append(f"-ns {quote(ref.namespace)}")
         if ref.deferred:
             words.append("-dr 1")
         words.append(f"-rfn {quote(ref.node)}")

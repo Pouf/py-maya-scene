@@ -822,9 +822,15 @@ def added_attribute(attr: Attr) -> AddedAttribute:
     )
 
 
+# `ReferenceChunk.flag`, what the name before it is
+NAMESPACE = 1
+RENAMING_PREFIX = 2
+
+
 class ReferenceChunk(NamedTuple):
-    """Every field of a `FRDI` or `FREF` payload. `flag` is a byte that is 1
-    so far, `options` the `-op` string, empty on deferred references."""
+    """Every field of a `FRDI` or `FREF` payload. `namespace` is the renaming
+    prefix when `flag` says so (`-dns -rpr`), `options` the `-op` string,
+    empty on deferred references."""
 
     depth: int
     path: str
