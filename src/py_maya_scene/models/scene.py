@@ -69,6 +69,8 @@ class Scene:
     def __init__(self, _storage: SceneStorage, path: Path | None) -> None:
         self._storage = _storage
         self._path = path
+        # Format of the file at `_path`, the other one after a converted save
+        self._format = ".mb" if isinstance(_storage, MbScene) else ".ma"
         self._all_references = [Reference(r, self) for r in _storage.references()]
         self._nodes = [Node(r, self) for r in _storage.nodes()]
         self._by_name: dict[str, list[Node]] | None = None
@@ -492,49 +494,48 @@ class Scene:
         self._extra_parents = None
         return changed + rows
 
-    def convert(self, file_type: str) -> Scene:
-        """This scene in the other format, `"ma"` or `"mb"`, as a new scene
-        with no file yet, to `save()`.
+    def _convert(self, name: str) -> Scene:
+        """This scene in the other format, as a new scene with no file.
 
-        Records keep their order and values move between the formats' units.
-        Raises `NotImplementedError` on what conversion does not handle yet
-        (plugin node types with no known type id, plugin data) and
-        `ValueError` on what it cannot place exactly.
+        `name` is the file name a `.ma` header gives.
         """
         self._sync_content_table()
-        stem = self._path.stem if self._path is not None else "untitled"
         storage = self._storage
-        converted: SceneStorage
-        if file_type == "ma" and isinstance(storage, MbScene):
-            converted = MaScene(to_ma(storage, f"{stem}.ma"))
-        elif file_type == "mb" and isinstance(storage, MaScene):
-            converted = MbScene(to_mb(storage))
-        elif file_type in ("ma", "mb"):
-            raise ValueError(f"the scene is already a .{file_type} scene")
-        else:
-            raise ValueError(f"unknown file type {file_type!r}, not ma or mb")
-        return Scene(converted, None)
+        if isinstance(storage, MbScene):
+            return Scene(MaScene(to_ma(storage, name)), None)
+        assert isinstance(storage, MaScene)
+        return Scene(MbScene(to_mb(storage)), None)
 
-    def save(self, path: str | Path) -> None:
+    def save_as(self, path: str | Path) -> None:
         """Save to a new file; refuses to overwrite one (`FileExistsError`).
 
         The write is atomic: bytes go to a temporary sibling file which then
-        replaces the target. The format stays the one the scene was parsed from.
+        replaces the target. The last `.ma` or `.mb` extension of the name
+        picks the format, so `temp.mb.bak` and `temp.ma.mb` save a `.mb` file.
+        A name with neither keeps the format of the scene's file.
+
+        Saving in the other format converts the scene. Conversion keeps
+        records in order and moves values between the formats' units. It
+        raises `NotImplementedError` on what it does not handle yet, such as
+        plugin node types with no known type id or plugin data, and
+        `ValueError` on what it cannot place exactly, before writing anything.
         """
         target = Path(path)
         if target.exists():
             raise FileExistsError(f"refusing to overwrite {target}")
-        self._write(target)
+        file_format = self._format
+        for suffix in target.suffixes:
+            if suffix.lower() in (".ma", ".mb"):
+                file_format = suffix.lower()
+        self._write(target, file_format)
 
-    def save_in_place(self) -> None:
-        """Overwrite the file this scene was parsed from or last saved to."""
-        if self._path is None:
-            raise FileNotFoundError("the scene has no file to overwrite")
-        self._write(self._path)
-
-    def _write(self, target: Path) -> None:
+    def _write(self, target: Path, file_format: str) -> None:
         self._sync_content_table()
-        data = self._storage.to_bytes()
+        native = ".mb" if isinstance(self._storage, MbScene) else ".ma"
+        if file_format == native:
+            data = self._storage.to_bytes()
+        else:
+            data = self._convert(target.name)._storage.to_bytes()
         temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
         try:
             with temporary.open("xb") as f:
@@ -544,6 +545,7 @@ class Scene:
             if temporary.exists():  # missing_ok needs Python 3.8
                 temporary.unlink()
         self._path = target
+        self._format = file_format
 
     def __repr__(self) -> str:
         return f"Scene({self._path}, Maya {self.version}, {len(self._nodes)} nodes)"

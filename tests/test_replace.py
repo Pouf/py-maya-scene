@@ -70,7 +70,7 @@ def test_names_change_everywhere_alike(path: Path, tmp_path: Path) -> None:
     rename = _renamer(scene)
     before = _view(scene)
     assert scene.replace_strings(rename) > 0
-    scene.save(tmp_path / path.name)
+    scene.save_as(tmp_path / path.name)
     after = _view(py_maya_scene.parse(tmp_path / path.name))
 
     assert after["nodes"] == [
@@ -91,7 +91,7 @@ def test_content_table_crcs_follow(tmp_path: Path) -> None:
     path = SAMPLES / "maya2024" / "deps.mb"
     scene = py_maya_scene.parse(path)
     scene.replace_strings(lambda text: text.replace("textures", "maps"))
-    scene.save(tmp_path / "out.mb")
+    scene.save_as(tmp_path / "out.mb")
     rows = ContentTable(
         py_maya_scene.parse(tmp_path / "out.mb")._storage.metadata() or ""
     ).rows
