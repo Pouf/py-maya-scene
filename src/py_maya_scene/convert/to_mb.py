@@ -219,11 +219,12 @@ class _Builder:
     ) -> None:
         # The record gives depth 1 to `-r` statements too, whose FREF is deferred
         depth_text = self.flag(tokens, "-rdi")
+        prefixed = any(_is_flag(t, "-dns") for t in tokens)
         reference = sc.ReferenceChunk(
             record.depth,
             record.path,
             record.namespace,
-            1,
+            sc.RENAMING_PREFIX if prefixed else sc.NAMESPACE,
             record.deferred or depth_text is None,
             record.node,
             record.options,

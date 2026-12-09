@@ -190,6 +190,34 @@ def test_convert_keeps_the_scene(path: Path) -> None:
     assert wrong == []
 
 
+@pytest.mark.parametrize("version", ["maya2022", "maya2025"])
+def test_a_renaming_prefix_stays_one(version: str) -> None:
+    """A reference made without a namespace converts as Maya writes it."""
+    binary = SAMPLES / version / "refs_prefix.mb"
+    text = binary.with_suffix(".ma")
+
+    def references(data: bytes) -> list[tuple[bytes, bytes]]:
+        found = []
+        for group, chunk in _chunks(data):
+            if group.form_type in (b"FRDI", b"FREF"):
+                found.append((group.form_type, chunk.data))
+        return found
+
+    def statements(scene: Scene) -> list[list[str]]:
+        document = scene._storage._document  # ty: ignore[missing-attribute]
+        found = []
+        for index in range(len(document)):
+            if document.command(index) == "file":
+                found.append([t.text for t in document.tokens(index)])
+        return found
+
+    made = _binary(py_maya_scene.parse(text))
+    assert references(made) == references(binary.read_bytes())
+    converted = py_maya_scene.parse(binary)._convert("out.ma")
+    assert "-rpr" in statements(converted)[0]
+    assert statements(converted) == statements(py_maya_scene.parse(text))
+
+
 @pytest.mark.parametrize("path", MB_FILES, ids=_id)
 def test_round_trip_keeps_the_geometry(path: Path) -> None:
     """`.mb` to `.ma` and back gives the same geometry chunks, value for value."""

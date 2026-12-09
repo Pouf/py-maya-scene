@@ -41,6 +41,7 @@ class Reference:
 
     @property
     def namespace(self) -> str:
+        """Namespace, or the renaming prefix of a reference made without one."""
         return self._record.namespace
 
     @property

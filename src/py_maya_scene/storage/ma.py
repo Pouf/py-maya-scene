@@ -68,6 +68,8 @@ _LONG_FLAGS = {
     "-r": ("-reference", "-relative"),
     "-rdi": ("-referenceDepthInfo",),
     "-ns": ("-namespace",),
+    "-dns": ("-defaultNamespace",),
+    "-rpr": ("-renamingPrefix",),
     "-dr": ("-deferReference",),
     "-rfn": ("-referenceNode",),
     "-op": ("-options",),
@@ -687,7 +689,7 @@ class MaReference(ReferenceRecord):
 
     @property
     def namespace(self) -> str:
-        return self._value("-ns") or ""
+        return self._value("-ns") or self._value("-rpr") or ""
 
     @property
     def node(self) -> str:
@@ -1019,7 +1021,7 @@ class MaScene(SceneStorage):
         for index in references + self._top_references:
             tokens = document.tokens(index)
             path = swap(index, len(tokens) - 1, replacer.text)
-            for flag in ("-ns", "-rfn", "-op"):
+            for flag in ("-ns", "-rpr", "-rfn", "-op"):
                 position = _flag_value(tokens, flag)
                 if position is not None:
                     swap(index, position, replacer.text)

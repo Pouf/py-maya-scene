@@ -201,6 +201,19 @@ cmds.setAttr("e:refCube.translateY", lock=False)
 cmds.deleteAttr("e:refCube.extra")
 save("refedits")
 
+# refs_prefix: a reference made with a renaming prefix and no namespace
+cmds.file(new=True, force=True)
+cmds.file(
+    "$PY_MAYA_SAMPLES/ref_child.mb",
+    reference=True,
+    defaultNamespace=True,
+    renamingPrefix="pre",
+)
+local = cmds.spaceLocator(name="localLoc")[0]
+cmds.setAttr("refCube.translateX", 2)
+cmds.connectAttr(local + ".rotate", "refCube.rotate")
+save("refs_prefix")
+
 
 # rename_probe: what else a rename touches (deep duplicate paths, shapes,
 # expressions, string attributes, externalContentTable)
