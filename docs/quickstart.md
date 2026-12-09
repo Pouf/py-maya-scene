@@ -113,9 +113,9 @@ scene.node("ball").rename("sphere", shapes=False, in_strings=True)
 
 ## Replace strings everywhere
 
-`.mb` only. `replace_strings()` puts every name and string the file stores
-through one function, like a text replace over a `.ma` file: node names,
-namespaces, reference nodes, string values, reference paths and `fileInfo`.
+`replace_strings()` puts every name and string the file stores through one
+function, like a text replace over the whole file: node names, namespaces,
+reference nodes, string values, reference paths and `fileInfo`.
 
 ```python
 scene = py_maya_scene.parse("asset.mb")

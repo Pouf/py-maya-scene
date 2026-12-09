@@ -6,7 +6,7 @@ single tokens, so the rest of a statement keeps Maya's own layout.
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Callable, List, Sequence, cast
 
 from ..ascii import Document, Token
 from ..ascii.values import (
@@ -27,7 +27,7 @@ from ..binary.scene_chunks import (
     group_numbers,
 )
 from ..data.node_types import DEFAULT_NODES, PARENT_TYPES
-from ..mel import number, number_literal, quote
+from ..mel import bare_word, number, number_literal, quote
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.schema import TYPE_IDS
 from ..units import Units, short_unit_name
@@ -42,6 +42,7 @@ from .base import (
     RecordFlags,
     ReferenceRecord,
     RelationshipRecord,
+    Replacer,
     SceneStorage,
     file_type_for,
 )
@@ -158,7 +159,7 @@ def _has_flag(document: Document, index: int, flag: str) -> bool:
 
 def _literal(document: Document, text: str, quoted: bool = True) -> str:
     """Token text for `text`: a string literal (or a bare word), in the file's code page."""
-    return document.encode(quote(text) if quoted else text)
+    return document.encode(quote(text) if quoted else bare_word(text))
 
 
 def _short_flag(text: str, flags: dict[str, str]) -> str | None:
@@ -990,6 +991,89 @@ class MaScene(SceneStorage):
             raise ValueError(
                 f"{text!r} has characters code page {self.codepage} cannot hold"
             ) from None
+
+    def replace_strings(self, replace: Callable[[str], str]) -> int:
+        document = self._document
+        replacer = Replacer(replace, self._nodes)
+        # New token texts by statement, written once every one is checked
+        pending: dict[int, dict[int, str]] = {}
+
+        def store(index: int, position: int, text: str) -> None:
+            token = document.tokens(index)[position].text
+            if text != document.read(token):
+                self.check_text(text, False)
+                literal = _literal(document, text, token.startswith('"'))
+                pending.setdefault(index, {})[position] = literal
+
+        def swap(index: int, position: int, rule: Callable[[str], str]) -> str:
+            new = rule(document.read(document.tokens(index)[position].text))
+            store(index, position, new)
+            return new
+
+        for index in self._file_info:
+            if len(document.tokens(index)) < 3:
+                raise ValueError("fileInfo with no value")
+            swap(index, 1, replacer.text)
+            swap(index, 2, replacer.text)
+        references = [r._index for r in cast(List[MaReference], self._references)]
+        for index in references + self._top_references:
+            tokens = document.tokens(index)
+            path = swap(index, len(tokens) - 1, replacer.text)
+            for flag in ("-ns", "-rfn", "-op"):
+                position = _flag_value(tokens, flag)
+                if position is not None:
+                    swap(index, position, replacer.text)
+            position = _flag_value(tokens, "-typ")
+            if position is not None:
+                file_type = document.read(tokens[position].text)
+                store(index, position, file_type_for(path, file_type))
+        nodes = cast(List[MaNode], self._nodes)
+        for node in nodes:
+            if not node.is_default:
+                for flag in ("-n", "-p"):
+                    position = _flag_value(node._tokens(), flag)
+                    if position is not None:
+                        swap(node._index, position, replacer.node)
+            for index in node._statements():
+                if document.command(index) != "setAttr":
+                    continue
+                if not any(document.contains(index, f'"{t}"') for t in _VALUE_TYPES):
+                    continue
+                parts = SetAttr(document, document.tokens(index))
+                value_type, positions = parts.value()
+                texts = [parts.tokens[p].text for p in positions]
+                if value_type == "string":
+                    if not positions:
+                        raise ValueError(f"no value in setAttr {parts.name}")
+                    swap(index, positions[0], replacer.text)
+                elif value_type == "stringArray":
+                    read_strings(document, texts)
+                    for position in positions[1:]:
+                        swap(index, position, replacer.text)
+                elif value_type == "dataReferenceEdits":
+                    edits, slots = read_edits(document, texts)
+                    new_strings = replacer.edits(edits).strings()
+                    for (slot, _), text in zip(slots, new_strings):
+                        store(index, positions[slot], text)
+        for index in self._connections:
+            for position in MaConnection(document, index)._strings():
+                swap(index, position, replacer.plug)
+        for index in self._relationships:
+            tokens = document.tokens(index)
+            if len(tokens) < 3:
+                raise ValueError("relationship with no node")
+            swap(index, 2, replacer.node)
+            for position in range(3, len(tokens)):
+                swap(index, position, replacer.plug)
+        for index in self._instances:
+            for position in MaInstance(document, index)._strings():
+                swap(index, position, replacer.node)
+        for index, replacements in pending.items():
+            document.replace_tokens(index, replacements)
+        for node in nodes:
+            node._tokens_cache = None
+        self._parents = None
+        return replacer.changed
 
     def to_bytes(self) -> bytes:
         return self._document.to_bytes()

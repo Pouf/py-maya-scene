@@ -437,7 +437,7 @@ class Scene:
 
     def replace_strings(self, replace: Callable[[str], str]) -> int:
         """Put the names and strings the file stores through `replace`, like a
-        text replace over the whole file; return how many changed. `.mb` only.
+        text replace over the whole file; return how many changed.
 
         Covered: node names and parents, the nodes named by connections,
         relationships, instances and reference edits, the values set by
@@ -450,7 +450,8 @@ class Scene:
         Names stay consistent when `replace` changes a name the same way
         wherever it appears: on its own, in a DAG path (`|grp|name`), after
         a namespace (`ns:name`). A node name `rename` would refuse is refused
-        before anything is written.
+        before anything is written, and so is a string the code page of a
+        `.ma` file cannot hold.
         """
         defaults = set(DEFAULT_NODES)
         for node in self._nodes:

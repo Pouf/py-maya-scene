@@ -16,7 +16,6 @@ from ..binary.scene_chunks import (
     AddedAttribute,
     Crea,
     DataValue,
-    ReferenceEdit,
     ReferenceEdits,
     decode_added_attribute,
     decode_connection,
@@ -60,7 +59,6 @@ from ..binary.scene_chunks import (
     trailer_offset,
     type_id_of,
 )
-from ..dag_paths import path_parts
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
 from ..metadata import CODEPAGE
 from ..resolvers.attribute_specs import NUMBER_KINDS
@@ -76,6 +74,7 @@ from .base import (
     RecordFlags,
     ReferenceRecord,
     RelationshipRecord,
+    Replacer,
     SceneStorage,
     data_type_names,
     file_type_for,
@@ -87,11 +86,6 @@ _NOT_NODES = (b"HEAD", b"FRDI", b"FREF", b"PING")
 _NOT_VALUES = (b"ATTR", b"ATAL")
 _STRING_TAGS = (b"STR ", b"STR#")
 _REPLACED_TAGS = _STRING_TAGS + (b"REFE",)
-# What each reference edit string holds, by edit kind: a node name ("n"), a
-# plug ("p"), MEL values ("v"), or an attribute name or flags ("-", kept).
-# Kind 5 depends on its side: both ends referenced (0), or one (3, 4)
-_EDIT_ROLES = {0: "nn-", 1: "n---", 2: "n-v", 3: "pp-", 4: "n--", 8: "n-", 9: "n-"}
-_CONNECT_ROLES_BOTH, _CONNECT_ROLES_ONE = "npppp-", "npp-"
 
 
 class MbAttribute(AttributeRecord):
@@ -535,46 +529,8 @@ class MbScene(SceneStorage):
         self._trailer_chunk(b"SMTD").data = encode_metadata(text)
 
     def replace_strings(self, replace: Callable[[str], str]) -> int:
-        changed = 0
-
-        def swap(text: str) -> str:
-            nonlocal changed
-            new = replace(text)
-            changed += new != text
-            return new
-
-        defaults = set(DEFAULT_NODES) | {n.name for n in self._nodes if n.is_default}
-
-        def swap_node(name: str) -> str:
-            # Name by name along a DAG path, keeping Maya's default nodes
-            # (`:time1`, `|persp|perspShape`) wherever they are named
-            parts = path_parts(name)
-            for index in range(0, len(parts), 2):
-                part = parts[index]
-                if part and part.lstrip(":") not in defaults:
-                    parts[index] = swap(part)
-            return "".join(parts)
-
-        def swap_plug(plug: str) -> str:
-            # Node names hold no ".": the rest is the attribute, kept
-            node, dot, attribute = plug.partition(".")
-            return swap_node(node) + dot + attribute
-
-        swaps: dict[str, Callable[[str], str]] = {
-            "n": swap_node,
-            "p": swap_plug,
-            "v": swap,
-            "-": lambda text: text,
-        }
-
-        def swap_edit(edit: ReferenceEdit) -> ReferenceEdit:
-            if edit.kind == 5:
-                roles = _CONNECT_ROLES_BOTH if edit.side == 0 else _CONNECT_ROLES_ONE
-            else:
-                roles = _EDIT_ROLES[edit.kind]
-            return edit._replace(
-                strings=[swaps[r](s) for r, s in zip(roles, edit.strings)]
-            )
+        replacer = Replacer(replace, self._nodes)
+        swap, swap_node, swap_plug = replacer.text, replacer.node, replacer.plug
 
         for chunk in self._header_chunks(b"FINF"):
             key, value = decode_file_info(chunk.data)
@@ -616,18 +572,7 @@ class MbScene(SceneStorage):
                     )
                 else:
                     edits = decode_reference_edits(raw)
-                    new_raw = encode_reference_edits(
-                        ReferenceEdits(
-                            swap_node(edits.owner),
-                            [
-                                [
-                                    (swap_node(n), [swap_edit(e) for e in g])
-                                    for n, g in section
-                                ]
-                                for section in edits.sections
-                            ],
-                        )
-                    )
+                    new_raw = encode_reference_edits(replacer.edits(edits))
                 if new_raw != raw:
                     child.data = join_attribute(attribute, flags, new_raw)
         for chunk in self._instances:
@@ -646,7 +591,7 @@ class MbScene(SceneStorage):
                 chunk.data = encode_relationship(
                     kind, swap_node(node_name), [swap_plug(p) for p in plugs]
                 )
-        return changed
+        return replacer.changed
 
     def to_bytes(self) -> bytes:
         chunks = self._trailer.chunks
