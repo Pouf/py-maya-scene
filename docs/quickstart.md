@@ -40,7 +40,7 @@ print(transform.attr("tx").locked, transform.attr("tx").keyable)
 
 transform.attr("rotateY").value = 45  # degrees, if the scene is in degrees
 transform.attr("translate").locked = True
-scene.save("box_edited.mb")
+scene.save_as("box_edited.mb")
 ```
 
 Values the file does not store read as the attribute's default. An
@@ -125,21 +125,25 @@ scene.replace_strings(lambda text: text.replace("old_asset", "new_asset"))
 ## Save
 
 ```python
-scene.save("shot_edited.mb")  # refuses to overwrite an existing file
-scene.save_in_place()  # overwrites the parsed file, atomically
+scene.save_as("shot_edited.mb")  # refuses to overwrite an existing file
 ```
 
-The format stays the one the scene was parsed from.
+Nothing overwrites a file. Rename or delete the old one first.
+
+The format stays the one of the scene's file, unless the name has the other
+format's extension.
 
 ## Convert
 
 ```python
 scene = py_maya_scene.parse("asset.mb")
-scene.convert("ma").save("asset.ma")
+scene.save_as("asset.ma")
 ```
 
-`convert()` gives a new scene in the other format, with no file until it is
-saved. What it refuses is listed in [Known Limitations](limitations.md).
+Saving to the other extension, `.ma` or `.mb`, converts the scene. The last
+of these extensions in the name counts, so `asset.ma.bak` converts too.
+`scene.path` is then `asset.ma`. What conversion refuses is listed in
+[Known Limitations](limitations.md).
 
 A `.ma` file names the node types of a plugin but not their type ids, and
 neither format says what kind of number their attributes hold. For plugins
@@ -153,7 +157,7 @@ then add the dump before converting:
 
 ```python
 py_maya_scene.add_node_types("build/schema/maya2022_plugins.json")
-py_maya_scene.parse("rig.ma").convert("mb").save("rig.mb")
+py_maya_scene.parse("rig.ma").save_as("rig.mb")
 ```
 
 The added types also give attribute values, file path attributes and

@@ -45,7 +45,7 @@ def _long_name(scene: Scene, name: str) -> str:
 def _save(scene: Scene, tmp_path: Path) -> bytes:
     assert scene.path is not None
     target = tmp_path / f"out{scene.path.suffix}"
-    scene.save(target)
+    scene.save_as(target)
     return target.read_bytes()
 
 
@@ -364,7 +364,8 @@ def _check_damaged(data: bytes, ext: str, node: str, name: str, tmp_path: Path) 
     with pytest.raises(ValueError):
         scene.node(node).attr(name).value  # noqa: B018
     with pytest.raises(ValueError):
-        scene.convert("mb" if ext == "ma" else "ma")
+        scene.save_as(tmp_path / f"converted.{'mb' if ext == 'ma' else 'ma'}")
+    assert list(tmp_path.iterdir()) == [path]
     assert scene._storage.to_bytes() == data
 
 
@@ -410,7 +411,7 @@ def test_damaged_ma_statements(
         with pytest.raises(ValueError):
             getattr(scene, read)
     with pytest.raises(ValueError):
-        scene.convert("mb")
+        scene.save_as(tmp_path / "converted.mb")
 
 
 @pytest.mark.parametrize(
@@ -492,7 +493,7 @@ def test_damaged_mb_conversion(damage: str, tmp_path: Path) -> None:
     path = tmp_path / "damaged.mb"
     path.write_bytes(scene._storage.to_bytes())
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path).convert("ma")
+        py_maya_scene.parse(path)._convert("out.ma")
 
 
 def test_damaged_plugin_refused(tmp_path: Path) -> None:
@@ -595,7 +596,7 @@ def test_damaged_ma_conversion(
     path = tmp_path / "damaged.ma"
     path.write_bytes(data.replace(old, new, 1))
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
 
 
 def test_damaged_files_refused(tmp_path: Path) -> None:
@@ -627,7 +628,7 @@ def test_damaged_files_refused(tmp_path: Path) -> None:
     path = tmp_path / "damaged.mb"
     path.write_bytes(scene._storage.to_bytes())
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path).convert("ma")
+        py_maya_scene.parse(path)._convert("out.ma")
 
 
 @pytest.mark.parametrize("ext", FORMATS)
@@ -765,8 +766,7 @@ def test_save_refuses_to_overwrite(ext: str, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"ref_child.{ext}")
     _save(scene, tmp_path)
     with pytest.raises(FileExistsError):
-        scene.save(tmp_path / f"out.{ext}")
-    scene.save_in_place()
+        scene.save_as(tmp_path / f"out.{ext}")
     assert scene.path == tmp_path / f"out.{ext}"
 
 
@@ -774,7 +774,7 @@ def test_save_refuses_to_overwrite(ext: str, tmp_path: Path) -> None:
 def test_save_keeps_a_file_named_like_a_temporary(ext: str, tmp_path: Path) -> None:
     keep = tmp_path / f"out.{ext}.tmp"
     keep.write_bytes(b"user data")
-    py_maya_scene.parse(SAMPLES / "maya2024" / f"ref_child.{ext}").save(
+    py_maya_scene.parse(SAMPLES / "maya2024" / f"ref_child.{ext}").save_as(
         tmp_path / f"out.{ext}"
     )
     assert keep.read_bytes() == b"user data"
@@ -800,9 +800,7 @@ def test_failed_write_leaves_the_file(
 
     monkeypatch.setattr(Path, "open", open_then_fail)
     with pytest.raises(OSError):
-        scene.save_in_place()
-    with pytest.raises(OSError):
-        scene.save(tmp_path / f"new.{ext}")
+        scene.save_as(tmp_path / f"new.{ext}")
     monkeypatch.undo()
     assert target.read_bytes() == source
     assert [p.name for p in tmp_path.iterdir()] == [target.name]

@@ -53,7 +53,7 @@ def _chunks(data: bytes) -> list[tuple[GroupChunk, Chunk]]:
 
 
 def _binary(scene: Scene) -> bytes:
-    return scene.convert("mb")._storage.to_bytes()
+    return scene._convert("out.mb")._storage.to_bytes()
 
 
 def _records(data: bytes, tags: tuple[bytes, ...]) -> dict[tuple[str, str], Chunk]:
@@ -176,7 +176,7 @@ def _state(scene: Scene) -> dict[str, object]:
 
 def _convert(path: Path) -> tuple[Scene, Scene]:
     scene = py_maya_scene.parse(path)
-    return scene, scene.convert("ma" if path.suffix == ".mb" else "mb")
+    return scene, scene._convert("out.ma" if path.suffix == ".mb" else "out.mb")
 
 
 @pytest.mark.parametrize("path", SCENE_FILES, ids=_id)
@@ -194,7 +194,7 @@ def test_convert_keeps_the_scene(path: Path) -> None:
 def test_round_trip_keeps_the_geometry(path: Path) -> None:
     """`.mb` to `.ma` and back gives the same geometry chunks, value for value."""
     source = MbScene(path.read_bytes())
-    back = py_maya_scene.parse(path).convert("ma").convert("mb")._storage
+    back = py_maya_scene.parse(path)._convert("out.ma")._convert("out.mb")._storage
     assert isinstance(back, MbScene)
 
     def geometry(storage: MbScene) -> dict[tuple[str, str], object]:
@@ -252,7 +252,7 @@ def test_convert_array_values_as_maya(version: str) -> None:
     maya = _array_values(path.with_suffix(".mb").read_bytes())
     assert len(maya) == 7
     assert _array_values(_binary(py_maya_scene.parse(path.with_suffix(".ma")))) == maya
-    back = py_maya_scene.parse(path.with_suffix(".mb")).convert("ma")
+    back = py_maya_scene.parse(path.with_suffix(".mb"))._convert("out.ma")
     assert _array_values(_binary(back)) == maya
 
 
@@ -315,7 +315,7 @@ def test_convert_refuses_trims_maya_drops(tmp_path: Path) -> None:
     path = tmp_path / "trims.mb"
     path.write_bytes(storage.to_bytes())
     with pytest.raises(ValueError, match="trimmed"):
-        py_maya_scene.parse(path).convert("ma")
+        py_maya_scene.parse(path)._convert("out.ma")
 
 
 @pytest.mark.parametrize(
@@ -331,7 +331,7 @@ def test_convert_refuses_damaged_trim_faces(
 ) -> None:
     path = _patched(tmp_path, "trims.ma", old, new)
     with pytest.raises(error):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
 
 
 EDITOR_TABS = b"""//Maya ASCII 2022 scene
@@ -359,10 +359,10 @@ def test_convert_places_gui_types_generic_values_and_empty_data(
     ways."""
     path = tmp_path / "tabs.ma"
     path.write_bytes(EDITOR_TABS)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     tabs = binary.node("MayaNodeEditorSavedTabsInfo")
     assert tabs.type == "nodeGraphEditorInfo"
-    back = binary.convert("ma")
+    back = binary._convert("out.ma")
     for scene in (binary, back):
         tabs = scene.node("MayaNodeEditorSavedTabsInfo")
         assert tabs.attr("tgi[0].ni[0].x").value == 12.5
@@ -424,7 +424,7 @@ def test_convert_stores_out_of_range_creases_as_maya(tmp_path: Path) -> None:
     assert creases is not None
     assert creases.values == [math.inf, 0.0, 2.0]
     assert math.copysign(1.0, creases.values[1]) == -1.0
-    text = scene.convert("mb").convert("ma")._storage.to_bytes()
+    text = scene._convert("out.mb")._convert("out.ma")._storage.to_bytes()
     assert b"0 inf 1 0 2 2" in text
 
 
@@ -451,10 +451,10 @@ def test_convert_places_enums_without_names(tmp_path: Path) -> None:
     assert sc.decode_added_attribute(NAMELESS_ENUM_ATTR).default == 0
     path = tmp_path / "enum.ma"
     path.write_bytes(NAMELESS_ENUM)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     attrs = [c.data for _, c in _chunks(binary._storage.to_bytes()) if c.tag == b"ATTR"]
     assert attrs == [NAMELESS_ENUM_ATTR]
-    text = binary.convert("ma")._storage.to_bytes()
+    text = binary._convert("out.ma")._storage.to_bytes()
     assert b'-sn "noNames" -ln "noNames" -min 1000 -max -1 -at "enum";' in text
 
 
@@ -544,10 +544,13 @@ def test_convert_places_every_added_attribute_type(
         b"currentUnit -l centimeter -a degree -t film;\n"
         b'createNode network -n "holder";\n\t' + statement.encode() + b";\n"
     )
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     attrs = [c.data for _, c in _chunks(binary._storage.to_bytes()) if c.tag == b"ATTR"]
     assert attrs == [data]
-    assert b"\t" + statement.encode() + b";" in binary.convert("ma")._storage.to_bytes()
+    assert (
+        b"\t" + statement.encode() + b";"
+        in binary._convert("out.ma")._storage.to_bytes()
+    )
 
 
 def test_added_attribute_kinds_match_in_both_formats(tmp_path: Path) -> None:
@@ -567,7 +570,7 @@ def test_added_attribute_kinds_match_in_both_formats(tmp_path: Path) -> None:
     path = tmp_path / "kinds.ma"
     path.write_bytes(b"".join(lines))
     text = py_maya_scene.parse(path)
-    binary = text.convert("mb")
+    binary = text._convert("out.mb")
     kinds = {}
     for added in text.node("holder")._record.added_attributes():
         kinds[added.long_name] = added.kind
@@ -613,14 +616,14 @@ def test_convert_places_values_of_the_added_types(tmp_path: Path) -> None:
     convert to the chunks Maya saves and back."""
     path = tmp_path / "typed.ma"
     path.write_bytes(TYPED_VALUES)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     found = {}
     for _, chunk in _chunks(binary._storage.to_bytes()):
         if chunk.tag in (b"LNG3", b"RRGB", b"SRGB", b"DBLE"):
             name, _, raw = sc.split_attribute(chunk.data)
             found[name] = (chunk.tag, raw.hex())
     assert found == TYPED_VALUE_BYTES
-    text = binary.convert("ma")._storage.to_bytes()
+    text = binary._convert("out.ma")._storage.to_bytes()
     assert b'\tsetAttr ".reflectance" -type "reflectanceRGB" 0.3 0 0;' in text
     assert b'\tsetAttr ".fAngle" 30.500002;' in text
 
@@ -646,7 +649,7 @@ def test_convert_scales_32_bit_values_as_maya(tmp_path: Path) -> None:
     then rounds it again, even when it stores a double."""
     path = tmp_path / "millimetres.ma"
     path.write_bytes(MILLIMETRES)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     found = {}
     for _, chunk in _chunks(binary._storage.to_bytes()):
         if chunk.tag == b"DBLE":
@@ -678,13 +681,13 @@ def test_convert_writes_lengths_and_angles_as_maya(tmp_path: Path) -> None:
     millimetres and degrees."""
     path = tmp_path / "internal.ma"
     path.write_bytes(INTERNAL_UNITS)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     for chunk in binary._storage._header.chunks:
         if chunk.tag == b"LUNI":
             chunk.data = sc.encode_text("mm")
         elif chunk.tag == b"AUNI":
             chunk.data = sc.encode_text("deg")
-    text = binary.convert("ma")._storage.to_bytes()
+    text = binary._convert("out.ma")._storage.to_bytes()
     assert b" 0.030400000000000003 0.0441;" in text
     assert b" 11.260000000000003 23.590000000000007;" in text
 
@@ -695,7 +698,7 @@ def test_convert_writes_lengths_and_angles_as_maya(tmp_path: Path) -> None:
 def test_convert_quotes_edit_nodes_as_maya(version: str, edit: bytes) -> None:
     """Maya 2024 and later quote the node of an addAttr reference edit."""
     path = SAMPLES / f"maya{version}" / "longstrings.mb"
-    assert edit in py_maya_scene.parse(path).convert("ma")._storage.to_bytes()
+    assert edit in py_maya_scene.parse(path)._convert("out.ma")._storage.to_bytes()
 
 
 SPARSE_PINS = b"""//Maya ASCII 2022 scene
@@ -730,7 +733,7 @@ def test_convert_loads_pins_onto_the_uv_sets_in_turn(tmp_path: Path) -> None:
         geo.ComponentData(2, [1], [0.5]),
     ]
     assert _meshes(scene)[key].pins == expected
-    back = scene.convert("mb").convert("ma")
+    back = scene._convert("out.mb")._convert("out.ma")
     assert _meshes(back)[key].pins == expected
     path.write_bytes(SPARSE_PINS.replace(b"Index_Data UV 1 0 1 ", b"Index_Data UV 0 "))
     assert _meshes(py_maya_scene.parse(path))[key].pins == expected[1:]
@@ -765,7 +768,7 @@ def test_convert_places_mesh_subtypes_and_other_types_meshes(tmp_path: Path) -> 
         ("greaseShape", "o"): [0, 0, 0, 1, 0, 0, 0, 1, 0],
         ("collection", "o"): [0, 0, 0, 2, 0, 0, 0, 2, 0],
     }
-    text = scene.convert("mb").convert("ma")._storage.to_bytes()
+    text = scene._convert("out.mb")._convert("out.ma")._storage.to_bytes()
     assert b'\tsetAttr -s 3 ".vt[0:2]" 0 0 0 1 0 0 0 1 0;' in text
     assert b'\tsetAttr ".o" -type "mesh" \n\t\t"verts" 3 0 0 0 2 0 0 0 2 0' in text
 
@@ -787,14 +790,14 @@ def test_convert_keeps_node_locks(tmp_path: Path) -> None:
     writes them."""
     path = tmp_path / "locks.ma"
     path.write_bytes(LOCKS)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     flags = {}
     for _, chunk in _chunks(binary._storage.to_bytes()):
         if chunk.tag == b"CREA":
             crea = sc.decode_crea(chunk.data)
             flags[crea.name] = crea.flags & 0x50
     assert flags == {"unpublishedOnly": 0x40, "both": 0x50, "locked": 0x10}
-    text = binary.convert("ma")._storage.to_bytes()
+    text = binary._convert("out.ma")._storage.to_bytes()
     locks = [line for line in text.splitlines() if line.startswith(b"\tlockNode")]
     assert locks == [
         b"\tlockNode -l 0 -lu 1;",
@@ -817,7 +820,7 @@ def test_convert_places_records_added_by_edits(tmp_path: Path) -> None:
     scene = py_maya_scene.parse(path)
     scene.node("first").attr("tx").value = 2.0
     scene.node("last").attr("ty").value = 3.0
-    binary = scene.convert("mb")
+    binary = scene._convert("out.mb")
     assert binary.node("first").attr("tx").value == 2.0
     assert binary.node("last").attr("ty").value == 3.0
     assert binary.node("last").attr("tx").value == 0.0
@@ -836,7 +839,7 @@ def test_convert_reads_the_type_before_the_attribute(tmp_path: Path) -> None:
     """Scripts may write `setAttr -type` before the attribute, Maya after it."""
     path = tmp_path / "type_first.ma"
     path.write_bytes(TYPE_FIRST)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     assert binary.node("noted").attr("notes").value == "first note"
 
 
@@ -913,7 +916,7 @@ def test_convert_reads_and_writes_mesh_values(text: bytes, tmp_path: Path) -> No
     path.write_bytes(text)
     scene = py_maya_scene.parse(path)
     mesh = _meshes(scene)[("holder", "md")]
-    back = scene.convert("mb").convert("ma")
+    back = scene._convert("out.mb")._convert("out.ma")
     assert _meshes(back)[("holder", "md")] == mesh
     written = back._storage.to_bytes()
     if text == OLD_MESH_VALUE:
@@ -952,7 +955,7 @@ def test_convert_reads_and_writes_the_empty_mesh_value(tmp_path: Path) -> None:
     path = tmp_path / "empty.ma"
     path.write_bytes(head + b'\t\t"verts" 0\n\t\t"edges" 0;\n')
     scene = py_maya_scene.parse(path)
-    back = scene.convert("mb").convert("ma")
+    back = scene._convert("out.mb")._convert("out.ma")
     empty = _meshes(scene)[("holder", "md")]
     assert (empty.points, empty.edges, empty.faces) == ([], [], [])
     assert _meshes(back)[("holder", "md")] == empty
@@ -970,7 +973,7 @@ def test_convert_refuses_mesh_values_with_holes(tmp_path: Path) -> None:
         + b'\t\t"faces" 1 4 0 1 2 3 4 4 5 6 7;\n'
     )
     with pytest.raises(NotImplementedError):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
 
 
 HOLED_SHAPE = b"""//Maya ASCII 2022 scene
@@ -1061,18 +1064,18 @@ def test_convert_places_plugin_nodes_once_their_types_are_added(
     path = tmp_path / "plugin.ma"
     path.write_bytes(PLUGIN_SCENE)
     with pytest.raises(NotImplementedError):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
     dump = tmp_path / "plugins.json"
     dump.write_text(json.dumps(PLUGIN_DUMP), encoding="ascii")
     assert py_maya_scene.add_node_types(dump) == ["testPluginNode"]
     assert py_maya_scene.add_node_types(dump) == []
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     assert binary.node("probe").type == "testPluginNode"
     assert any(p.name == "testPlugin" for p in binary.plugins)
-    for scene in (py_maya_scene.parse(path), binary, binary.convert("ma")):
+    for scene in (py_maya_scene.parse(path), binary, binary._convert("out.ma")):
         (plugin,) = scene.plugins
         assert plugin.requires == ' -nodeType "testPluginNode"'
-    for scene in (binary, binary.convert("ma")):
+    for scene in (binary, binary._convert("out.ma")):
         probe = scene.node("probe")
         assert probe.attr("amt").value == 3.5
         assert probe.attr("amt").locked
@@ -1139,9 +1142,9 @@ def test_convert_places_yeti_data_once_its_type_ids_are_added(tmp_path: Path) ->
     dump.write_text(json.dumps(GROOM_DUMP), encoding="ascii")
     py_maya_scene.add_node_types(dump)
     with pytest.raises(NotImplementedError):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
     assert _add_groom_types(tmp_path) == []
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     (plugin,) = binary.plugins
     assert plugin.node_types == ["testGroomNode"]
     (chunk,) = binary._storage._header_chunks(b"PLUG")
@@ -1167,7 +1170,7 @@ def test_convert_places_yeti_data_once_its_type_ids_are_added(tmp_path: Path) ->
     for scene in (binary, py_maya_scene.parse(path)):
         with pytest.raises(NotImplementedError):
             scene.node("groom").attr("pds").value  # noqa: B018
-    text = binary.convert("ma")._storage.to_bytes()
+    text = binary._convert("out.ma")._storage.to_bytes()
     for line in GROOM_SCENE.splitlines()[-2:]:
         assert line in text
 
@@ -1180,10 +1183,10 @@ def test_convert_finds_data_types_plug_leaves_out(tmp_path: Path) -> None:
     flags = b' -dataType "pgYetiMayaData" -dataType "pgYetiMayaStrandData"'
     path.write_bytes(GROOM_SCENE.replace(flags, b""))
     _add_groom_types(tmp_path)
-    binary = py_maya_scene.parse(path).convert("mb")
+    binary = py_maya_scene.parse(path)._convert("out.mb")
     (chunk,) = binary._storage._header_chunks(b"PLUG")
     assert list(sc.decode_plugin(chunk.data).node_types.values()) == ["testGroomNode"]
-    text = binary.convert("ma")._storage.to_bytes()
+    text = binary._convert("out.ma")._storage.to_bytes()
     for line in GROOM_SCENE.splitlines()[-2:]:
         assert line in text
 
@@ -1242,7 +1245,7 @@ def test_convert_refuses_damaged_strand_data(words: str, tmp_path: Path) -> None
     path.write_bytes(b"\n".join(lines) + b"\n")
     _add_groom_types(tmp_path)
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
 
 
 LAYERED = b"""//Maya ASCII 2025ff03 scene
@@ -1258,7 +1261,7 @@ def test_typed_values_count_every_range(tmp_path: Path) -> None:
     element, the range not being the last part of its name."""
     path = tmp_path / "layered.ma"
     path.write_bytes(LAYERED)
-    converted = py_maya_scene.parse(path).convert("mb")
+    converted = py_maya_scene.parse(path)._convert("out.mb")
     raws = [
         sc.split_attribute(chunk.data)[2]
         for _, chunk in _chunks(converted._storage.to_bytes())
@@ -1267,7 +1270,7 @@ def test_typed_values_count_every_range(tmp_path: Path) -> None:
     assert [len(raw) for raw in raws] == [24]
     path.write_bytes(LAYERED.replace(b"0 1 0;", b"0 1;"))
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
 
 
 @pytest.mark.usefixtures("type_tables")
@@ -1290,12 +1293,48 @@ def test_add_node_types_refuses_other_json(text: str, tmp_path: Path) -> None:
         py_maya_scene.add_node_types(dump)
 
 
-def test_convert_refuses_what_it_cannot_place() -> None:
-    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "units.mb")
-    with pytest.raises(ValueError):
-        scene.convert("mb")
-    with pytest.raises(ValueError):
-        scene.convert("obj")
+@pytest.mark.parametrize("ext", ["mb", "ma"])
+@pytest.mark.parametrize(
+    "name,saved",
+    [
+        ("a.MA", "ma"),
+        ("a.Mb", "mb"),
+        ("a.mb.bak", "mb"),
+        ("a.ma.bak", "ma"),
+        ("a.ma.mb", "mb"),
+        ("a.mb.ma", "ma"),
+        ("a.bak", None),
+        ("a", None),
+    ],
+)
+def test_save_picks_the_format_from_the_last_extension(
+    ext: str, name: str, saved: str | None, tmp_path: Path
+) -> None:
+    path = SAMPLES / "maya2025" / f"units.{ext}"
+    scene = py_maya_scene.parse(path)
+    scene.save_as(tmp_path / name)
+    data = (tmp_path / name).read_bytes()
+    if saved in (None, ext):
+        assert data == path.read_bytes()
+    else:
+        assert data.startswith(b"//Maya" if saved == "ma" else b"FOR8")
+    assert scene.path == tmp_path / name
+
+
+@pytest.mark.parametrize("ext,other", [("mb", "ma"), ("ma", "mb")])
+def test_saves_follow_the_format_of_the_last_save(
+    ext: str, other: str, tmp_path: Path
+) -> None:
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / f"units.{ext}")
+    scene.save_as(tmp_path / f"a.{other}")
+    scene.node("lightLinker1").attr("slnk").locked = True
+    scene.save_as(tmp_path / "b.bak")
+    saved = py_maya_scene.parse(tmp_path / "b.bak")
+    assert saved._format == f".{other}"
+    assert saved.node("lightLinker1").attr("slnk").locked
+    scene.save_as(tmp_path / f"c.{ext}")
+    scene.save_as(tmp_path / "d.bak")
+    assert py_maya_scene.parse(tmp_path / "d.bak")._format == f".{ext}"
 
 
 def _first_chunk(storage: MbScene, tag: bytes) -> Chunk:
@@ -1372,7 +1411,7 @@ def test_convert_refuses_damaged_mb(
     path = tmp_path / "damaged.mb"
     path.write_bytes(storage.to_bytes())
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path).convert("ma")
+        py_maya_scene.parse(path)._convert("out.ma")
 
 
 # Damaged `.ma` statements that would write a `.mb` Maya reads otherwise
@@ -1394,7 +1433,7 @@ def test_convert_refuses_damaged_ma(old: bytes, new: bytes, tmp_path: Path) -> N
     path = tmp_path / "damaged.ma"
     path.write_bytes(data.replace(old, new, 1))
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path).convert("mb")
+        py_maya_scene.parse(path)._convert("out.mb")
 
 
 def test_convert_keeps_what_follows_the_last_header(tmp_path: Path) -> None:
@@ -1404,7 +1443,7 @@ def test_convert_keeps_what_follows_the_last_header(tmp_path: Path) -> None:
     path = tmp_path / "no_trailer.mb"
     path.write_bytes(storage.to_bytes())
     scene = py_maya_scene.parse(path)
-    assert len(scene.convert("ma").connections) == len(scene.connections) > 0
+    assert len(scene._convert("out.ma").connections) == len(scene.connections) > 0
 
 
 def _mesh(edges: list[int], current_uv: int) -> geo.Mesh:

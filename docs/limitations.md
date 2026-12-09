@@ -91,7 +91,7 @@ converted.
 
 ## Converting
 
-`Scene.convert()` gives the same scene to Maya, not Maya's own bytes.
+Saving to the other format gives the same scene to Maya, not Maya's own bytes.
 
 - Refused with `NotImplementedError`:
   - mesh values (`-type "mesh"`) with holes in a `.ma`, since Maya reads

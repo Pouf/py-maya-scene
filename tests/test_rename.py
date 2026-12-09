@@ -115,7 +115,7 @@ def test_content_table_matches_maya(ext: str, version: str, tmp_path: Path) -> N
     for old, new in next(c for c in CASES if c[0] == "rename_probe")[1]:
         scene.node(old).name = new
     scene.node("texRenamed").attr("ftn").value = "Q:/probe/new_tex.exr"
-    scene.save(tmp_path / f"out.{ext}")
+    scene.save_as(tmp_path / f"out.{ext}")
     expected = _content_rows(SAMPLES / version / f"rename_probe_renamed.{ext}")
     assert _content_rows(tmp_path / f"out.{ext}") == expected
 
@@ -165,7 +165,7 @@ def test_in_strings_under_a_shape(ext: str) -> None:
 def test_rename_survives_save(ext: str, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"refedits.{ext}")
     scene.node("localGrp").name = "renamedGrp"
-    scene.save(tmp_path / f"out.{ext}")
+    scene.save_as(tmp_path / f"out.{ext}")
     saved = py_maya_scene.parse(tmp_path / f"out.{ext}")
     assert saved.node("renamedGrp").path == "|renamedGrp"
     strings = [
@@ -234,7 +234,7 @@ def test_deep_hierarchy(tmp_path: Path) -> None:
     assert scene.nodes[-2].path == prefix
 
     scene.node("|j0").name = "root"
-    scene.save(tmp_path / "out.ma")
+    scene.save_as(tmp_path / "out.ma")
     saved = py_maya_scene.parse(tmp_path / "out.ma")
     assert saved.node(last).paths == ["|root" + deepest[3:], f"|other|{last}"]
 
@@ -244,5 +244,5 @@ def test_rename_to_same_name_writes_nothing(ext: str, tmp_path: Path) -> None:
     path = SAMPLES / "maya2024" / f"names.{ext}"
     scene = py_maya_scene.parse(path)
     scene.node("|grpA").name = "grpA"
-    scene.save(tmp_path / f"out.{ext}")
+    scene.save_as(tmp_path / f"out.{ext}")
     assert (tmp_path / f"out.{ext}").read_bytes() == path.read_bytes()

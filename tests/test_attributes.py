@@ -86,8 +86,8 @@ def test_flags_match_maya(path: Path) -> None:
 
 @pytest.mark.parametrize("path", FLAGS, ids=_id)
 def test_converted_flags_match_maya(path: Path) -> None:
-    converted = py_maya_scene.parse(path).convert(
-        "ma" if path.suffix == ".mb" else "mb"
+    converted = py_maya_scene.parse(path)._convert(
+        "out.ma" if path.suffix == ".mb" else "out.mb"
     )
     compared, wrong = _compare_with_maya(path, converted)
     assert compared > 1000
@@ -98,7 +98,7 @@ def test_converted_flags_match_maya(path: Path) -> None:
 def test_converted_flag_bytes_match_maya(version: str) -> None:
     """`.ma` to `.mb` gives the flag bytes of Maya's own `.mb`, size records
     included."""
-    converted = py_maya_scene.parse(SAMPLES / version / "flags.ma").convert("mb")
+    converted = py_maya_scene.parse(SAMPLES / version / "flags.ma")._convert("out.mb")
     maya = py_maya_scene.parse(SAMPLES / version / "flags.mb")
     for name in ("cbOnKeyable", "keyableOnCb", "notes", "matrices", "multis"):
         mine = converted.node(name)._record.attributes()
@@ -211,7 +211,7 @@ def test_strings_without_spec(tmp_path: Path) -> None:
         attribute.value = 2
     with pytest.raises(NotImplementedError):
         scene.node("cache").attr("other").value = "P:/cache/c.abc"
-    scene.save(tmp_path / "saved.ma")
+    scene.save_as(tmp_path / "saved.ma")
     saved = py_maya_scene.parse(tmp_path / "saved.ma")
     assert saved.node("cache").attr("cfp").value == "P:/cache/b.abc"
 
@@ -289,7 +289,7 @@ def test_set_values(path: Path, tmp_path: Path) -> None:
     scene.node("values").attr("it").value = True
     scene.node("values").attr("ovc").value = 31
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target)
     assert _value(saved, "values.t") == pytest.approx((4, 2, 3))
     assert _value(saved, "values.r") == pytest.approx((15, 25, 35))
@@ -320,7 +320,7 @@ def test_creation_flags() -> None:
     shape = scene.node("rangeShape").attr("v")
     assert shape.spec is not None and not shape.spec.keyable
     shape.keyable = True
-    converted = scene.convert("ma")
+    converted = scene._convert("out.ma")
     assert converted.node("rangeShape").attr("v").keyable
     assert b'setAttr -k on ".v"' in converted._storage.to_bytes()
 
@@ -346,7 +346,7 @@ def test_set_plain_compound(path: Path, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(path)
     scene.node("values").attr("xtle").value = (True, False, True)
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target).node("values")
     assert saved.attr("xtle").value == (True, False, True)
     names = [r.name for r in saved._record.attributes()]
@@ -437,7 +437,7 @@ def test_add_records(path: Path, tmp_path: Path) -> None:
     scene.node("rangeShape").attr("pt[5]").locked = True  # in a range record
     scene.node("sequence").attr("fileTextureName").value = "P:/new.exr"
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target)
     assert _value(saved, "values.sh") == pytest.approx((0.5, 0, 0))
     assert _value(saved, "added.spr") == [1.0, 4.0, 2.0]
@@ -461,7 +461,7 @@ def test_set_flags(path: Path, tmp_path: Path) -> None:
     # A keyable string: `.mb` needs a flags record to turn it off
     scene.node("rangeShape").attr("uvst[0].uvsn").keyable = False
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target)
     assert saved.node("values").attr("ty").locked
     assert saved.node("values").attr("ro").keyable
@@ -482,10 +482,10 @@ def test_lock_stays_off_size_records(path: Path, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(path)
     scene.node("lightLinker1").attr("slnk").locked = True
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target)
     assert saved.node("lightLinker1").attr("slnk").locked
-    mb = saved if path.suffix == ".mb" else saved.convert("mb")
+    mb = saved if path.suffix == ".mb" else saved._convert("out.mb")
     for record in mb.node("lightLinker1")._record.attributes():
         _, flags, raw = split_attribute(record._chunk.data)
         if flags & SIZE_FLAG and len(raw) == 4:
