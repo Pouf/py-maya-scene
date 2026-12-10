@@ -6,9 +6,11 @@ import re
 from functools import partial
 from typing import TYPE_CHECKING, List, Union
 
+from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import ReferenceEdits
+from ..dag_paths import SEPARATOR, ends_with, last_name
+from ..data.node_types import DEFAULT_NODES
 from ..mel import string_setattr_arguments, string_setattr_value
-from .attribute import leaf_name
 
 if TYPE_CHECKING:
     from typing import Callable
@@ -22,11 +24,11 @@ if TYPE_CHECKING:
 NAME = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*:)*[A-Za-z_][A-Za-z0-9_]*")
 _SEGMENT = r"(?:[A-Za-z_]\w*:)*[A-Za-z_]\w*"
 # A whole string naming a node or a plug: `box`, `|grp|box`, `ns:box.tx[0]`
-_REFERENCE = re.compile(rf":?\|?{_SEGMENT}(?:\|{_SEGMENT})*(?:\.[\w\[\].:]+)?")
+_REFERENCE = re.compile(rf":?\|?{_SEGMENT}(?:{SEPARATOR}{_SEGMENT})*(?:\.[\w\[\].:]+)?")
 # A node named before `.attribute` in MEL text (`getAttr box.ty`, `"box.rz"`);
 # the look-behind skips variables (`$v.x`) and compiled references (`.O[0]`)
 _MEL_PLUG_NODE = re.compile(
-    rf"(?<![\w:|$.])(\|?{_SEGMENT}(?:\|{_SEGMENT})*)(?=\.[A-Za-z_])"
+    rf"(?<![\w:|$.])(\|?{_SEGMENT}(?:{SEPARATOR}{_SEGMENT})*)(?=\.[A-Za-z_])"
 )
 # Attributes holding MEL: expression text, script node before and after scripts
 _MEL_ATTRIBUTES = {"expression": ("ixp",), "script": ("b", "a")}
@@ -49,6 +51,12 @@ _CONNECTION_PLUGS: dict[int, tuple[int, ...]] = {
 }
 
 StringValue = Union[str, List[str], ReferenceEdits]
+
+
+def check_name(name: object) -> None:
+    """Refuse a name Maya would not give a node."""
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        raise ValueError(f"invalid node name: {name!r}")
 
 
 def rename_node(
@@ -78,8 +86,7 @@ def rename_node(
             and child.path.rsplit("|", 1)[0] == node.path
         ]
     for target, name in plan:
-        if not isinstance(name, str) or not NAME.fullmatch(name):
-            raise ValueError(f"invalid node name: {name!r}")
+        check_name(name)
         if name != target.name:
             _check_free(scene._names(), target, name)
     scene._before_edit()
@@ -103,10 +110,12 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
 
     # The node and its descendants change path; nodes sharing the old or new
     # name may change between short and full names
+    prefixes = []
+    for old in old_paths:
+        prefixes += [old + "|", old + "->|"]
+    below = tuple(prefixes)
     moved = [node] + [
-        n
-        for n in scene._nodes
-        if any(_is_below(p, old) for p in n.paths for old in old_paths)
+        n for n in scene._nodes if any(p.startswith(below) for p in n.paths)
     ]
     affected = {id(n): n for n in moved}
     for name in (old_name, new_name):
@@ -131,14 +140,13 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
         def rewrite_node(text: str) -> str:
             prefix = ":" if text.startswith(":") else ""
             body = text[len(prefix) :]
-            if body.rsplit("|", 1)[-1] in affected_names:
+            if last_name(body) in affected_names:
                 target = scene._find(body)
                 if target is not None and id(target) in affected:
                     # The path the text names: an instanced node has several
-                    suffix = body if body.startswith("|") else f"|{body}"
-                    named = next((p for p in target.paths if p.endswith(suffix)), None)
+                    named = next((p for p in target.paths if ends_with(p, body)), None)
                     return prefix + render(target, named if "|" in body else None)
-            if any(_is_below(body, old) for old in old_paths):
+            if body.startswith(below):
                 # A node outside this file (referenced) below the renamed one
                 return prefix + renamed_path(body)
             return text
@@ -219,7 +227,7 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
 
 
 def _is_below(path: str, ancestor: str) -> bool:
-    return path.startswith(ancestor + "|")
+    return path.startswith((ancestor + "|", ancestor + "->|"))
 
 
 def _rewrite_reference(text: str, rewrite: Rewrite) -> str:
@@ -227,6 +235,9 @@ def _rewrite_reference(text: str, rewrite: Rewrite) -> str:
 
 
 def _check_free(names: dict[str, list[Node]], node: Node, new_name: str) -> None:
+    # Every scene has Maya's default nodes, the file names them or not
+    if new_name in DEFAULT_NODES and new_name not in names:
+        raise ValueError(f"a node named {new_name!r} already exists")
     parent_path = node.path.rsplit("|", 1)[0]
     for other in names.get(new_name, ()):
         if other is node:

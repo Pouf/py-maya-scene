@@ -4,6 +4,7 @@ units, centimetres, radians and ticks."""
 from __future__ import annotations
 
 import math
+import re
 from typing import NamedTuple
 
 TICKS_PER_SECOND = 141120000
@@ -32,6 +33,9 @@ _CENTIMETRES = {
     "mi": 160934.4,
 }
 _RADIANS = {"deg": math.pi / 180, "rad": 1.0}
+# Number kinds held in centimetres and in radians
+_LINEAR_KINDS = frozenset(("linear", "flinear"))
+_ANGLE_KINDS = frozenset(("angle", "fangle"))
 # Frames per second of the named time units, other ones are `<N>fps`
 _FPS = {
     "game": 15.0,
@@ -47,6 +51,8 @@ _FPS = {
     "hour": 1 / 3600,
     "29.97df": 30000 / 1001,
 }
+# Rates Maya names `<N>fps`, `2fps` to `48000fps`, `23.976fps`
+_RATE = re.compile(r"([0-9]+(?:\.[0-9]+)?)fps")
 
 
 def short_unit_name(name: str) -> str:
@@ -58,13 +64,23 @@ def short_unit_name(name: str) -> str:
     return name
 
 
+def scene_value(value: float, kind: str | None, size: float) -> float:
+    """`value` from internal units to the scene's, `size` being `Units.size(kind)`.
+    Maya multiplies lengths and angles by the inverse of their unit, which can
+    differ from a division in the last bit, and divides times."""
+    if kind == "time":
+        return value / size
+    return value * (1 / size)
+
+
 def frames_per_second(time_unit: str) -> float:
     """Frames per second of a time unit (`film`, `23.976fps`)."""
     if time_unit in _FPS:
         return _FPS[time_unit]
-    if not time_unit.endswith("fps"):
+    match = _RATE.fullmatch(time_unit)
+    rate = float(match.group(1)) if match else 0.0
+    if not 0 < rate < math.inf:
         raise ValueError(f"unknown time unit {time_unit!r}")
-    rate = float(time_unit[:-3])
     # Fractional rates are the NTSC ones, a whole rate times 1000/1001
     whole = round(rate * 1.001)
     if rate != whole and abs(whole * 1000 / 1001 - rate) < 0.001:
@@ -96,3 +112,19 @@ class Units(NamedTuple):
     @property
     def ticks_per_frame(self) -> float:
         return TICKS_PER_SECOND / frames_per_second(self.time)
+
+    def check(self) -> None:
+        """`ValueError` for a unit Maya does not have."""
+        for kind in ("linear", "angle", "time"):
+            self.size(kind)
+
+    def size(self, kind: str | None) -> float:
+        """Internal units (centimetres, radians, ticks) per scene unit of a
+        number of `kind`, 1 for kinds with no unit."""
+        if kind in _LINEAR_KINDS:
+            return self.centimetres
+        if kind in _ANGLE_KINDS:
+            return self.radians
+        if kind == "time":
+            return self.ticks_per_frame
+        return 1.0

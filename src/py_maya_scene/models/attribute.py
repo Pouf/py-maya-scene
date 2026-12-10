@@ -3,12 +3,14 @@ file stores for it, the way `getAttr` gives them."""
 
 from __future__ import annotations
 
-import re
+import math
+from numbers import Real
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
-from ..binary.scene_chunks import ReferenceEdits, float32
-from ..resolvers.attribute_specs import NUMBER_KINDS
-from ..resolvers.file_attributes import type_chain
+from ..attribute_paths import Component, element_width, leaf_name, parse_path, path_name
+from ..binary.scene_chunks import ReferenceEdits, float32_or_infinity
+from ..resolvers.attribute_specs import FLOAT_KINDS, INT_KINDS, NUMBER_KINDS
+from ..resolvers.file_attributes import file_attribute_names, type_chain
 from ..storage.base import RecordFlags
 from ..units import TICKS_PER_SECOND
 
@@ -17,13 +19,6 @@ if TYPE_CHECKING:
     from ..storage.base import AttributeRecord, AttributeValue
     from .node import Node
 
-# An attribute name with an optional index or index range, like `pt[0:9]`
-_COMPONENT = re.compile(r"([^.\[\]]+)(?:\[(\d+)(?::(\d+))?\])?")
-_INDEX = re.compile(r"\[[^\]]*\]")
-_FLOAT_KINDS = frozenset(("float", "flinear", "fangle"))
-_INT_KINDS = frozenset(("byte", "char", "short", "long", "int64", "enum"))
-_LINEAR_KINDS = frozenset(("linear", "flinear"))
-_ANGLE_KINDS = frozenset(("angle", "fangle"))
 # Mesh vertices, edges, faces and normals, which `.mb` keeps in the mesh's
 # `MESH` chunk where `.ma` writes `setAttr` statements
 _MESH_DATA = frozenset(("vt", "ed", "fc", "n"))
@@ -36,34 +31,24 @@ _DATA_KINDS = frozenset(
 # reference edits
 _RECORD_TYPES = ("STR", "STR#", "REFE")
 
-# Attribute name and index range of each level of an attribute path
-Component = Tuple[str, Optional[Tuple[int, int]]]
+# Whole numbers Maya keeps for each kind, times as ticks
+_INT_RANGES = {
+    "byte": (0, 255),
+    "char": (-(2**7), 2**7 - 1),
+    "short": (-(2**15), 2**15 - 1),
+    "enum": (-(2**15), 2**15 - 1),
+    "long": (-(2**31), 2**31 - 1),
+    "int64": (-(2**63), 2**63 - 1),
+    "time": (-(2**63), 2**63 - 1),
+}
+_FLOAT32_MAX = 3.4028234663852886e38
+
 # Where a number of a value sits, by element index for a multi attribute
 # and by child for a compound
 Leaf = Tuple[int, ...]
 # A record holding a number of the value, with the number's position in it,
 # the number in the file's units and its kind
 Source = Tuple["AttributeRecord", int, float, Optional[str]]
-
-
-def leaf_name(attribute: str) -> str:
-    """The attribute itself, without indices or parents (`uvst[0].uvsn` > `uvsn`)."""
-    return _INDEX.sub("", attribute).split(".")[-1]
-
-
-def parse_path(name: str) -> list[Component]:
-    """`uvst[0].uvsp[0:9]` > `[("uvst", (0, 0)), ("uvsp", (0, 9))]`."""
-    components: list[Component] = []
-    for part in name.split("."):
-        match = _COMPONENT.fullmatch(part)
-        if match is None:
-            raise ValueError(f"not an attribute path: {name!r}")
-        attribute, first, last = match.groups()
-        if first is None:
-            components.append((attribute, None))
-        else:
-            components.append((attribute, (int(first), int(last or first))))
-    return components
 
 
 def full_path(
@@ -92,6 +77,17 @@ def _contains(outer: tuple[int, int] | None, inner: tuple[int, int] | None) -> b
     return outer[0] <= inner[0] and inner[1] <= outer[1]
 
 
+def _same_plug(
+    index: tuple[int, int] | None, record_index: tuple[int, int] | None
+) -> bool:
+    """Whether a record's flags are those of the plug at `index`. A range
+    record's flags, lock included, are the multi's. An element's come from
+    records of that element only."""
+    if index is not None:
+        return record_index == index
+    return record_index is None or record_index[0] != record_index[1]
+
+
 def _overlap(path: list[Component], other: list[Component]) -> bool:
     """Whether one path is the other, a parent of it, or shares elements with it."""
     for level in range(min(len(path), len(other))):
@@ -113,22 +109,6 @@ def _prefix_matches(path: list[Component], record: list[Component], count: int) 
         if name != record_name or not _contains(record_index, index):
             return False
     return True
-
-
-def path_name(path: list[Component]) -> str:
-    """The name files write for `path`, the multi elements that lead to the
-    attribute then the attribute, compound parents left out (`uvst[0].uvsp[5]`)."""
-    parts = []
-    last = len(path) - 1
-    for level, (name, index) in enumerate(path):
-        if index is None:
-            if level == last:
-                parts.append(name)
-        elif index[0] == index[1]:
-            parts.append(f"{name}[{index[0]}]")
-        else:
-            parts.append(f"{name}[{index[0]}:{index[1]}]")
-    return ".".join(parts)
 
 
 def attribute_path(
@@ -155,6 +135,25 @@ def _number_compound(spec: AttributeSpec, specs: dict[str, AttributeSpec]) -> bo
         if child_spec is None or child_spec.kind not in NUMBER_KINDS:
             return False
     return True
+
+
+def _within_limits(spec: AttributeSpec, number: float) -> bool:
+    """Whether `number`, in internal units, is within the attribute's hard
+    limits and enum fields."""
+    if spec.kind in INT_KINDS or spec.kind == "bool":
+        number = round(number)
+    scale = TICKS_PER_SECOND if spec.kind == "time" else 1
+    if spec.minimum is not None and number < spec.minimum * scale:
+        return False
+    if spec.maximum is not None and number > spec.maximum * scale:
+        return False
+    return spec.fields is None or number in spec.fields
+
+
+def _flag(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"flags take True or False, not {value!r}")
+    return value
 
 
 def _record_type(value: Any) -> str:
@@ -247,6 +246,12 @@ class Attribute:
                 if numbers is None:
                     continue
                 size = max(len(kinds), 1)
+                if record_index is not None and size > 1:
+                    width = element_width(len(numbers[0]), record_index, size)
+                    if width != size:
+                        raise NotImplementedError(
+                            f"{self} holds {width} numbers per element, not {size}"
+                        )
                 first = record_index[0] if record_index is not None else 0
                 for element in elements:
                     start = (element - first) * size
@@ -313,19 +318,15 @@ class Attribute:
         if kind is None:
             return number
         if internal:
-            units = self.node.scene.units
-            if kind in _LINEAR_KINDS:
-                number /= units.centimetres
-            elif kind in _ANGLE_KINDS:
-                number /= units.radians
-            elif kind == "time":
-                number /= units.ticks_per_frame
+            number /= self.node.scene.units.size(kind)
         if kind == "bool":
             return number != 0
-        if kind in _INT_KINDS:
+        if kind in INT_KINDS:
+            if not math.isfinite(number):
+                raise ValueError(f"{self} holds {number}, not a whole number")
             return int(round(number))
-        if kind in _FLOAT_KINDS:
-            return float32(number)
+        if kind in FLOAT_KINDS:
+            return float32_or_infinity(number)
         return float(number)
 
     def _default(self, attribute: str) -> Any:
@@ -383,7 +384,12 @@ class Attribute:
 
     def _typed_data(self, value: Any) -> Any:
         if self._spec is not None and self._spec.kind == "Int32Array":
-            return [int(v) for v in value]
+            integers = []
+            for v in value:
+                if not math.isfinite(v):
+                    raise ValueError(f"{self} holds {v}, not an integer")
+                integers.append(int(v))
+            return integers
         return value
 
     @property
@@ -422,8 +428,9 @@ class Attribute:
     def value(self, value: Any) -> None:
         """Store a value given in the scene's units, in every record that
         holds the attribute. Refused, as Maya refuses it, for a locked or
-        connected attribute. An attribute the file does not store gets a
-        record of its own."""
+        connected attribute, a multi with no element index, and a number
+        out of the attribute's range. An attribute the file does not store
+        gets a record of its own."""
         self._set_value(value)
 
     def _is_numeric(self) -> bool:
@@ -431,6 +438,22 @@ class Attribute:
         if spec is None:
             return False
         return spec.kind in NUMBER_KINDS or _number_compound(spec, self.node._specs())
+
+    def _is_range(self) -> bool:
+        for _, index in self._path:
+            if index is not None and index[0] != index[1]:
+                return True
+        return False
+
+    def _unindexed_multi(self, levels: int) -> bool:
+        """Whether one of the first `levels` levels of the path is a multi
+        with no element index."""
+        specs = self.node._specs()
+        for name, index in self._path[:levels]:
+            spec = specs.get(name)
+            if spec is not None and spec.multi and index is None:
+                return True
+        return False
 
     def _in_internal_multi(self) -> bool:
         """Whether the attribute is, or is in, a multi whose elements the node keeps:
@@ -484,6 +507,10 @@ class Attribute:
         spec = self._spec
         if spec is not None and not spec.storable:
             raise ValueError(f"{self} is not stored, Maya computes it")
+        if self._unindexed_multi(len(self._path)):
+            raise ValueError(f"{self} needs an element index")
+        if self._is_range():
+            raise NotImplementedError(f"{self} is a range of elements")
         if self.locked:
             raise ValueError(f"{self} is locked")
         if self._is_connected():
@@ -494,28 +521,57 @@ class Attribute:
         numbers: dict[Leaf, Any]
         if spec.kind in NUMBER_KINDS:
             numbers = {(): value}
-        elif not self._is_array():
+        else:
             if len(value) != len(spec.children):
                 raise ValueError(f"{self} takes {len(spec.children)} values")
             numbers = {(child,): v for child, v in enumerate(value)}
-        else:
-            raise NotImplementedError(f"setting {spec.kind} values")
-        if self._in_internal_multi() and not self._number_leaves():
-            raise NotImplementedError(f"{self} is kept by the node, not stored")
         leaves = self._number_leaves()
-        self.node.scene._before_edit()
+        if self._in_internal_multi() and not leaves:
+            raise NotImplementedError(f"{self} is kept by the node, not stored")
+        # Every number is checked before the first write, the limits only for
+        # those that change
         internal = self.node.scene._storage.internal_units
+        if spec.kind in NUMBER_KINDS:
+            number_specs = [spec]
+        else:
+            number_specs = [self.node._specs().get(c) for c in spec.children]
+        try:
+            read = self.value
+        except ValueError:
+            # A number the file holds damaged is written over
+            read = None
+        reads = list(read) if isinstance(read, tuple) else [read] * len(numbers)
+        files: dict[Leaf, float] = {}
+        changed = []
+        for position, key in enumerate(sorted(numbers)):
+            change = numbers[key] != reads[position]
+            files[key] = self._to_file(
+                numbers[key], number_specs[position], internal, change
+            )
+            if change:
+                changed.append(key)
+        if not changed:
+            # Writing back the value read keeps the stored bytes
+            return
+        self.node.scene._before_edit()
+        if spec.kind == "compound" and self._path[-1][1] is None:
+            # Maya stores a compound that is not a multi element child by
+            # child, and ignores a record of the whole compound
+            for key in changed:
+                if key in leaves:
+                    for record, position, _, kind in leaves[key]:
+                        record.set_number(position, kind, files[key])
+                else:
+                    child = self._path + [(spec.children[key[0]], None)]
+                    Attribute(self.node, path_name(child))._add_record([files[key]])
+            return
         if any(key not in leaves for key in numbers):
             # A record of its own for the attribute, which later records override
-            kinds = self._kinds(spec.short_name)
-            stored = []
-            for position, key in enumerate(sorted(numbers)):
-                stored.append(self._to_file(numbers[key], kinds[position], internal))
-            self._add_record(stored)
+            self._add_record([files[key] for key in sorted(numbers)])
             return
-        for key, number in numbers.items():
+        for key in changed:
             for record, position, _, kind in leaves[key]:
-                record.set_number(position, kind, self._to_file(number, kind, internal))
+                record.set_number(position, kind, files[key])
 
     def _set_data(self, value: Any) -> None:
         kind = self._spec.kind if self._spec is not None else None
@@ -532,24 +588,39 @@ class Attribute:
             return
         raise NotImplementedError(f"{self} has no record to store the value in")
 
+    def _check_text(self, value: AttributeValue) -> None:
+        """Refuse strings the file cannot store."""
+        _record_type(value)
+        texts: list[str]
+        if isinstance(value, ReferenceEdits):
+            texts = value.strings()
+        elif isinstance(value, str):
+            texts = [value]
+        else:
+            texts = value
+        path = leaf_name(self.name) in file_attribute_names(self.node.type)
+        for text in texts:
+            self.node.scene._storage.check_text(text, path)
+
     def _store(self, value: AttributeValue) -> bool:
         """Write `value` into the attribute's own records of its type, with no
         lock or connection check. False when there are none."""
+        self._check_text(value)
         record_type = _record_type(value)
         self.node.scene._before_edit()
         stored = False
         for record in self._exact_records():
             if record.type == record_type:
-                record.set_value(value)
+                # Writing back the value read keeps the stored bytes
+                if record.get_value() != value:
+                    record.set_value(value)
                 stored = True
         return stored
 
     def _add_record(self, value: list[float] | str | None) -> None:
         """Add a record for the attribute, with its present flags."""
         assert self._spec is not None  # set only with a spec
-        own_lock = self._stated_flags()[0].get(len(self._path), False)
-        flags = RecordFlags(own_lock, self.keyable, self.channel_box)
-        self._add_record_with(value, flags)
+        self._add_record_with(value, self._current_flags())
 
     def _add_record_with(
         self, value: list[float] | str | None, flags: RecordFlags
@@ -563,18 +634,37 @@ class Attribute:
         )
         self.node._forget_records()
 
-    def _to_file(self, value: Any, kind: str | None, internal: bool) -> float:
-        """A value in the scene's units as the file stores it."""
-        number = float(value)
-        if internal and kind is not None:
-            units = self.node.scene.units
-            if kind in _LINEAR_KINDS:
-                number *= units.centimetres
-            elif kind in _ANGLE_KINDS:
-                number *= units.radians
-            elif kind == "time":
-                number *= units.ticks_per_frame
-        if kind in _INT_KINDS or kind == "bool":
+    def _to_file(
+        self, value: Any, spec: AttributeSpec | None, internal: bool, limits: bool
+    ) -> float:
+        """A value in the scene's units as the file stores it. `TypeError` or
+        `ValueError` for a number the attribute cannot hold, or with `limits`
+        beyond the attribute's limits and enum fields."""
+        kind = spec.kind if spec is not None else None
+        if not isinstance(value, Real):
+            raise TypeError(f"{self} takes numbers, not {value!r}")
+        try:
+            number = float(value)
+        except OverflowError:
+            raise ValueError(f"{value!r} is out of range for {self}") from None
+        if not math.isfinite(number):
+            raise ValueError(f"{self} takes finite numbers, not {value!r}")
+        # Ranges are those of the internal units, the same for both formats
+        scaled = number * self.node.scene.units.size(kind)
+        if kind in _INT_RANGES and math.isfinite(scaled):
+            low, high = _INT_RANGES[kind]
+            fits = low <= round(scaled) <= high
+        elif kind in FLOAT_KINDS:
+            fits = abs(scaled) <= _FLOAT32_MAX
+        else:
+            fits = math.isfinite(scaled)
+        if fits and limits and spec is not None:
+            fits = _within_limits(spec, scaled)
+        if not fits:
+            raise ValueError(f"{value!r} is out of range for {self}")
+        if internal:
+            number = scaled
+        if kind in INT_KINDS or kind == "bool":
             return float(round(number))
         return number
 
@@ -600,7 +690,11 @@ class Attribute:
 
     def _stated_flags(self) -> tuple[dict[int, bool], bool | None, bool | None]:
         """Lock states by level of the attribute and its ancestors, then the
-        keyable and channel box states the attribute's own records give last."""
+        keyable and channel box states the attribute's own records give last.
+
+        Maya keeps keyable and channel box exclusive: turning one on turns the
+        other off, and channel box wins in one record.
+        """
         path = self._path
         depth = len(path)
         locks: dict[int, bool] = {}
@@ -612,12 +706,7 @@ class Attribute:
                 continue
             name, index = path[levels - 1]
             record_name, record_index = record_path[-1]
-            if name != record_name:
-                continue
-            if self._is_array() and levels == depth:
-                if record_index is not None:
-                    continue
-            elif not _contains(record_index, index):
+            if name != record_name or not _same_plug(index, record_index):
                 continue
             flags = record.flags
             if flags.locked is not None:
@@ -625,8 +714,12 @@ class Attribute:
             if levels == depth:
                 if flags.keyable is not None:
                     keyable = flags.keyable
+                    if flags.keyable:
+                        channel_box = False
                 if flags.channel_box is not None:
                     channel_box = flags.channel_box
+                    if flags.channel_box:
+                        keyable = False
         return locks, keyable, channel_box
 
     @property
@@ -637,52 +730,82 @@ class Attribute:
     @locked.setter
     def locked(self, value: bool) -> None:
         # A locked parent keeps the attribute locked, as in Maya
-        self._set_flags(RecordFlags(value, None, None))
+        self._set_flags(RecordFlags(_flag(value), None, None))
 
     @property
     def keyable(self) -> bool:
-        """Keyable. For strings, matrices and arrays, the attribute's flag:
-        Maya leaves the keyable bit of their `.mb` records unset."""
-        spec = self._spec
-        if spec is not None and spec.kind in _DATA_KINDS:
-            return spec.keyable
+        """Keyable. Turning it on turns `channel_box` off, as in Maya."""
         stated = self._stated_flags()[1]
         if stated is not None:
             return stated
-        return spec is not None and spec.keyable
+        return self._spec is not None and self._spec.keyable
 
     @keyable.setter
     def keyable(self, value: bool) -> None:
-        self._set_flags(RecordFlags(None, value, None))
+        on = _flag(value)
+        self._set_flags(RecordFlags(None, on, False if on else None))
 
     @property
     def channel_box(self) -> bool:
-        """Shown in the channel box while not keyable. Only numbers have the flag."""
-        spec = self._spec
-        if spec is not None and spec.kind not in NUMBER_KINDS:
-            return False
+        """Shown in the channel box while not keyable. Turning it on turns
+        `keyable` off, as in Maya."""
         stated = self._stated_flags()[2]
         if stated is not None:
             return stated
-        return spec is not None and spec.channel_box
+        return self._spec is not None and self._spec.channel_box
 
     @channel_box.setter
     def channel_box(self, value: bool) -> None:
-        self._set_flags(RecordFlags(None, None, value))
+        on = _flag(value)
+        self._set_flags(RecordFlags(None, False if on else None, on))
+
+    def _current_flags(self) -> RecordFlags:
+        """The attribute's own lock, keyable and channel box states, the spec's
+        where no record states them."""
+        locks, keyable, channel_box = self._stated_flags()
+        spec = self._spec
+        if keyable is None:
+            keyable = spec is not None and spec.keyable
+        if channel_box is None:
+            channel_box = spec is not None and spec.channel_box
+        return RecordFlags(locks.get(len(self._path), False), keyable, channel_box)
 
     def _set_flags(self, flags: RecordFlags) -> None:
         if self._spec is None:
             raise NotImplementedError(f"no spec tells how to store {self}")
-        records = self._exact_records()
+        # Maya takes flags on a whole multi, not on a child of one
+        if self._unindexed_multi(len(self._path) - 1):
+            raise ValueError(f"{self} needs an element index")
+        # A range record's flags are the multi's, not its elements'
+        if self._is_range():
+            raise NotImplementedError(f"{self} is a range of elements")
+        # Maya drops flags records of elements the node keeps (mesh `cp`)
+        if self._in_internal_multi() and not self._number_leaves():
+            raise NotImplementedError(f"{self} is kept by the node, not stored")
+        current = self._current_flags()
+        state = RecordFlags(
+            current.locked if flags.locked is None else flags.locked,
+            current.keyable if flags.keyable is None else flags.keyable,
+            current.channel_box if flags.channel_box is None else flags.channel_box,
+        )
+        if state == current:
+            # Setting the flags read keeps the stored bytes
+            return
+        # The records whose flags are this plug's, ranges included for a multi
+        records = []
+        name, index = self._path[-1]
+        for record, record_path in self._records():
+            if (
+                record_path[:-1] == self._path[:-1]
+                and record_path[-1][0] == name
+                and _same_plug(index, record_path[-1][1])
+            ):
+                records.append(record)
         self.node.scene._before_edit()
         for record in records:
             record.set_flags(flags)
-        if not records:
-            # A flags record of its own, the whole state with the change
-            own_lock = self._stated_flags()[0].get(len(self._path), False)
-            state = RecordFlags(
-                own_lock if flags.locked is None else flags.locked,
-                self.keyable if flags.keyable is None else flags.keyable,
-                self.channel_box if flags.channel_box is None else flags.channel_box,
-            )
+        if not records or self._current_flags() != state:
+            # A flags record of its own with the whole state. No record holds
+            # the plug, or the records cannot hold the flag, like a lock on a
+            # size record or keyable off on a `.mb` data record
             self._add_record_with(None, state)

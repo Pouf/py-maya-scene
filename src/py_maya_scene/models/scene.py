@@ -7,7 +7,11 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple, Union
 
+from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import ReferenceEdit, ReferenceEdits
+from ..convert import to_ma, to_mb
+from ..dag_paths import ends_with, last_name, path_parts
+from ..data.node_types import DEFAULT_NODES
 from ..mel import number, string_setattr_arguments, string_setattr_value
 from ..metadata import ContentRow, ContentTable
 from ..resolvers.file_attributes import (
@@ -16,9 +20,12 @@ from ..resolvers.file_attributes import (
     file_attribute_short_name,
     type_chain,
 )
-from .attribute import Attribute, leaf_name
+from ..storage.ma import MaScene
+from ..storage.mb import MbScene
+from .attribute import Attribute
 from .node import Node
 from .reference import Reference
+from .rename import check_name
 
 if TYPE_CHECKING:
     from typing import Callable, Iterable, Mapping
@@ -62,9 +69,13 @@ class Scene:
     def __init__(self, _storage: SceneStorage, path: Path | None) -> None:
         self._storage = _storage
         self._path = path
+        # Format of the file at `_path`, the other one after a converted save
+        self._format = ".mb" if isinstance(_storage, MbScene) else ".ma"
         self._all_references = [Reference(r, self) for r in _storage.references()]
         self._nodes = [Node(r, self) for r in _storage.nodes()]
         self._by_name: dict[str, list[Node]] | None = None
+        # By name, whether the node under each stored parent name is a shape
+        self._name_parents: dict[str, dict[str, bool]] = {}
         self._path_cache: dict[int, str] = {}
         self._paths_cache: dict[int, list[str]] = {}
         self._extra_parents: dict[int, list[str]] | None = None
@@ -140,6 +151,8 @@ class Scene:
         if not names[old_name]:
             del names[old_name]
         names.setdefault(node.name, []).append(node)
+        # A rename rewrites the stored parent names of other nodes
+        self._name_parents.clear()
         for stale in moved:
             self._path_cache.pop(id(stale), None)
             self._paths_cache.pop(id(stale), None)
@@ -189,7 +202,8 @@ class Scene:
         return list(self._nodes)
 
     def node(self, name: str) -> Node:
-        """The node named `name`: a unique short name, or a DAG path."""
+        """The node named `name`: a unique short name, or a DAG path. The
+        nodes under a shape come after `->`, as in `|plane|planeShape->|curve1`."""
         node = self._find(name)
         if node is None:
             raise KeyError(f"no node named {name!r}")
@@ -198,7 +212,7 @@ class Scene:
     def _find(self, name: str, primary: bool = False) -> Node | None:
         """The node named `name` (short name or DAG path, any of an instanced
         node's paths unless `primary`)."""
-        short = name.rsplit("|", 1)[-1].lstrip(":")
+        short = last_name(name).lstrip(":")
         candidates = self._names().get(short, [])
         if name.startswith("|"):
             # A full path names one node: primary paths first, they are cheap
@@ -206,6 +220,12 @@ class Scene:
             if not exact and not primary:
                 exact = [n for n in candidates if name in n.paths]
             candidates = exact
+        elif "->" in name:
+            candidates = [
+                n
+                for n in candidates
+                if any(ends_with(p, name) for p in ([n.path] if primary else n.paths))
+            ]
         elif "|" in name:
             suffix = f"|{name}"
             candidates = [
@@ -216,6 +236,30 @@ class Scene:
         if len(candidates) > 1:
             raise ValueError(f"{name!r} matches several nodes")
         return candidates[0] if candidates else None
+
+    def _names_shape(self, path: str) -> bool:
+        """Whether the DAG path `path` names a shape: the node of that name
+        whose stored parent is the path's parent, else the kind all nodes of
+        that name share. No path is computed, a node's own path asks this of
+        its parent."""
+        short = last_name(path).lstrip(":")
+        parents = self._name_parents.get(short)
+        if parents is None:
+            # Stored parent name, "" at the root, and whether the node is a shape
+            parents = {}
+            for node in self._names().get(short, []):
+                parents[node.parent_name or ""] = node._is_shape
+            self._name_parents[short] = parents
+        parent_path = path[: path.rindex("|")]
+        if parent_path.endswith("->"):
+            parent_path = parent_path[:-2]
+        shape = parents.get(parent_path)
+        if shape is None:
+            # Files give a parent by its short name only when it is unique
+            shape = parents.get(last_name(parent_path))
+        if shape is None:
+            shape = set(parents.values()) == {True}
+        return shape
 
     @property
     def connections(self) -> list[Connection]:
@@ -346,27 +390,33 @@ class Scene:
 
         Covers everything `dependencies` lists. `remap` returns the new path,
         or None (or `p`) to keep it; it sees paths exactly as stored, with no
-        normalisation. See `dependencies` for `extra`.
+        normalisation. See `dependencies` for `extra`. A new path the file
+        cannot store is refused before anything is written.
         """
         changed = 0
+        references = []
         for reference in self._all_references:
             new = _remapped(remap, reference.path)
             if new != reference.path:
-                reference.path = new
+                reference._check_path(new)
+                references.append((reference, new))
                 changed += 1
+        values: list[tuple[Attribute, str | list[str]]] = []
         for attribute in self.file_attributes(extra):
             value = attribute.value
-            # Locked or connected, the stored path is replaced all the same
+            new_value: str | list[str]
             if isinstance(value, list):
-                new_values = [_remapped(remap, v) for v in value]
-                if new_values != value:
-                    attribute._store(new_values)
-                    changed += sum(a != b for a, b in zip(value, new_values))
+                new_value = [_remapped(remap, v) for v in value]
+                count = sum(a != b for a, b in zip(value, new_value))
             elif isinstance(value, str) and value:
                 new_value = _remapped(remap, value)
-                if new_value != value:
-                    attribute._store(new_value)
-                    changed += 1
+                count = int(new_value != value)
+            else:
+                continue
+            if count:
+                attribute._check_text(new_value)
+                values.append((attribute, new_value))
+                changed += count
         edited: dict[Attribute, ReferenceEdits] = {}
         for attribute, edits, edit, path in self._file_edits(extra):
             new_path = _remapped(remap, path)
@@ -375,12 +425,19 @@ class Scene:
                 edited[attribute] = edits
                 changed += 1
         for attribute, edits in edited.items():
+            attribute._check_text(edits)
+        for reference, new in references:
+            reference.path = new
+        for attribute, new_value in values:
+            # Locked or connected, the stored path is replaced all the same
+            attribute._store(new_value)
+        for attribute, edits in edited.items():
             attribute._store(edits)
         return changed
 
     def replace_strings(self, replace: Callable[[str], str]) -> int:
         """Put the names and strings the file stores through `replace`, like a
-        text replace over the whole file; return how many changed. `.mb` only.
+        text replace over the whole file; return how many changed.
 
         Covered: node names and parents, the nodes named by connections,
         relationships, instances and reference edits, the values set by
@@ -392,8 +449,26 @@ class Scene:
 
         Names stay consistent when `replace` changes a name the same way
         wherever it appears: on its own, in a DAG path (`|grp|name`), after
-        a namespace (`ns:name`).
+        a namespace (`ns:name`). A node name `rename` would refuse is refused
+        before anything is written, and so is a string the code page of a
+        `.ma` file cannot hold.
         """
+        defaults = set(DEFAULT_NODES)
+        for node in self._nodes:
+            if node.is_default:
+                defaults.add(node.name)
+        seen = set()
+        for node in self._nodes:
+            names = [] if node.is_default else [node.name]
+            if node.parent_name is not None:
+                names.extend(path_parts(node.parent_name)[::2])
+            for name in names:
+                if not name or name in seen or name.lstrip(":") in defaults:
+                    continue
+                seen.add(name)
+                new = replace(name)
+                # A name in the root namespace may start with `:`
+                check_name(new.lstrip(":") if isinstance(new, str) else new)
         self._before_edit()
         changed = self._storage.replace_strings(replace)
         assert self._content is not None  # bound by _before_edit
@@ -414,31 +489,54 @@ class Scene:
             self._storage.set_metadata(table.text)
         # Names changed under the caches
         self._by_name = None
+        self._name_parents.clear()
         self._path_cache.clear()
         self._paths_cache.clear()
         self._extra_parents = None
         return changed + rows
 
-    def save(self, path: str | Path) -> None:
+    def _convert(self, name: str) -> Scene:
+        """This scene in the other format, as a new scene with no file.
+
+        `name` is the file name a `.ma` header gives.
+        """
+        self._sync_content_table()
+        storage = self._storage
+        if isinstance(storage, MbScene):
+            return Scene(MaScene(to_ma(storage, name)), None)
+        assert isinstance(storage, MaScene)
+        return Scene(MbScene(to_mb(storage)), None)
+
+    def save_as(self, path: str | Path) -> None:
         """Save to a new file; refuses to overwrite one (`FileExistsError`).
 
         The write is atomic: bytes go to a temporary sibling file which then
-        replaces the target. The format stays the one the scene was parsed from.
+        replaces the target. The last `.ma` or `.mb` extension of the name
+        picks the format, so `temp.mb.bak` and `temp.ma.mb` save a `.mb` file.
+        A name with neither keeps the format of the scene's file.
+
+        Saving in the other format converts the scene. Conversion keeps
+        records in order and moves values between the formats' units. It
+        raises `NotImplementedError` on what it does not handle yet, such as
+        plugin node types with no known type id or plugin data, and
+        `ValueError` on what it cannot place exactly, before writing anything.
         """
         target = Path(path)
         if target.exists():
             raise FileExistsError(f"refusing to overwrite {target}")
-        self._write(target)
+        file_format = self._format
+        for suffix in target.suffixes:
+            if suffix.lower() in (".ma", ".mb"):
+                file_format = suffix.lower()
+        self._write(target, file_format)
 
-    def save_in_place(self) -> None:
-        """Overwrite the file this scene was parsed from or last saved to."""
-        if self._path is None:
-            raise FileNotFoundError("the scene has no file to overwrite")
-        self._write(self._path)
-
-    def _write(self, target: Path) -> None:
+    def _write(self, target: Path, file_format: str) -> None:
         self._sync_content_table()
-        data = self._storage.to_bytes()
+        native = ".mb" if isinstance(self._storage, MbScene) else ".ma"
+        if file_format == native:
+            data = self._storage.to_bytes()
+        else:
+            data = self._convert(target.name)._storage.to_bytes()
         temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
         try:
             with temporary.open("xb") as f:
@@ -448,6 +546,7 @@ class Scene:
             if temporary.exists():  # missing_ok needs Python 3.8
                 temporary.unlink()
         self._path = target
+        self._format = file_format
 
     def __repr__(self) -> str:
         return f"Scene({self._path}, Maya {self.version}, {len(self._nodes)} nodes)"

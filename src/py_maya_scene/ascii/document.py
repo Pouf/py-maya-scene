@@ -20,6 +20,8 @@ from array import array
 from collections import OrderedDict
 from typing import Iterator, NamedTuple
 
+from ..mel import unquote
+
 # Possessive quantifiers (Python 3.11+) never backtrack; the patterns need no
 # backtracking, so they match the same, 2.4 times faster on big groom files
 _P = "+" if sys.version_info >= (3, 11) else ""
@@ -35,7 +37,8 @@ _STATEMENT = re.compile(
 # Comment lines are skipped, the first statement carries the header comments
 _TOKEN = re.compile(rf'{_STRING}|//[^\n]*|[^\s;"]+', re.S)
 _CODESET = re.compile(r"//Codeset: (\S+)")
-_TOKENS_CACHED = 4096
+# Tokens kept, of the statements read last. A mesh statement holds millions
+_TOKENS_CACHED = 65536
 
 
 class Token(NamedTuple):
@@ -52,7 +55,16 @@ def codeset_encoding(head: bytes) -> str:
     codeset = match.group(1) if match else "1252"
     if codeset in ("65001", "UTF-8"):
         return "utf-8"
-    return f"cp{codeset}" if codeset.isdigit() else codeset
+    encoding = f"cp{codeset}" if codeset.isdigit() else codeset
+    # MEL syntax is ASCII, which the code page must keep as it is. A codec
+    # unknown or not for text raises LookupError
+    try:
+        ascii_kept = "//".encode(encoding) == b"//"
+    except LookupError:
+        ascii_kept = False
+    if not ascii_kept:
+        raise ValueError(f"unknown code set {codeset!r}")
+    return encoding
 
 
 class Document:
@@ -90,8 +102,10 @@ class Document:
         # Tokens of the statements read last, since plugs read a statement's
         # name, flags and values separately
         self._tokens_cache: OrderedDict[int, list[Token]] = OrderedDict()
+        self._tokens_cached = 0
+        self.parsed = len(self._ends)
+        """Number of statements read from the file. Added ones are numbered after."""
         # Statements added after a parsed one, numbered after the parsed ones
-        self._parsed = len(self._ends)
         self._inserted: dict[int, list[int]] = {}
         self._anchors: dict[int, int] = {}
         self.newline = "\r\n" if "\r\n" in self.text[:4096] else "\n"
@@ -132,8 +146,11 @@ class Document:
             return cached
         tokens = self._tokenize(index)
         self._tokens_cache[index] = tokens
-        if len(self._tokens_cache) > _TOKENS_CACHED:
-            self._tokens_cache.popitem(last=False)
+        self._tokens_cached += len(tokens)
+        # The statement read last stays, however long
+        while self._tokens_cached > _TOKENS_CACHED and len(self._tokens_cache) > 1:
+            _, dropped = self._tokens_cache.popitem(last=False)
+            self._tokens_cached -= len(dropped)
         return tokens
 
     def _tokenize(self, index: int) -> list[Token]:
@@ -183,7 +200,7 @@ class Document:
             token = tokens[position]
             text = text[: token.start] + replacements[position] + text[token.end :]
         self._edited[index] = text
-        self._tokens_cache.pop(index, None)
+        self._tokens_cached -= len(self._tokens_cache.pop(index, ()))
 
     def insert_after(self, index: int, text: str) -> int:
         """Add the statement `text`, with the whitespace before it, right after
@@ -214,10 +231,14 @@ class Document:
         """Text to write into the document, through the file's code page."""
         return text.encode(self.encoding, "surrogateescape").decode("latin-1")
 
+    def read(self, word: str) -> str:
+        """The text of a string literal or bare word, in the file's code page."""
+        return self.decode(unquote(word) if word.startswith('"') else word)
+
     def _pieces(self) -> Iterator[str]:
         # Unedited runs of statements as single slices
         start = 0
-        edited = {i for i in self._edited if i < self._parsed}
+        edited = {i for i in self._edited if i < self.parsed}
         for index in sorted(edited | set(self._inserted)):
             yield self.text[start : self._ends[index - 1] if index else 0]
             yield self.statement(index)

@@ -30,6 +30,12 @@ CASES = [
         ["local", "renamed"],
     ),
     (
+        "underworld",
+        [("|a|planeShape", "planeA"), ("|b|planeShape->|curve1", "curveB")],
+        "underworld_renamed",
+        ["plane", "curve"],
+    ),
+    (
         "rename_probe",
         [
             ("|root|a", "x"),
@@ -78,7 +84,10 @@ def test_rename_matches_maya(
     expected: str,
     tokens: list[str],
 ) -> None:
-    scene = py_maya_scene.parse(SAMPLES / version / f"{base}.{ext}")
+    source = SAMPLES / version / f"{base}.{ext}"
+    if not source.exists():
+        pytest.skip(f"no {base} fixture for {version}")
+    scene = py_maya_scene.parse(source)
     for old, new in renames:
         scene.node(old).name = new
     ours = _touched(scene, tokens)
@@ -106,7 +115,7 @@ def test_content_table_matches_maya(ext: str, version: str, tmp_path: Path) -> N
     for old, new in next(c for c in CASES if c[0] == "rename_probe")[1]:
         scene.node(old).name = new
     scene.node("texRenamed").attr("ftn").value = "Q:/probe/new_tex.exr"
-    scene.save(tmp_path / f"out.{ext}")
+    scene.save_as(tmp_path / f"out.{ext}")
     expected = _content_rows(SAMPLES / version / f"rename_probe_renamed.{ext}")
     assert _content_rows(tmp_path / f"out.{ext}") == expected
 
@@ -144,10 +153,19 @@ def test_in_strings(ext: str) -> None:
 
 
 @pytest.mark.parametrize("ext", FORMATS)
+def test_in_strings_under_a_shape(ext: str) -> None:
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / f"underworld.{ext}")
+    note = scene.node("holder").attr("bnm")
+    note.value = "|a|planeShape->|curve1.tx"
+    scene.node("|a|planeShape").rename("planeA", in_strings=True)
+    assert note.value == "|a|planeA->|curve1.tx"
+
+
+@pytest.mark.parametrize("ext", FORMATS)
 def test_rename_survives_save(ext: str, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"refedits.{ext}")
     scene.node("localGrp").name = "renamedGrp"
-    scene.save(tmp_path / f"out.{ext}")
+    scene.save_as(tmp_path / f"out.{ext}")
     saved = py_maya_scene.parse(tmp_path / f"out.{ext}")
     assert saved.node("renamedGrp").path == "|renamedGrp"
     strings = [
@@ -169,6 +187,8 @@ def test_rename_survives_save(ext: str, tmp_path: Path) -> None:
         ("|grpA", "bad name", "invalid node name"),
         ("|grpA", "a|b", "invalid node name"),
         ("time1", "clock", "default node"),
+        # A default node every scene has, which this file does not name
+        ("cubeSet", "defaultShaderList1", "already exists"),
     ],
 )
 def test_rename_refusals(ext: str, old: str, new: str, error: str) -> None:
@@ -214,9 +234,23 @@ def test_deep_hierarchy(tmp_path: Path) -> None:
     assert scene.nodes[-2].path == prefix
 
     scene.node("|j0").name = "root"
-    scene.save(tmp_path / "out.ma")
+    scene.save_as(tmp_path / "out.ma")
     saved = py_maya_scene.parse(tmp_path / "out.ma")
     assert saved.node(last).paths == ["|root" + deepest[3:], f"|other|{last}"]
+
+
+def test_renamed_parent_of_an_unknown_type_stays_dag(tmp_path: Path) -> None:
+    # A type the tables lack is a DAG node when a node names it as parent
+    lines = [
+        'createNode unknownPluginLocator -n "holder";',
+        'createNode transform -n "child" -p "holder";',
+    ]
+    path = tmp_path / "plugin.ma"
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+    scene = py_maya_scene.parse(path)
+    assert scene.node("holder").is_dag
+    scene.node("holder").name = "renamed"
+    assert scene.node("renamed").is_dag
 
 
 @pytest.mark.parametrize("ext", FORMATS)
@@ -224,5 +258,5 @@ def test_rename_to_same_name_writes_nothing(ext: str, tmp_path: Path) -> None:
     path = SAMPLES / "maya2024" / f"names.{ext}"
     scene = py_maya_scene.parse(path)
     scene.node("|grpA").name = "grpA"
-    scene.save(tmp_path / f"out.{ext}")
+    scene.save_as(tmp_path / f"out.{ext}")
     assert (tmp_path / f"out.{ext}").read_bytes() == path.read_bytes()

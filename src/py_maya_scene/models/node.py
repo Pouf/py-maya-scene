@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..attribute_paths import parse_path, path_name
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import added_attribute_specs, attribute_specs
-from .attribute import Attribute, attribute_path, full_path, parse_path, path_name
+from .attribute import Attribute, attribute_path, full_path
 from .rename import rename_node
 
 if TYPE_CHECKING:
+    from ..attribute_paths import Component
     from ..resolvers.attribute_specs import AttributeSpec
     from ..storage.base import AttributeRecord, NodeRecord
-    from .attribute import Component
     from .scene import Scene
+
+
+def _below(path: str, shape: bool) -> str:
+    """`path` and the separator before its children, `->|` after a shape."""
+    return path + ("->|" if shape else "|")
 
 
 class Node:
@@ -98,6 +104,11 @@ class Node:
         return self._record.is_transform
 
     @property
+    def _is_shape(self) -> bool:
+        """A DAG node that is not a transform, whose children come after `->`."""
+        return self.is_dag and not self.is_transform
+
+    @property
     def path(self) -> str:
         """Long name: the full DAG path for DAG nodes, the name otherwise."""
         cache = self.scene._path_cache
@@ -107,6 +118,7 @@ class Node:
         # Walk up, not recurse: rigs nest joints hundreds of levels deep
         chain: list[Node] = []
         node = self
+        # The parent's path and the separator before its children
         prefix: str | None = None
         while True:
             chain.append(node)
@@ -115,15 +127,15 @@ class Node:
                 break
             if parent_name.startswith("|"):
                 # An absolute path is the parent's path already
-                prefix = parent_name
+                prefix = _below(parent_name, self.scene._names_shape(parent_name))
                 break
             parent = self.scene._find(parent_name, primary=True)
             if parent is None:
                 # Parent outside this file (a referenced node): the best known path
-                prefix = f"|{parent_name}"
+                prefix = f"|{parent_name}|"
                 break
             if "|" in parent_name or id(parent) in cache:
-                prefix = parent.path
+                prefix = _below(parent.path, parent._is_shape)
                 break
             if len(chain) > len(self.scene._nodes):
                 raise ValueError(f"the parents of {self.name} form a loop")
@@ -132,9 +144,10 @@ class Node:
             if prefix is None:
                 path = f"|{node.name}" if node.is_dag else node.name
             else:
-                path = f"{prefix}|{node.name}"
+                path = prefix + node.name
             cache[id(node)] = path
-            prefix = path
+            if node is not self:
+                prefix = _below(path, node._is_shape)
         return cache[id(self)]
 
     @property
@@ -165,14 +178,13 @@ class Node:
             paths = []
             for parent_name, parent in parents:
                 if parent is None:
-                    prefix = (
-                        parent_name
-                        if parent_name.startswith("|")
-                        else f"|{parent_name}"
-                    )
-                    paths.append(f"{prefix}|{node.name}")
+                    absolute = parent_name.startswith("|")
+                    prefix = parent_name if absolute else f"|{parent_name}"
+                    shape = absolute and self.scene._names_shape(parent_name)
+                    paths.append(_below(prefix, shape) + node.name)
                 else:
-                    paths += [f"{p}|{node.name}" for p in cache[id(parent)]]
+                    for parent_path in cache[id(parent)]:
+                        paths.append(_below(parent_path, parent._is_shape) + node.name)
             cache[id(node)] = paths or [node.path]
         return cache[id(self)]
 
@@ -190,8 +202,9 @@ class Node:
         specs = self._specs()
         names: dict[str, None] = {}
         for record in self._record.attributes():
+            name = record.name
             try:
-                path = full_path(parse_path(record.name), specs)
+                path = full_path(parse_path(name), specs)
             except ValueError:  # a name no attribute can have
                 continue
             names[path_name(attribute_path(path, specs))] = None
@@ -205,8 +218,9 @@ class Node:
         if not self._paths_read:
             specs = self._specs()
             for record in self._record.attributes():
+                name = record.name
                 try:
-                    path = full_path(parse_path(record.name), specs)
+                    path = full_path(parse_path(name), specs)
                 except ValueError:  # a name no attribute can have
                     continue
                 self._paths_cache.setdefault(path[0][0], []).append((record, path))

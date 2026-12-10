@@ -22,7 +22,9 @@ import sys
 import maya.standalone
 
 maya.standalone.initialize(name="python")
+import maya.api.OpenMaya as om  # noqa: E402
 import maya.cmds as cmds  # noqa: E402
+import maya.mel as mel  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 VERSION = cmds.about(version=True).split()[0]
@@ -199,6 +201,19 @@ cmds.setAttr("e:refCube.translateY", lock=False)
 cmds.deleteAttr("e:refCube.extra")
 save("refedits")
 
+# refs_prefix: a reference made with a renaming prefix and no namespace
+cmds.file(new=True, force=True)
+cmds.file(
+    "$PY_MAYA_SAMPLES/ref_child.mb",
+    reference=True,
+    defaultNamespace=True,
+    renamingPrefix="pre",
+)
+local = cmds.spaceLocator(name="localLoc")[0]
+cmds.setAttr("refCube.translateX", 2)
+cmds.connectAttr(local + ".rotate", "refCube.rotate")
+save("refs_prefix")
+
 
 # rename_probe: what else a rename touches (deep duplicate paths, shapes,
 # expressions, string attributes, externalContentTable)
@@ -343,6 +358,204 @@ cmds.setAttr("defaultResolution.w", 1280)
 cmds.currentTime(7.5)
 save("units")
 
+# flags: keyable and channel box, which Maya keeps exclusive, on numbers,
+# compounds, strings, matrices and multis
+cmds.file(new=True, force=True)
+cb_on_keyable = cmds.createNode("transform", name="cbOnKeyable")
+cmds.setAttr(cb_on_keyable + ".tx", channelBox=True)
+cmds.setAttr(cb_on_keyable + ".r", channelBox=True)
+cmds.setAttr(cb_on_keyable + ".s", keyable=False)
+keyable_on_cb = cmds.createNode("transform", name="keyableOnCb")
+cmds.setAttr(keyable_on_cb + ".ro", channelBox=True)
+cmds.setAttr(keyable_on_cb + ".ro", keyable=True)
+notes = cmds.createNode("transform", name="notes")
+for name, keyable, value, flags in [
+    ("noteK", False, "k", {"keyable": True}),
+    ("noteCb", False, "cb", {"channelBox": True}),
+    ("noteDef", True, "def", {}),
+    ("noteDefOff", True, "off", {"keyable": False}),
+    ("noteEmptyK", False, None, {"keyable": True}),
+]:
+    cmds.addAttr(notes, longName=name, dataType="string", keyable=keyable)
+    if value is not None:
+        cmds.setAttr(notes + "." + name, value, type="string")
+    if flags:
+        cmds.setAttr(notes + "." + name, **flags)
+matrices = cmds.createNode("transform", name="matrices")
+cmds.addAttr(matrices, longName="matK", dataType="matrix")
+cmds.setAttr(matrices + ".matK", matrix, type="matrix")
+cmds.setAttr(matrices + ".matK", keyable=True)
+multis = cmds.createNode("transform", name="multis")
+cmds.addAttr(multis, longName="mltK", attributeType="double", multi=True)
+cmds.setAttr(multis + ".mltK[0]", 1)
+cmds.setAttr(multis + ".mltK[1]", 2)
+cmds.setAttr(multis + ".mltK", keyable=True)
+cmds.setAttr(multis + ".mltK[1]", channelBox=True)
+save("flags")
+
+# geometry: one node per typed geometry value, in metres so that points
+# change with the unit
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="m")
+cmds.curve(
+    name="curve", degree=3, point=[(0, 0, 0), (1, 2, 0), (2, -1, 0.5), (3, 0, 1)]
+)
+cmds.circle(name="circle", radius=0.5, constructionHistory=False)
+cmds.nurbsPlane(name="surface", patchesU=2, patchesV=1, constructionHistory=False)
+latticed = cmds.polyCube(name="latticed", constructionHistory=False)[0]
+cmds.lattice(latticed, divisions=(2, 3, 2), name="cage")
+cmds.move(0, 0.1, 0, "cageLattice.pt[0][0][0]", relative=True)
+creased = cmds.polyCube(name="creased", constructionHistory=False)[0]
+cmds.polyCrease(creased + ".e[0:3]", value=2.0)
+cmds.polyCrease(creased + ".vtx[0:1]", vertexValue=1.5)
+cmds.delete(creased, constructionHistory=True)
+holder = cmds.createNode("network", name="meshHolder")
+cmds.addAttr(holder, longName="meshData", shortName="md", dataType="mesh")
+cmds.connectAttr(creased + "Shape.outMesh", holder + ".md")
+cmds.dgeval(holder + ".md")
+cmds.disconnectAttr(creased + "Shape.outMesh", holder + ".md")
+# Colour sets longer than one `.ma` statement, which `.mb` keeps with 3
+# numbers per colour when RGB and 1 when alpha
+coloured = cmds.polySphere(name="coloured", constructionHistory=False)[0]
+selection = om.MSelectionList()
+selection.add(coloured)
+coloured_mesh = om.MFnMesh(selection.getDagPath(0))
+vertices = list(range(coloured_mesh.numVertices))
+for color_set, representation in (
+    ("rgbSet", om.MFnMesh.kRGB),
+    ("alphaSet", om.MFnMesh.kAlpha),
+):
+    coloured_mesh.createColorSet(color_set, False, rep=representation)
+    coloured_mesh.setCurrentColorSetName(color_set)
+    colours = [
+        om.MColor((i % 10 / 10.0, i % 7 / 7.0, i % 5 / 5.0, i % 3 / 3.0))
+        for i in vertices
+    ]
+    coloured_mesh.setVertexColors(colours, vertices, rep=representation)
+# A mesh value with no UV set, which only MEL text makes. A shape keeps map1
+holder = cmds.createNode("network", name="noUvHolder")
+cmds.addAttr(holder, longName="meshData", shortName="md", dataType="mesh")
+mel.eval(
+    'setAttr "noUvHolder.md" -type "mesh" "verts" 3 0 0 0 1 0 0 0 1 0'
+    ' "edges" 3 0 1 1 1 2 1 2 0 1 "faces" 1 3 0 1 2'
+    ' "creaseEdges" 1 1 2 "e" 1 0 "cr" 1 0.5;'
+)
+save("geometry")
+
+# arrays: Int64Array and matrixArray values, in millimetres so that a unit
+# conversion would show. MEL gives each 64-bit number as its low and high
+# 32-bit halves, Python setAttr sets no matrixArray
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="mm")
+int64s = cmds.createNode("network", name="int64s")
+for name, words in (
+    ("small", "4 1 2 3 4"),
+    ("minusOne", "2 4294967295 4294967295"),
+    ("lowTopBit", "2 2147483648 4294967295"),
+    ("highOnly", "2 0 2147483648"),
+    ("none", "0"),
+):
+    cmds.addAttr(int64s, longName=name, dataType="Int64Array")
+    mel.eval('setAttr -type "Int64Array" int64s.%s %s' % (name, words))
+matrix_arrays = cmds.createNode("network", name="matrixArrays")
+for name, numbers in (
+    ("two", [matrix, [0.5, 0.25, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0.1, 0.2, 0.3, 1]]),
+    ("none", []),
+):
+    cmds.addAttr(matrix_arrays, longName=name, dataType="matrixArray")
+    selection = om.MSelectionList()
+    selection.add(matrix_arrays + "." + name)
+    array = om.MMatrixArray()
+    for values in numbers:
+        array.append(om.MMatrix(values))
+    data = om.MFnMatrixArrayData().create(array)
+    selection.getPlug(0).setMObject(data)
+save("arrays")
+
+
+# trims: trimmed surfaces, in metres so that trim curve points change with
+# the unit. `trim -selected 1` drops the regions at the locators, 0 keeps them
+def trimmed_plane(name, squares, locators, selected):
+    """A plane trimmed by squares drawn on it, deleted after the trim so
+    that no curve stays under the surface."""
+    surface = cmds.nurbsPlane(
+        name=name, width=10, patchesU=4, patchesV=4, constructionHistory=False
+    )[0]
+    curves = []
+    for low, high in squares:
+        points = [(low, low), (high, low), (high, high), (low, high), (low, low)]
+        curves.append(cmds.curveOnSurface(surface, uv=points, degree=1))
+    cmds.trim(
+        [surface] + curves,
+        locatorU=[u for u, _ in locators],
+        locatorV=[v for _, v in locators],
+        selected=selected,
+        constructionHistory=False,
+    )
+    cmds.delete(curves)
+    return surface
+
+
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="m")
+rational = cmds.curve(
+    name="rationalOuter",
+    degree=2,
+    pointWeight=[
+        (0, 0, 0, 1),
+        (5, 0, 0, 0.5),
+        (5, 0, 5, 1),
+        (0, 0, 5, 0.5),
+        (0, 0, 0, 1),
+    ],
+    knot=[0, 0, 1, 2, 3, 3],
+)
+inner = cmds.circle(name="innerCircle", normal=(0, 1, 0), center=(2.5, 0, 2.5))[0]
+cmds.planarSrf(rational, inner, name="planarHole", constructionHistory=False)
+cmds.delete(rational, inner)
+trimmed_plane("squareHole", [(0.3, 0.7)], [(0.5, 0.5)], 1)
+trimmed_plane("twoRegions", [(0.1, 0.4), (0.6, 0.9)], [(0.25, 0.25), (0.75, 0.75)], 0)
+trimmed_plane("island", [(0.2, 0.8), (0.4, 0.6)], [(0.1, 0.1), (0.5, 0.5)], 0)
+surface = trimmed_plane("flipped", [(0.3, 0.7)], [(0.5, 0.5)], 0)
+cmds.reverseSurface(
+    surface, direction=0, constructionHistory=False, replaceOriginal=True
+)
+# With history the shape holds neither `cc` nor `tf`
+outline = cmds.circle(name="historyOutline", normal=(0, 1, 0), center=(10, 0, 0))[0]
+cmds.planarSrf(outline, name="trimHistory")
+# A `.mb` saved right after `trim` or `reverseSurface` with no history holds
+# the surface from before them, until something reads it
+for shape in cmds.ls(type="nurbsSurface"):
+    cmds.getAttr(shape + ".spansU")
+save("trims")
+
+
+# underworld: curves drawn on a surface sit under its shape, after `->` in
+# their paths. Planes a and b share their shape and curve names so that
+# Maya writes paths, c has names of its own
+def plane_with_curve(transform, shape, curve, trimmed):
+    surface = cmds.nurbsPlane(name=transform, constructionHistory=False)[0]
+    shape_path = cmds.listRelatives(surface, shapes=True, fullPath=True)[0]
+    cmds.rename(shape_path, shape)
+    points = [(0.3, 0.3), (0.7, 0.3), (0.7, 0.7), (0.3, 0.7), (0.3, 0.3)]
+    drawn = cmds.curveOnSurface(surface, uv=points, degree=1)
+    drawn = cmds.rename(drawn, curve)
+    drawn_shape = cmds.listRelatives(drawn, shapes=True, fullPath=True)[0]
+    cmds.rename(drawn_shape, curve + "Shape")
+    if trimmed:
+        curve_path = cmds.ls(drawn, long=True)[0]
+        cmds.trim(surface, curve_path, locatorU=0.5, locatorV=0.5, selected=1)
+
+
+cmds.file(new=True, force=True)
+plane_with_curve("a", "planeShape", "curve1", True)
+plane_with_curve("b", "planeShape", "curve1", True)
+plane_with_curve("c", "soloShape", "soloCurve", False)
+holder = cmds.createNode("network", name="holder")
+cmds.addAttr(holder, longName="watch", attributeType="double")
+cmds.connectAttr("|a|planeShape->|curve1.tx", holder + ".watch")
+save("underworld")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):
@@ -361,6 +574,11 @@ save_renamed(
     "refedits.mb",
     [("localGrp", "renamedGrp"), ("localLoc", "renamedLoc")],
     "refedits_renamed",
+)
+save_renamed(
+    "underworld.mb",
+    [("|a|planeShape", "planeA"), ("|b|planeShape->|curve1", "curveB")],
+    "underworld_renamed",
 )
 cmds.file(os.path.join(OUT, "rename_probe.mb"), open=True, force=True)
 for old, new in [

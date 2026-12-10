@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
 
 import py_maya_scene
-from py_maya_scene.binary.scene_chunks import Xform
+from py_maya_scene.binary.scene_chunks import (
+    LOCKED_BIT,
+    SIZE_FLAG,
+    Xform,
+    split_attribute,
+)
 from py_maya_scene.models import Scene
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
 UNITS = [
     SAMPLES / version / f"units.{ext}"
+    for version in ("maya2022", "maya2025")
+    for ext in ("mb", "ma")
+]
+FLAGS = [
+    SAMPLES / version / f"flags.{ext}"
     for version in ("maya2022", "maya2025")
     for ext in ("mb", "ma")
 ]
@@ -24,6 +35,11 @@ def _id(path: Path) -> str:
 def _value(scene: Scene, path: str) -> object:
     node, _, name = path.partition(".")
     return scene.node(node).attr(name).value
+
+
+def _set(scene: Scene, path: str, value: object) -> None:
+    node, _, name = path.partition(".")
+    scene.node(node).attr(name).value = value
 
 
 def _flat(value: object) -> list[object]:
@@ -54,11 +70,55 @@ def test_matches_maya(path: Path) -> None:
     """Every value and flag an attribute gives is what Maya's `getAttr` gave
     for the same file (`dump_scene.py`), but for driven attributes and what
     attributes refuse to answer."""
-    scene = py_maya_scene.parse(path)
+    compared, wrong = _compare_with_maya(path)
+    assert compared > 4500
+    assert wrong == []
+
+
+@pytest.mark.parametrize("path", FLAGS, ids=_id)
+def test_flags_match_maya(path: Path) -> None:
+    """Keyable and channel box, which Maya keeps exclusive, on numbers,
+    compounds, strings, matrices and multis."""
+    compared, wrong = _compare_with_maya(path)
+    assert compared > 1000
+    assert wrong == []
+
+
+@pytest.mark.parametrize("path", FLAGS, ids=_id)
+def test_converted_flags_match_maya(path: Path) -> None:
+    converted = py_maya_scene.parse(path)._convert(
+        "out.ma" if path.suffix == ".mb" else "out.mb"
+    )
+    compared, wrong = _compare_with_maya(path, converted)
+    assert compared > 1000
+    assert wrong == []
+
+
+@pytest.mark.parametrize("version", ["maya2022", "maya2025"])
+def test_converted_flag_bytes_match_maya(version: str) -> None:
+    """`.ma` to `.mb` gives the flag bytes of Maya's own `.mb`, size records
+    included."""
+    converted = py_maya_scene.parse(SAMPLES / version / "flags.ma")._convert("out.mb")
+    maya = py_maya_scene.parse(SAMPLES / version / "flags.mb")
+    for name in ("cbOnKeyable", "keyableOnCb", "notes", "matrices", "multis"):
+        mine = converted.node(name)._record.attributes()
+        theirs = maya.node(name)._record.attributes()
+        assert [(r.type, r.name, r.flags) for r in mine] == [
+            (r.type, r.name, r.flags) for r in theirs
+        ]
+
+
+def _compare_with_maya(
+    path: Path, scene: Scene | None = None
+) -> tuple[int, list[object]]:
+    """Values and flags of `scene`, `path` parsed by default, against Maya's
+    JSON for `path`."""
+    if scene is None:
+        scene = py_maya_scene.parse(path)
     truth = json.loads(path.with_name(path.name + ".json").read_text(encoding="ascii"))
     nodes = {n.path if not n.is_default else n.name: n for n in scene.nodes}
     compared = 0
-    wrong = []
+    wrong: list[object] = []
     for node_path, attributes in truth["values"].items():
         node = nodes[node_path]
         for name, maya_value, maya_flags in attributes:
@@ -77,8 +137,7 @@ def test_matches_maya(path: Path) -> None:
             compared += 1
             if not _same(value, maya_value):
                 wrong.append((node_path, attribute, value, maya_value))
-    assert compared > 4500
-    assert wrong == []
+    return compared, wrong
 
 
 @pytest.mark.parametrize("path", UNITS, ids=_id)
@@ -152,7 +211,7 @@ def test_strings_without_spec(tmp_path: Path) -> None:
         attribute.value = 2
     with pytest.raises(NotImplementedError):
         scene.node("cache").attr("other").value = "P:/cache/c.abc"
-    scene.save(tmp_path / "saved.ma")
+    scene.save_as(tmp_path / "saved.ma")
     saved = py_maya_scene.parse(tmp_path / "saved.ma")
     assert saved.node("cache").attr("cfp").value == "P:/cache/b.abc"
 
@@ -228,8 +287,9 @@ def test_set_values(path: Path, tmp_path: Path) -> None:
     scene.node("rangeShape").attr("pt[5]").value = (0, 1, 0)
     scene.node("time1").attr("o").value = 10
     scene.node("values").attr("it").value = True
+    scene.node("values").attr("ovc").value = 31
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target)
     assert _value(saved, "values.t") == pytest.approx((4, 2, 3))
     assert _value(saved, "values.r") == pytest.approx((15, 25, 35))
@@ -239,6 +299,7 @@ def test_set_values(path: Path, tmp_path: Path) -> None:
     assert _value(saved, "rangeShape.pt[6]") == pytest.approx((0, 0.06, 0))
     assert _value(saved, "time1.o") == pytest.approx(10)
     assert _value(saved, "values.it") is True
+    assert _value(saved, "values.ovc") == 31
 
 
 @pytest.mark.parametrize("path", UNITS, ids=_id)
@@ -252,6 +313,119 @@ def test_set_values_refused(path: Path) -> None:
         scene.node("anim_translateX").attr("kit[0]").value = 1  # kept by the node
 
 
+def test_creation_flags() -> None:
+    """A new shape's `v` is not keyable, so a `.ma` that leaves `-k` out
+    reads not keyable in Maya, and a keyable one needs `-k on`."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "units.mb")
+    shape = scene.node("rangeShape").attr("v")
+    assert shape.spec is not None and not shape.spec.keyable
+    shape.keyable = True
+    converted = scene._convert("out.ma")
+    assert converted.node("rangeShape").attr("v").keyable
+    assert b'setAttr -k on ".v"' in converted._storage.to_bytes()
+
+
+def test_attributes_newer_than_the_file() -> None:
+    """`objectSet.cscol` came after Maya 2022, which refuses a `.ma` setting
+    it: a 2022 file has no spec for it, so nothing writes it."""
+    old = py_maya_scene.parse(SAMPLES / "maya2022" / "units.ma")
+    new = py_maya_scene.parse(SAMPLES / "maya2025" / "units.ma")
+    assert new.node("initialShadingGroup").attr("cscol").spec is not None
+    cscol = old.node("initialShadingGroup").attr("cscol")
+    assert cscol.spec is None
+    with pytest.raises(TypeError):
+        cscol.value = (1.0, 0.0, 0.0)
+    with pytest.raises(NotImplementedError):
+        cscol.channel_box = True
+
+
+@pytest.mark.parametrize("path", UNITS, ids=_id)
+def test_set_plain_compound(path: Path, tmp_path: Path) -> None:
+    """A compound that is not a multi element gets a record per child, as
+    Maya writes it: Maya ignores a record of the whole compound."""
+    scene = py_maya_scene.parse(path)
+    scene.node("values").attr("xtle").value = (True, False, True)
+    target = tmp_path / path.name
+    scene.save_as(target)
+    saved = py_maya_scene.parse(target).node("values")
+    assert saved.attr("xtle").value == (True, False, True)
+    names = [r.name for r in saved._record.attributes()]
+    assert "xtle" not in names and {"xtxe", "xtze"} <= set(names)
+
+
+@pytest.mark.parametrize("path", UNITS, ids=_id)
+def test_set_values_checked(path: Path) -> None:
+    """Values and plugs Maya refuses are refused before anything is written."""
+    scene = py_maya_scene.parse(path)
+    before = scene._storage.to_bytes()
+    refused = [
+        ("added.spr", 1.0, ValueError),  # a whole multi
+        ("anim_translateX.kv", 1.0, ValueError),  # in a multi, no element index
+        ("rangeShape.pt[4:5]", (0, 1, 0), NotImplementedError),
+        ("values.tx", "1.5", TypeError),
+        ("values.tx", None, TypeError),
+        ("values.tx", math.nan, ValueError),
+        ("values.tx", -math.inf, ValueError),
+        ("values.ro", 2**15, ValueError),  # enum
+        ("values.ro", 6, ValueError),  # no such field
+        ("values.ovc", 32, ValueError),  # beyond its maximum, 31
+        ("defaultResolution.w", 2**31, ValueError),  # long
+        ("time1.o", 1e300, ValueError),
+        ("color.ovcg", 1e39, ValueError),  # float
+        ("values.r", (15, "x", 35), TypeError),
+        ("values.r", (15, 25), ValueError),
+    ]
+    for plug, value, error in refused:
+        with pytest.raises(error):
+            _set(scene, plug, value)
+    for flag in ("locked", "keyable", "channel_box"):
+        with pytest.raises(TypeError):
+            setattr(scene.node("values").attr("tx"), flag, "no")
+        with pytest.raises(TypeError):
+            setattr(scene.node("values").attr("tx"), flag, None)
+    with pytest.raises(ValueError):
+        scene.node("anim_translateX").attr("kv").locked = True
+    with pytest.raises(NotImplementedError):
+        scene.node("rangeShape").attr("cp[1]").channel_box = True  # kept by the node
+    assert scene._storage.to_bytes() == before
+
+
+@pytest.mark.parametrize("path", UNITS, ids=_id)
+def test_write_back(path: Path) -> None:
+    """Writing back the value read changes nothing, also in a scene in metres
+    where `.mb` stores centimetres."""
+    scene = py_maya_scene.parse(path)
+    before = scene._storage.to_bytes()
+    count = 0
+    for node in scene.nodes:
+        for attribute in node.attributes:
+            if not attribute._is_numeric() or attribute._is_array():
+                continue
+            if attribute.locked or attribute._is_connected():
+                continue
+            try:
+                value = attribute.value
+            except NotImplementedError:
+                continue
+            attribute.value = value
+            attribute.locked = attribute.locked
+            attribute.keyable = attribute.keyable
+            attribute.channel_box = attribute.channel_box
+            count += 1
+    assert count > 50
+    assert scene._storage.to_bytes() == before
+
+
+@pytest.mark.parametrize("version", ["maya2018", "maya2022", "maya2025"])
+def test_write_back_long_string(version: str) -> None:
+    # Maya writes a long string as `("..." + "...")`
+    scene = py_maya_scene.parse(SAMPLES / version / "longstrings.ma")
+    before = scene._storage.to_bytes()
+    note = scene.node("noteHolder").attr("longNote")
+    note.value = note.value
+    assert scene._storage.to_bytes() == before
+
+
 @pytest.mark.parametrize("path", UNITS, ids=_id)
 def test_add_records(path: Path, tmp_path: Path) -> None:
     """Plugs the file does not store get a record of their own."""
@@ -263,7 +437,7 @@ def test_add_records(path: Path, tmp_path: Path) -> None:
     scene.node("rangeShape").attr("pt[5]").locked = True  # in a range record
     scene.node("sequence").attr("fileTextureName").value = "P:/new.exr"
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target)
     assert _value(saved, "values.sh") == pytest.approx((0.5, 0, 0))
     assert _value(saved, "added.spr") == [1.0, 4.0, 2.0]
@@ -281,9 +455,72 @@ def test_set_flags(path: Path, tmp_path: Path) -> None:
     values.attr("t").locked = True
     values.attr("ro").keyable = True
     scene.node("locks").attr("rx").locked = False
+    # Keyable and channel box are exclusive, as in Maya
+    values.attr("tx").channel_box = True
+    scene.node("locks").attr("rz").keyable = True
+    # A keyable string: `.mb` needs a flags record to turn it off
+    scene.node("rangeShape").attr("uvst[0].uvsn").keyable = False
     target = tmp_path / path.name
-    scene.save(target)
+    scene.save_as(target)
     saved = py_maya_scene.parse(target)
     assert saved.node("values").attr("ty").locked
     assert saved.node("values").attr("ro").keyable
     assert not saved.node("locks").attr("rx").locked
+    tx = saved.node("values").attr("tx")
+    assert (tx.keyable, tx.channel_box) == (False, True)
+    rz = saved.node("locks").attr("rz")
+    assert (rz.keyable, rz.channel_box) == (True, False)
+    assert not saved.node("rangeShape").attr("uvst[0].uvsn").keyable
+    with pytest.raises(NotImplementedError):
+        saved.node("rangeShape").attr("pt[4:5]").locked = True
+
+
+@pytest.mark.parametrize("path", UNITS, ids=_id)
+def test_lock_stays_off_size_records(path: Path, tmp_path: Path) -> None:
+    """Maya writes a locked multi's lock in a flags record of its own, never
+    on the size record."""
+    scene = py_maya_scene.parse(path)
+    scene.node("lightLinker1").attr("slnk").locked = True
+    target = tmp_path / path.name
+    scene.save_as(target)
+    saved = py_maya_scene.parse(target)
+    assert saved.node("lightLinker1").attr("slnk").locked
+    mb = saved if path.suffix == ".mb" else saved._convert("out.mb")
+    for record in mb.node("lightLinker1")._record.attributes():
+        _, flags, raw = split_attribute(record._chunk.data)
+        if flags & SIZE_FLAG and len(raw) == 4:
+            assert not flags & LOCKED_BIT, record.name
+
+
+def test_range_records_hold_the_multis_flags(tmp_path: Path) -> None:
+    """A range record's flags, lock included, are the multi's, not its
+    elements' (measured on Maya 2025)."""
+    path = tmp_path / "ranges.ma"
+    path.write_bytes(
+        b'createNode transform -n "g";\n'
+        b'\taddAttr -ci true -m -sn "zz" -ln "zz" -at "double";\n'
+        b'\tsetAttr -s 2 ".zz[0:1]"  1 2;\n'
+        b'\tsetAttr -l on -cb on ".zz[0:1]";\n'
+    )
+    node = py_maya_scene.parse(path).node("g")
+    assert (node.attr("zz").locked, node.attr("zz").channel_box) == (True, True)
+    for name in ("zz[0]", "zz[1]"):
+        element = node.attr(name)
+        assert (element.locked, element.keyable, element.channel_box) == (
+            False,
+            False,
+            False,
+        )
+
+
+def test_float_beyond_its_range_reads_infinite(tmp_path: Path) -> None:
+    path = tmp_path / "huge.ma"
+    path.write_bytes(b'createNode lambert -n "m";\n\tsetAttr ".dc" -1e300;\n')
+    assert py_maya_scene.parse(path).node("m").attr("dc").value == -math.inf
+
+
+@pytest.mark.parametrize("ext", ["mb", "ma"])
+def test_clear_bit_on_data_record(ext: str) -> None:
+    # Maya 2022 reports `aiImage.cs` keyable, its `.mb` record has the bit clear
+    scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"deps.{ext}")
+    assert scene.node("aiImage1").attr("cs").keyable
