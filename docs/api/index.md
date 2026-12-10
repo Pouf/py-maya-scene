@@ -19,6 +19,8 @@ What the file creates or edits:
 
 - [Node](node.md) - A node, with its name, type, UUID and DAG paths
 - [Attribute](attribute.md) - The value and flags of one attribute, like `getAttr`, in the scene's units
+- [Attribute Spec](other/attribute_spec.md) - What is known of an attribute: kind of value, default, limits and flags
+- [Xform](other/xform.md) - The parts of an `xform` matrix value
 
 ### References
 
@@ -31,6 +33,7 @@ Links to other scene files:
 
 Values returned by the scene:
 
+- [Units](other/units.md) - The linear, angle and time units of the scene
 - [Dependency](other/dependency.md) - A file path the scene stores
 - [Connection](other/connection.md) - A `connectAttr` stored in the file
 - [Plugin](other/plugin.md) - A required plugin
