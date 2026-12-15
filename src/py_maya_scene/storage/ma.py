@@ -609,9 +609,9 @@ class MaNode(NodeRecord):
         elif value is not None:
             if kind in _NUMBER_TYPES:
                 words.append(f'-type "{kind}"')
-            for position, number in enumerate(value):
+            for position, item in enumerate(value):
                 number_kind = kinds[position % len(kinds)] if kinds else None
-                words.append(number_literal(number, boolean=number_kind == "bool"))
+                words.append(number_literal(item, boolean=number_kind == "bool"))
         text = document.newline + "\t" + " ".join(words) + ";"
         after = self._added[-1] if self._added else self._end - 1
         index = document.insert_after(after, text)
