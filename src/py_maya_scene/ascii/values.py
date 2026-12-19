@@ -229,9 +229,10 @@ def read_edits(
     """Reference edits, and the position of each string with whether it is quoted.
 
     `.ma` writes the groups of both sections in one list, without counts. The
-    first section ends with the owner's own group (seen in every fixture and
-    in production files). Maya 2018 to 2022 write the node of an addAttr edit
-    as a bare word (`1 |grp|ns:node "note" ...`).
+    first section names each reference node once, so the second starts with
+    the first node named again. With no node named twice the first section
+    ends with the owner's own group. Maya 2018 to 2022 write the node of an
+    addAttr edit as a bare word (`1 |grp|ns:node "note" ...`).
     """
     words = Words(texts, "reference edits")
     slots: list[tuple[int, bool]] = []
@@ -261,6 +262,12 @@ def read_edits(
             edits.append(sc.ReferenceEdit(kind, side, strings))
         groups.append((node, edits))
     split = next((i + 1 for i, (node, _) in enumerate(groups) if node == owner), 0)
+    seen = set()
+    for position, (node, _) in enumerate(groups):
+        if node in seen:
+            split = position
+            break
+        seen.add(node)
     return sc.ReferenceEdits(owner, [groups[:split], groups[split:]]), slots
 
 
