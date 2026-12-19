@@ -158,21 +158,21 @@ def addattr_words(attr: Attr) -> list[str]:
     words = []
     if attr.has(sc.USED_AS_PROXY):
         words.append("-uap")
-    if attr.disconnect_behaviour != 2:
-        words.append(f"-dcb {attr.disconnect_behaviour}")
     for flag, text in (
-        (sc.STORABLE, "-s false"),
         (sc.READABLE, "-r false"),
         (sc.WRITABLE, "-w false"),
+        (sc.STORABLE, "-s false"),
     ):
         if not attr.has(flag):
             words.append(text)
+    if attr.disconnect_behaviour != 2:
+        words.append(f"-dcb {attr.disconnect_behaviour}")
     for flag, text in (
         (sc.INTERNAL_SET, "-is true"),
         (sc.CACHED_INTERNALLY, "-ci true"),
+        (sc.USED_AS_FILENAME, "-uaf"),
         (sc.HIDDEN, "-h true"),
         (sc.KEYABLE, "-k true"),
-        (sc.USED_AS_FILENAME, "-uaf"),
         (sc.USED_AS_COLOR, "-uac"),
         (sc.MULTI, "-m"),
         (sc.INDEX_MATTERS_OFF, "-im false"),
@@ -203,10 +203,10 @@ def addattr_words(attr: Attr) -> list[str]:
         if attr.code not in AT_NAMES:
             raise ValueError(f"unknown added attribute type {attr.code!r}")
         words.append(f"-at {quote(AT_NAMES[attr.code])}")
-        if attr.code in _COMPATIBLE:
-            words.append(f"-nc {attr.children}")
     if attr.parent is not None:
         words.append(f"-p {quote(attr.parent)}")
+    if attr.code in _COMPATIBLE:
+        words.append(f"-nc {attr.children}")
     return words
 
 
