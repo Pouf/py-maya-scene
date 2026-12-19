@@ -79,7 +79,7 @@ def rename_node(
         # transform get the new prefix (boxShape, boxShapeOrig, boxer)
         plan += [
             (child, new_name + child.name[len(old_name) :])
-            for child in scene._nodes
+            for child in scene._child_nodes(node)
             if child.is_dag
             and not child.is_transform
             and child.name.startswith(old_name)
@@ -95,12 +95,28 @@ def rename_node(
             _rename_one(scene, target, name, in_strings)
 
 
-def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> None:
+def move_node(scene: Scene, node: Node, parent: Node | None) -> None:
+    """Put the DAG node under another parent, or under the world, and rewrite
+    every stored path to it and to what is under it."""
+    scene._before_edit()
+    _rename_one(scene, node, node.name, False, moved=True, under=parent)
+
+
+def _rename_one(
+    scene: Scene,
+    node: Node,
+    new_name: str,
+    in_strings: bool,
+    moved: bool = False,
+    under: Node | None = None,
+) -> None:
     old_name = node.name
     names = scene._names()
     # Every path of the node (instancing gives several) and what it becomes
     old_paths = node.paths
     new_paths = [p[: len(p) - len(old_name)] + new_name for p in old_paths]
+    if moved:
+        new_paths = [f"{'' if under is None else under.path}|{new_name}"]
 
     def renamed_path(path: str) -> str:
         for old, new in zip(old_paths, new_paths):
@@ -114,10 +130,8 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
     for old in old_paths:
         prefixes += [old + "|", old + "->|"]
     below = tuple(prefixes)
-    moved = [node] + [
-        n for n in scene._nodes if any(p.startswith(below) for p in n.paths)
-    ]
-    affected = {id(n): n for n in moved}
+    stale = scene._subtree(node)
+    affected = {id(n): n for n in stale}
     for name in (old_name, new_name):
         affected.update((id(n), n) for n in names.get(name, ()))
     affected_names = {n.name for n in affected.values()}
@@ -168,20 +182,28 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
 
     # Any string naming an affected node contains the old or the new name
     # (a path to a descendant contains the old one): skip the others undecoded
-    needles = (old_name, new_name)
+    needles = (old_name,) if moved else (old_name, new_name)
 
     # Compute every new value against the current names, then write them all
     writes: list[Callable[[], object]] = []
-    for other in scene._nodes:
+    # The nodes whose stored parent can name an affected node, their
+    # children, and those whose parent is outside the file
+    parented: dict[int, Node] = {}
+    for target in affected.values():
+        for child in scene._child_nodes(target):
+            parented[id(child)] = child
+    for child in scene._dangling_children():
+        parented[id(child)] = child
+    for other in parented.values():
         parent_name = other.parent_name
         if parent_name is not None and any(n in parent_name for n in needles):
             new_parent = rewrite_node(parent_name)
             if new_parent != parent_name:
                 writes.append(partial(other._record.set_parent_name, new_parent))
     storage = scene._storage
-    for connection in storage.connections():
-        if any(connection.mentions(n) for n in needles):
-            writes += _rewrite_connection(connection, rewrite_plug)
+    links = scene._links_naming(needles)
+    for connection in links:
+        writes += _rewrite_connection(connection, rewrite_plug)
     for relationship in storage.relationships():
         if any(relationship.mentions(n) for n in needles):
             writes += _rewrite_relationship(relationship, rewrite_node, rewrite_plug)
@@ -192,7 +214,7 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
             new_child, new_parent = edit_node(child), rewrite_node(parent)
             if (new_child, new_parent) != (child, parent):
                 writes.append(partial(instance.set_names, new_child, new_parent))
-    for attribute, edits in scene.reference_edits():
+    for attribute, edits in scene._edits_mentioning(needles):
         changed = _rewrite_edits(edits, edit_node, edit_plug)
         if in_strings:
             changed |= _rewrite_edit_strings(edits, rewrite_keeping_form)
@@ -220,10 +242,18 @@ def _rename_one(scene: Scene, node: Node, new_name: str, in_strings: bool) -> No
                     continue
                 if new_value != value:
                     writes.append(partial(record.set_value, new_value))
-    writes.append(partial(node._record.set_name, new_name))
+    if moved:
+        stored = None if under is None else scene._stored_name(under, under.path)
+        writes.append(partial(node._record.set_parent_name, stored))
+    else:
+        writes.append(partial(node._record.set_name, new_name))
+    for link in links:
+        scene._unindex_link(link)
     for write in writes:
         write()
-    scene._renamed(node, old_name, moved)
+    for link in links:
+        scene._index_link(link)
+    scene._renamed(node, old_name, stale)
 
 
 def _is_below(path: str, ancestor: str) -> bool:
@@ -292,6 +322,22 @@ def _rewrite_edits(
                         changed |= new != edit.strings[i]
                         edit.strings[i] = new
     return changed
+
+
+def edited_nodes(edits: ReferenceEdits) -> list[str]:
+    """The nodes reference edits name, as they name them."""
+    found = []
+
+    def note_node(text: str) -> str:
+        found.append(text)
+        return text
+
+    def note_plug(text: str) -> str:
+        found.append(text.partition(".")[0])
+        return text
+
+    _rewrite_edits(edits, note_node, note_plug)
+    return found
 
 
 def _rewrite_edit_strings(edits: ReferenceEdits, rewrite: Rewrite) -> bool:

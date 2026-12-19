@@ -31,7 +31,14 @@ from ..binary.scene_chunks import (
     CREA_SHARED,
 )
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
-from ..mel import bare_word, check_words, float_literal, number_literal, quote
+from ..mel import (
+    bare_word,
+    check_words,
+    float_literal,
+    number_literal,
+    quote,
+    raw_literal,
+)
 from ..resolvers.schema import DATA_TYPE_IDS
 from ..storage.mb import MbAttribute
 from ..units import ANGLE_NAMES, LINEAR_NAMES, scene_value
@@ -104,7 +111,8 @@ class _Writer:
             f"currentUnit -l {LINEAR_NAMES[units.linear]} -a {ANGLE_NAMES[units.angle]} -t {units.time}"
         )
         for key, value in self.mb.file_info.items():
-            self.add(f"fileInfo {quote(key)} {quote(value)}")
+            # Stored with their escapes, which `.ma` writes as they are
+            self.add(f"fileInfo {raw_literal(key)} {raw_literal(value)}")
         header, trailer = self.mb._header, self.mb._trailer
         for group in groups:
             if (

@@ -12,7 +12,7 @@ from ..binary.scene_chunks import ReferenceEdits, float32_or_infinity
 from ..resolvers.attribute_specs import FLOAT_KINDS, INT_KINDS, NUMBER_KINDS
 from ..resolvers.file_attributes import file_attribute_names, type_chain
 from ..storage.base import RecordFlags
-from ..units import TICKS_PER_SECOND
+from ..units import TICKS_PER_SECOND, round_half_away, scene_value
 
 if TYPE_CHECKING:
     from ..resolvers.attribute_specs import AttributeSpec
@@ -24,7 +24,10 @@ if TYPE_CHECKING:
 _MESH_DATA = frozenset(("vt", "ed", "fc", "n"))
 # Data kinds whose values py_maya_scene decodes
 _DATA_KINDS = frozenset(
-    "string stringArray matrix doubleArray Int32Array pointArray vectorArray".split()
+    (
+        "string stringArray matrix doubleArray floatArray Int32Array pointArray "
+        "vectorArray componentList"
+    ).split()
 )
 
 # Records whose value they decode themselves, strings, string arrays and
@@ -317,14 +320,16 @@ class Attribute:
         """A number in the scene's units, typed like `getAttr` gives it."""
         if kind is None:
             return number
-        if internal:
-            number /= self.node.scene.units.size(kind)
+        size = self.node.scene.units.size(kind)
+        if size != 1:
+            # Maya holds the number in internal units and gives it back from there
+            number = scene_value(number if internal else number * size, kind, size)
         if kind == "bool":
             return number != 0
         if kind in INT_KINDS:
             if not math.isfinite(number):
                 raise ValueError(f"{self} holds {number}, not a whole number")
-            return int(round(number))
+            return round_half_away(number)
         if kind in FLOAT_KINDS:
             return float32_or_infinity(number)
         return float(number)
@@ -369,11 +374,13 @@ class Attribute:
             else:
                 continue
             if record.type in ("STR", "STR#"):
-                found[key] = record.get_value()
+                value: Any = record.get_value()
+            elif self._spec is not None and self._spec.kind == "componentList":
+                value = record.components()
             else:
                 value = record.data()
-                if value is not None:
-                    found[key] = value
+            if value is not None:
+                found[key] = value
         if array:
             return [self._typed_data(found[i]) for i in sorted(found)]
         if not found:
@@ -395,8 +402,8 @@ class Attribute:
     @property
     def value(self) -> Any:
         """The value, in the scene's units. `NotImplementedError` for kinds
-        of value not decoded yet (meshes, curves, component lists...), and
-        for attributes that are not stored (outputs)."""
+        of value not decoded yet (meshes, curves...), and for attributes
+        that are not stored (outputs)."""
         spec = self._spec
         if spec is not None and not spec.storable:
             raise NotImplementedError(f"{self} is not stored, Maya computes it")
@@ -431,7 +438,11 @@ class Attribute:
         connected attribute, a multi with no element index, and a number
         out of the attribute's range. An attribute the file does not store
         gets a record of its own."""
-        self._set_value(value)
+        if self.locked:
+            raise ValueError(f"{self} is locked")
+        if self._is_connected():
+            raise ValueError(f"{self} is connected")
+        self._write(value)
 
     def _is_numeric(self) -> bool:
         spec = self._spec
@@ -464,6 +475,21 @@ class Attribute:
             if spec is not None and spec.multi and spec.internal:
                 return True
         return False
+
+    def _element_indices(self) -> list[int]:
+        """The elements of a multi named with no index that the file stores
+        a value of, or of an attribute under them."""
+        depth = len(self._path)
+        found: set[int] = set()
+        for _, record_path in self._records():
+            if len(record_path) < depth:
+                continue
+            if not _prefix_matches(self._path, record_path, depth - 1):
+                continue
+            name, index = record_path[depth - 1]
+            if name == self._path[-1][0] and index is not None:
+                found.update(range(index[0], index[1] + 1))
+        return sorted(found)
 
     def _stored_numbers(self, internal: bool) -> Any:
         """The numbers of the last record named like the attribute, as stored, for
@@ -503,7 +529,9 @@ class Attribute:
                 values.append(self._convert(sources[-1][2], child_spec.kind, internal))
         return tuple(values)
 
-    def _set_value(self, value: Any) -> None:
+    def _write(self, value: Any) -> None:
+        """Store a value with no lock or connection check, as a plug keeps
+        the value its source gave once disconnected."""
         spec = self._spec
         if spec is not None and not spec.storable:
             raise ValueError(f"{self} is not stored, Maya computes it")
@@ -511,10 +539,6 @@ class Attribute:
             raise ValueError(f"{self} needs an element index")
         if self._is_range():
             raise NotImplementedError(f"{self} is a range of elements")
-        if self.locked:
-            raise ValueError(f"{self} is locked")
-        if self._is_connected():
-            raise ValueError(f"{self} is connected")
         if spec is None or not self._is_numeric():
             self._set_data(value)
             return
@@ -567,7 +591,16 @@ class Attribute:
             return
         if any(key not in leaves for key in numbers):
             # A record of its own for the attribute, which later records override
-            self._add_record([files[key] for key in sorted(numbers)])
+            flags = self._current_flags()
+            if flags.locked:
+                # Maya reads no value after the record that locks the plug,
+                # so the value goes in a record that takes its flags
+                kinds = self._kinds(spec.short_name)
+                for record in self._exact_records():
+                    if record.numbers(kinds) is None:
+                        self.node._record.remove_record(record)
+                self.node._forget_records()
+            self._add_record_with([files[key] for key in sorted(numbers)], flags)
             return
         for key in changed:
             for record, position, _, kind in leaves[key]:
@@ -670,10 +703,7 @@ class Attribute:
 
     def _is_connected(self) -> bool:
         """Whether a connection drives the attribute, one of its parents or children."""
-        for connection in self.node.scene.connections:
-            node_name, _, attribute = connection.destination.partition(".")
-            if self.node.scene._find(node_name.lstrip(":")) is not self.node:
-                continue
+        for attribute in self.node.scene._driven_plugs(self.node):
             if _overlap(self._path, Attribute(self.node, attribute)._path):
                 return True
         return False

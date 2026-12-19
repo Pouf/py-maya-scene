@@ -25,6 +25,19 @@ def quote(text: str) -> str:
     return '"' + "".join(_ESCAPES.get(c, c) for c in text) + '"'
 
 
+def raw_literal(text: str) -> str:
+    """`text` between quotes as it is, for text that holds its escapes
+    already, as `fileInfo` keys and values do. A line end or a tab it
+    holds raw is written escaped, as Maya stores them. `ValueError`
+    when the text would not read back as one string."""
+    for character in "\n\r\t":
+        text = text.replace(character, _ESCAPES[character])
+    literal = '"' + text + '"'
+    if "\x00" in text or not _LITERAL.fullmatch(literal):
+        raise ValueError(f"{text!r} does not read as one MEL string")
+    return literal
+
+
 def bare_word(text: str) -> str:
     """`text`, which must read back as one bare word, else `ValueError`."""
     if not _BARE_WORD.fullmatch(text):

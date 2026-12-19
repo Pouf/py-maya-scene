@@ -588,7 +588,10 @@ class AddedAttribute(NamedTuple):
 
     `kind` names the value kind as attribute specs do (`double`, `linear`,
     `double3`, `string`...), `parent` is the parent's long name, `default`
-    is in internal units, None when the file stores none.
+    and the limits are in internal units, None when the file stores none.
+    `data_type` is the `-dt` name of an attribute holding data, None for
+    the others. `disconnect_behaviour` is what a plug does once disconnected,
+    0 for an element that goes, 1 back to the default, 2 nothing.
     """
 
     long_name: str
@@ -600,6 +603,20 @@ class AddedAttribute(NamedTuple):
     keyable: bool = False
     storable: bool = True
     default: float | None = None
+    hidden: bool = False
+    readable: bool = True
+    writable: bool = True
+    used_as_color: bool = False
+    enum_names: str | None = None
+    minimum: float | None = None
+    maximum: float | None = None
+    soft_minimum: float | None = None
+    soft_maximum: float | None = None
+    data_type: str | None = None
+    index_matters: bool = True
+    disconnect_behaviour: int = 2
+    nice_name: str | None = None
+    categories: tuple[str, ...] = ()
 
 
 # `ATTR` type code > `addAttr -at` name and the value kind specs give it
@@ -804,6 +821,7 @@ def decode_added_attribute(data: bytes) -> AddedAttribute:
 
 def added_attribute(attr: Attr) -> AddedAttribute:
     """The parts of a decoded `ATTR` that attribute specs need."""
+    name = None
     if attr.code == b"aTYP":
         name = DATA_TYPES.get(attr.blocks)
         kind = name if name in DATA_KINDS else "data"
@@ -821,6 +839,20 @@ def added_attribute(attr: Attr) -> AddedAttribute:
         attr.has(KEYABLE),
         attr.has(STORABLE),
         attr.default if attr.has(DEFAULT) else None,
+        attr.has(HIDDEN),
+        attr.has(READABLE),
+        attr.has(WRITABLE),
+        attr.has(USED_AS_COLOR),
+        attr.enum_names,
+        attr.minimum,
+        attr.maximum,
+        attr.soft_minimum,
+        attr.soft_maximum,
+        name,
+        not attr.has(INDEX_MATTERS_OFF),
+        attr.disconnect_behaviour,
+        attr.nice_name,
+        attr.categories,
     )
 
 

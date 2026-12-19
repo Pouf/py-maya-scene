@@ -6,7 +6,8 @@ single tokens, so the rest of a statement keeps Maya's own layout.
 
 from __future__ import annotations
 
-from typing import Callable, List, Sequence, cast
+from collections import Counter
+from typing import Callable, Collection, List, Sequence, cast
 
 from ..ascii import Document, Token
 from ..ascii.values import (
@@ -22,13 +23,14 @@ from ..binary.scene_chunks import (
     COMPOUND_TAGS,
     DATA_KINDS,
     AddedAttribute,
+    Attr,
     DataValue,
     ReferenceEdits,
     float32_or_infinity,
     group_numbers,
 )
 from ..data.node_types import DEFAULT_NODES, PARENT_TYPES
-from ..mel import bare_word, number, number_literal, quote
+from ..mel import bare_word, number, number_literal, quote, raw_literal
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.schema import TYPE_IDS
 from ..units import Units, short_unit_name
@@ -46,6 +48,7 @@ from .base import (
     Replacer,
     SceneStorage,
     file_type_for,
+    remove_items,
 )
 
 # Statements that belong to the node created or selected just before them
@@ -161,6 +164,12 @@ def _has_flag(document: Document, index: int, flag: str) -> bool:
 def _literal(document: Document, text: str, quoted: bool = True) -> str:
     """Token text for `text`: a string literal (or a bare word), in the file's code page."""
     return document.encode(quote(text) if quoted else bare_word(text))
+
+
+def _raw(document: Document, token: str) -> str:
+    """The text of a token with its escapes kept, as Maya keeps the keys
+    and values of `fileInfo`."""
+    return document.decode(token[1:-1] if token.startswith('"') else token)
 
 
 def _short_flag(text: str, flags: dict[str, str]) -> str | None:
@@ -292,6 +301,14 @@ class AddAttr:
                 continue
             self.values.setdefault(flag, []).append(document.read(following))
             position += 2
+
+    @classmethod
+    def of(cls, values: dict[str, list[str]]) -> AddAttr:
+        """The flags of a statement to come, by short spelling."""
+        arguments = cls.__new__(cls)
+        arguments.values = values
+        arguments.unknown = []
+        return arguments
 
     def text(self, flag: str) -> str | None:
         found = self.values.get(flag)
@@ -463,6 +480,14 @@ class MaAttribute(AttributeRecord):
             values = [float32_or_infinity(value) for value in values]
         return values if size == 1 else group_numbers(values, size)
 
+    def components(self) -> list[str] | None:
+        parts = self._parts()
+        value_type, positions = parts.value()
+        if value_type != "componentList":
+            return None
+        texts = [parts.tokens[p].text for p in positions]
+        return read_strings(self._document, texts)
+
     def mentions(self, text: str) -> bool:
         return self._document.contains(self._index, self._document.encode(text))
 
@@ -471,15 +496,21 @@ class MaNode(NodeRecord):
     """A `createNode` (or `select -ne`) statement and the statements after it."""
 
     def __init__(
-        self, document: Document, index: int, end: int, storage: MaScene
+        self, document: Document, index: int, body: Sequence[int], storage: MaScene
     ) -> None:
         self._document = document
         self._index = index
-        self._end = end
+        # The node's statements after the first, a list once the node was
+        # added or moved
+        self._body = body
         self._storage = storage
         self._tokens_cache: list[Token] | None = None
+        # addAttr statements added to the node, after its other ones
+        self._attributes: list[int] = []
         # setAttr statements added to the node, after its last one
         self._added: list[int] = []
+        # A lockNode statement added to the node, which stays its last one
+        self._lock: int | None = None
 
     def _tokens(self) -> list[Token]:
         if self._tokens_cache is None:
@@ -488,7 +519,9 @@ class MaNode(NodeRecord):
 
     def _statements(self) -> list[int]:
         """Indices of the node's own statements, added ones included."""
-        return list(range(self._index + 1, self._end)) + self._added
+        found = list(self._body) + self._attributes
+        found += self._added
+        return found if self._lock is None else found + [self._lock]
 
     def _flag(self, flag: str) -> str | None:
         return _flag_text(self._document, self._tokens(), flag)
@@ -507,6 +540,10 @@ class MaNode(NodeRecord):
         return self._document.command(self._index) == "select"
 
     @property
+    def shared(self) -> bool:
+        return not self.is_default and _has_flag(self._document, self._index, "-s")
+
+    @property
     def name(self) -> str:
         if self.is_default:
             # `select -ne :time1;`
@@ -521,9 +558,25 @@ class MaNode(NodeRecord):
     def parent_name(self) -> str | None:
         return None if self.is_default else self._flag("-p")
 
-    def set_parent_name(self, value: str) -> None:
-        self._replace_flag("-p", value)
-        self._storage._parents = None
+    def set_parent_name(self, value: str | None) -> None:
+        document = self._document
+        self._storage._count_parent(self.parent_name, -1)
+        self._storage._count_parent(value, 1)
+        position = _flag_value(self._tokens(), "-p")
+        if value is None:
+            if position is not None:
+                document.remove_tokens(self._index, position - 1, position)
+        elif position is None:
+            # After the name, where Maya writes it
+            named = _flag_value(self._tokens(), "-n")
+            if named is None:
+                raise ValueError("createNode with no name")
+            name = self._tokens()[named].text
+            parent = _literal(document, value)
+            document.replace_tokens(self._index, {named: f"{name} -p {parent}"})
+        else:
+            document.replace_tokens(self._index, {position: _literal(document, value)})
+        self._tokens_cache = None
 
     @property
     def type_name(self) -> str:
@@ -540,7 +593,7 @@ class MaNode(NodeRecord):
 
     @property
     def uuid(self) -> str | None:
-        for index in range(self._index + 1, self._end):
+        for index in self._body:
             if self._document.command(index) == "rename":
                 tokens = self._document.tokens(index)
                 position = _flag_value(tokens, "-uid")
@@ -562,11 +615,98 @@ class MaNode(NodeRecord):
         ):
             return "dagNode" in type_chain(node_type)
         # A plugin type unknown to the schema tables: DAG if something is under it
-        return self.name in self._storage._parent_names()
+        return self._storage._parent_names()[self.name] > 0
 
     @property
     def is_transform(self) -> bool:
         return not self.is_default and "transform" in type_chain(self.type_name)
+
+    def _lock_statement(self) -> int | None:
+        """The last `lockNode` statement of the node."""
+        found = None
+        for index in self._statements():
+            if self._document.command(index) == "lockNode":
+                found = index
+        return found
+
+    @property
+    def locked(self) -> bool:
+        index = self._lock_statement()
+        if index is None:
+            return False
+        # `lockNode -l 1`, and `lockNode` alone locks too
+        return _flag_text(self._document, self._document.tokens(index), "-l") != "0"
+
+    def set_locked(self, value: bool) -> None:
+        if self.is_default:
+            raise NotImplementedError("Maya does not store the lock of a default node")
+        document = self._document
+        index = self._lock_statement()
+        if index is None:
+            if value:
+                text = document.newline + "lockNode -l 1 ;"
+                self._lock = document.insert_after(self._last(True), text)
+            return
+        position = _flag_value(document.tokens(index), "-l")
+        if position is None:
+            document.replace_tokens(
+                index, {0: "lockNode -l 1" if value else "lockNode -l 0"}
+            )
+        else:
+            document.replace_tokens(index, {position: "1" if value else "0"})
+
+    def add_attribute(self, attr: Attr, words: Sequence[str]) -> None:
+        document = self._document
+        text = " ".join(words)
+        self._storage.check_text(text, False)
+        after = self._attributes[-1] if self._attributes else self._named()
+        statement = f"{document.newline}\taddAttr {document.encode(text)};"
+        self._attributes.append(document.insert_after(after, statement))
+
+    def remove_attributes(self, long_names: Collection[str]) -> None:
+        document = self._document
+        for index in self._statements():
+            if document.command(index) != "addAttr":
+                continue
+            arguments = AddAttr(document, document.tokens(index))
+            if (arguments.text("-ln") or arguments.text("-sn")) in long_names:
+                self._drop(index)
+
+    def remove_record(self, record: AttributeRecord) -> None:
+        assert isinstance(record, MaAttribute)  # a record of this storage
+        self._drop(record._index)
+
+    def _drop(self, index: int) -> None:
+        self._document.remove(index)
+        for added in (self._attributes, self._added):
+            if index in added:
+                added.remove(index)
+
+    def _named(self) -> int:
+        """The last statement that names the node or one of its attributes.
+        Added `addAttr` statements go after it, before the `setAttr` ones."""
+        after = self._index
+        for index in self._body:
+            if self._document.command(index) in ("rename", "addAttr"):
+                after = index
+        return after
+
+    def _last(self, locks: bool) -> int:
+        """The statement the node's next one goes after. Records go before
+        a `lockNode`, which Maya reads last, since a locked node refuses
+        locks on its attributes."""
+        if self._added:
+            return self._added[-1]
+        index = self._index
+        for position in range(len(self._body) - 1, -1, -1):
+            index = self._body[position]
+            if locks or self._document.command(index) != "lockNode":
+                break
+            index = self._index
+        if self._attributes and index == self._named():
+            # Added attributes come right after it
+            return self._attributes[-1]
+        return index
 
     def attributes(self) -> list[AttributeRecord]:
         return [
@@ -614,15 +754,14 @@ class MaNode(NodeRecord):
                 number_kind = kinds[position % len(kinds)] if kinds else None
                 words.append(number_literal(item, boolean=number_kind == "bool"))
         text = document.newline + "\t" + " ".join(words) + ";"
-        after = self._added[-1] if self._added else self._end - 1
-        index = document.insert_after(after, text)
+        index = document.insert_after(self._last(False), text)
         self._added.append(index)
         return MaAttribute(document, index)
 
     def added_attributes(self) -> list[AddedAttribute]:
         document = self._document
         found = []
-        for index in range(self._index + 1, self._end):
+        for index in self._statements():
             if document.command(index) != "addAttr":
                 continue
             arguments = AddAttr(document, document.tokens(index))
@@ -639,6 +778,7 @@ class MaNode(NodeRecord):
             else:
                 attribute_type = arguments.text("-at") or "double"
                 kind = _ADDED_KINDS.get(attribute_type, "other")
+            behaviour = arguments.number("-dcb")
             # Maya writes both names, a script may write one for both
             found.append(
                 AddedAttribute(
@@ -651,6 +791,20 @@ class MaNode(NodeRecord):
                     arguments.state("-k", False),
                     arguments.state("-s", True),
                     arguments.number("-dv"),
+                    arguments.state("-h", False),
+                    arguments.state("-r", True),
+                    arguments.state("-w", True),
+                    arguments.state("-uac", False),
+                    arguments.text("-en"),
+                    arguments.number("-min"),
+                    arguments.number("-max"),
+                    arguments.number("-smn"),
+                    arguments.number("-smx"),
+                    data_type,
+                    arguments.state("-im", True),
+                    2 if behaviour is None else int(behaviour),
+                    arguments.text("-nn"),
+                    tuple(arguments.values.get("-ct", ())),
                 )
             )
         return found
@@ -691,6 +845,10 @@ class MaReference(ReferenceRecord):
     @property
     def namespace(self) -> str:
         return self._value("-ns") or self._value("-rpr") or ""
+
+    @property
+    def prefixed(self) -> bool:
+        return self._value("-ns") is None and self._value("-rpr") is not None
 
     @property
     def node(self) -> str:
@@ -847,21 +1005,28 @@ class MaScene(SceneStorage):
         self._nodes: list[NodeRecord] = []
         self._references: list[ReferenceRecord] = []
         self._top_references: list[int] = []
+        # The `connectAttr` statements as parsed, for the records
         self._connections: list[int] = []
         self._relationships: list[int] = []
         self._instances: list[int] = []
+        self._instance_anchors: list[NodeRecord | None] = []
         self._file_info: list[int] = []
         self._requires: list[int] = []
         self._current_unit: int | None = None
         self._metadata: int | None = None
-        self._parents: set[str] | None = None
+        # How many nodes name each name as their parent
+        self._parents: Counter[str] | None = None
+        self._connection_records: list[ConnectionRecord] | None = None
+        # The parsed statement added nodes go after
+        self._node_anchor: int | None = None
         node_start = None
         for index in range(len(document)):
             command = document.command(index)
             if node_start is not None and command in _NODE_STATEMENTS:
                 continue
             if node_start is not None:
-                self._nodes.append(MaNode(document, node_start, index, self))
+                body = range(node_start + 1, index)
+                self._nodes.append(MaNode(document, node_start, body, self))
                 node_start = None
             if command == "createNode" or (
                 command == "select" and _has_flag(document, index, "-ne")
@@ -878,6 +1043,7 @@ class MaScene(SceneStorage):
                 self._relationships.append(index)
             elif command == "parent" and _has_flag(document, index, "-add"):
                 self._instances.append(index)
+                self._instance_anchors.append(self._nodes[-1] if self._nodes else None)
             elif command == "fileInfo":
                 self._file_info.append(index)
             elif command == "requires":
@@ -887,16 +1053,21 @@ class MaScene(SceneStorage):
             elif command == "applyMetadata":
                 self._metadata = index
         if node_start is not None:
-            self._nodes.append(MaNode(document, node_start, len(document), self))
+            body = range(node_start + 1, len(document))
+            self._nodes.append(MaNode(document, node_start, body, self))
 
-    def _parent_names(self) -> set[str]:
+    def _parent_names(self) -> Counter[str]:
         if self._parents is None:
-            self._parents = set()
+            self._parents = Counter()
             for node in self._nodes:
                 parent = node.parent_name
                 if parent is not None:
-                    self._parents.add(parent.rsplit("|", 1)[-1])
+                    self._parents[parent.rsplit("|", 1)[-1]] += 1
         return self._parents
+
+    def _count_parent(self, parent: str | None, change: int) -> None:
+        if self._parents is not None and parent is not None:
+            self._parents[parent.rsplit("|", 1)[-1]] += change
 
     @property
     def version(self) -> str:
@@ -919,6 +1090,28 @@ class MaScene(SceneStorage):
                 names[field] = short_unit_name(text)
         return Units(**names)
 
+    def set_file_info(self, key: str, value: str) -> None:
+        document = self._document
+        self.check_text(key, False)
+        self.check_text(value, False)
+        literal = document.encode(raw_literal(value))
+        for index in self._file_info:
+            if _raw(document, document.tokens(index)[1].text) == key:
+                document.replace_tokens(index, {2: literal})
+                return
+        if not self._file_info:
+            raise NotImplementedError("a first fileInfo entry")
+        words = f"fileInfo {document.encode(raw_literal(key))} {literal};"
+        added = document.insert_after(self._file_info[-1], document.newline + words)
+        self._file_info.append(added)
+
+    def remove_file_info(self, key: str) -> None:
+        document = self._document
+        for index in list(self._file_info):
+            if _raw(document, document.tokens(index)[1].text) == key:
+                document.remove(index)
+                self._file_info.remove(index)
+
     @property
     def file_info(self) -> dict[str, str]:
         info = {}
@@ -926,8 +1119,8 @@ class MaScene(SceneStorage):
             tokens = self._document.tokens(index)
             if len(tokens) < 3:
                 raise ValueError("fileInfo with no value")
-            info[self._document.read(tokens[1].text)] = self._document.read(
-                tokens[2].text
+            info[_raw(self._document, tokens[1].text)] = _raw(
+                self._document, tokens[2].text
             )
         return info
 
@@ -958,17 +1151,123 @@ class MaScene(SceneStorage):
     def nodes(self) -> list[NodeRecord]:
         return self._nodes
 
+    def _after_nodes(self) -> tuple[int, int]:
+        """Where the next node goes: the parsed statement it is added after,
+        the last of the last node the file creates, and its place in the
+        records. The statement is chosen once, so that added nodes stay in
+        the order they were added."""
+        for position in range(len(self._nodes) - 1, -1, -1):
+            if not self._nodes[position].is_default:
+                break
+        else:
+            raise NotImplementedError("a first node")
+        if self._node_anchor is None:
+            last = cast(MaNode, self._nodes[position])
+            self._node_anchor = last._index + len(last._body)
+        return self._node_anchor, position + 1
+
+    def add_node(
+        self,
+        node_type: str,
+        name: str,
+        parent: str | None,
+        uuid: str,
+        transform: bool,
+        shared: bool,
+    ) -> NodeRecord:
+        document = self._document
+        self.check_text(name, False)
+        words = ["createNode", _literal(document, node_type, quoted=False)]
+        if shared:
+            words.append("-s")
+        words += ["-n", _literal(document, name)]
+        if parent is not None:
+            self.check_text(parent, False)
+            words += ["-p", _literal(document, parent)]
+        anchor, position = self._after_nodes()
+        first = f"{document.newline}{' '.join(words)};"
+        index = document.append_after(anchor, first)
+        named = f'{document.newline}\trename -uid "{uuid}";'
+        record = MaNode(document, index, [document.append_after(anchor, named)], self)
+        self._nodes.insert(position, record)
+        self._count_parent(parent, 1)
+        return record
+
+    def remove_nodes(self, records: Collection[NodeRecord]) -> None:
+        for record in records:
+            assert isinstance(record, MaNode)  # a record of this storage
+            self._count_parent(record.parent_name, -1)
+            self._document.remove(record._index)
+            for index in record._statements():
+                self._document.remove(index)
+        remove_items(self._nodes, records)
+
+    def move_last(self, records: Sequence[NodeRecord]) -> None:
+        document = self._document
+        remove_items(self._nodes, records)
+        anchor, position = self._after_nodes()
+        for record in records:
+            assert isinstance(record, MaNode)  # a record of this storage
+            indices = document.order([record._index, *record._statements()])
+            texts = [document.statement(index) for index in indices]
+            for index in indices:
+                document.remove(index)
+            moved = [document.append_after(anchor, text) for text in texts]
+            record._index = moved[0]
+            record._body = moved[1:]
+            record._attributes = []
+            record._added = []
+            record._lock = None
+            record._tokens_cache = None
+        self._nodes[position:position] = records
+
     def references(self) -> list[ReferenceRecord]:
         return self._references
 
     def connections(self) -> list[ConnectionRecord]:
-        return [MaConnection(self._document, i) for i in self._connections]
+        if self._connection_records is None:
+            self._connection_records = [
+                MaConnection(self._document, i) for i in self._connections
+            ]
+        return self._connection_records
+
+    def add_connection(
+        self, source: str, destination: str, next_available: bool
+    ) -> ConnectionRecord:
+        document = self._document
+        self.check_text(source, False)
+        self.check_text(destination, False)
+        records = self.connections()
+        if not records:
+            raise NotImplementedError("a first connection")
+        words = f"connectAttr {_literal(document, source)} {_literal(document, destination)}"
+        if next_available:
+            words += " -na"
+        last = cast(MaConnection, records[-1])
+        index = document.insert_after(last._index, f"{document.newline}{words};")
+        record = MaConnection(document, index)
+        records.append(record)
+        return record
+
+    def remove_connections(self, records: Collection[ConnectionRecord]) -> None:
+        for record in records:
+            assert isinstance(record, MaConnection)  # a record of this storage
+            self._document.remove(record._index)
+        remove_items(self.connections(), records)
 
     def relationships(self) -> list[RelationshipRecord]:
         return [MaRelationship(self._document, i) for i in self._relationships]
 
+    def remove_relationship(self, record: RelationshipRecord) -> None:
+        assert isinstance(record, MaRelationship)  # a record of this storage
+        self._document.remove(record._index)
+        self._relationships.remove(record._index)
+
     def instances(self) -> list[InstanceRecord]:
         return [MaInstance(self._document, i) for i in self._instances]
+
+    def instance_anchors(self) -> list[NodeRecord | None]:
+        return list(self._instance_anchors)
 
     def metadata(self) -> str | None:
         if self._metadata is None:
@@ -1014,10 +1313,17 @@ class MaScene(SceneStorage):
             return new
 
         for index in self._file_info:
-            if len(document.tokens(index)) < 3:
+            tokens = document.tokens(index)
+            if len(tokens) < 3:
                 raise ValueError("fileInfo with no value")
-            swap(index, 1, replacer.text)
-            swap(index, 2, replacer.text)
+            # Keys and values are stored with their escapes, in both formats
+            for position in (1, 2):
+                old = _raw(document, tokens[position].text)
+                new = replacer.text(old)
+                if new != old:
+                    self.check_text(new, False)
+                    literal = document.encode(raw_literal(new))
+                    pending.setdefault(index, {})[position] = literal
         references = [r._index for r in cast(List[MaReference], self._references)]
         for index in references + self._top_references:
             tokens = document.tokens(index)
@@ -1058,9 +1364,9 @@ class MaScene(SceneStorage):
                     new_strings = replacer.edits(edits).strings()
                     for (slot, _), text in zip(slots, new_strings):
                         store(index, positions[slot], text)
-        for index in self._connections:
-            for position in MaConnection(document, index)._strings():
-                swap(index, position, replacer.plug)
+        for connection in cast(List[MaConnection], self.connections()):
+            for position in connection._strings():
+                swap(connection._index, position, replacer.plug)
         for index in self._relationships:
             tokens = document.tokens(index)
             if len(tokens) < 3:

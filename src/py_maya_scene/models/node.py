@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..attribute_paths import parse_path, path_name
+from ..dag_paths import below
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import added_attribute_specs, attribute_specs
 from .attribute import Attribute, attribute_path, full_path
@@ -12,14 +13,10 @@ from .rename import rename_node
 
 if TYPE_CHECKING:
     from ..attribute_paths import Component
+    from ..binary.scene_chunks import AddedAttribute
     from ..resolvers.attribute_specs import AttributeSpec
     from ..storage.base import AttributeRecord, NodeRecord
     from .scene import Scene
-
-
-def _below(path: str, shape: bool) -> str:
-    """`path` and the separator before its children, `->|` after a shape."""
-    return path + ("->|" if shape else "|")
 
 
 class Node:
@@ -29,7 +26,10 @@ class Node:
         self._record = _record
         self.scene = scene
         self._spec_cache: dict[str, AttributeSpec] | None = None
-        self._added_names: dict[str, str] = {}
+        # The attributes the file adds to the node, by short name, and their
+        # short names by long name, read with the specs
+        self._added_cache: dict[str, AddedAttribute] = {}
+        self._added_name_cache: dict[str, str] = {}
         self._paths_cache: dict[str, list[tuple[AttributeRecord, list[Component]]]]
         self._paths_cache = {}
         self._paths_read = False
@@ -96,6 +96,24 @@ class Node:
         return self.scene._find(parent_name)
 
     @property
+    def children(self) -> list[Node]:
+        """The nodes parented under this one, in file order. An instanced
+        node is a child of each of its parents."""
+        return self.scene._child_nodes(self)
+
+    @property
+    def locked(self) -> bool:
+        """Whether `lockNode` locked the node. Maya does not store the
+        lock of a default node, setting it raises `NotImplementedError`."""
+        return self._record.locked
+
+    @locked.setter
+    def locked(self, value: bool) -> None:
+        if bool(value) != self.locked:
+            self.scene._before_edit()
+            self._record.set_locked(bool(value))
+
+    @property
     def is_dag(self) -> bool:
         return self._record.is_dag
 
@@ -127,7 +145,7 @@ class Node:
                 break
             if parent_name.startswith("|"):
                 # An absolute path is the parent's path already
-                prefix = _below(parent_name, self.scene._names_shape(parent_name))
+                prefix = below(parent_name, self.scene._names_shape(parent_name))
                 break
             parent = self.scene._find(parent_name, primary=True)
             if parent is None:
@@ -135,7 +153,7 @@ class Node:
                 prefix = f"|{parent_name}|"
                 break
             if "|" in parent_name or id(parent) in cache:
-                prefix = _below(parent.path, parent._is_shape)
+                prefix = below(parent.path, parent._is_shape)
                 break
             if len(chain) > len(self.scene._nodes):
                 raise ValueError(f"the parents of {self.name} form a loop")
@@ -147,7 +165,7 @@ class Node:
                 path = prefix + node.name
             cache[id(node)] = path
             if node is not self:
-                prefix = _below(path, node._is_shape)
+                prefix = below(path, node._is_shape)
         return cache[id(self)]
 
     @property
@@ -181,10 +199,10 @@ class Node:
                     absolute = parent_name.startswith("|")
                     prefix = parent_name if absolute else f"|{parent_name}"
                     shape = absolute and self.scene._names_shape(parent_name)
-                    paths.append(_below(prefix, shape) + node.name)
+                    paths.append(below(prefix, shape) + node.name)
                 else:
                     for parent_path in cache[id(parent)]:
-                        paths.append(_below(parent_path, parent._is_shape) + node.name)
+                        paths.append(below(parent_path, parent._is_shape) + node.name)
             cache[id(node)] = paths or [node.path]
         return cache[id(self)]
 
@@ -232,6 +250,11 @@ class Node:
         self._paths_cache = {}
         self._paths_read = False
 
+    def _forget_attributes(self) -> None:
+        """Read the attributes again after one was added or removed."""
+        self._spec_cache = None
+        self._forget_records()
+
     def _specs(self) -> dict[str, AttributeSpec]:
         """Specs of the node's attributes by short name, added ones included."""
         if self._spec_cache is None:
@@ -239,8 +262,20 @@ class Node:
             specs = dict(attribute_specs(self.type, self.scene.version))
             specs.update(added_attribute_specs(added))
             self._spec_cache = specs
-            self._added_names = {a.long_name: a.short_name for a in added}
+            self._added_cache = {a.short_name: a for a in added}
+            self._added_name_cache = {a.long_name: a.short_name for a in added}
         return self._spec_cache
+
+    @property
+    def _added_names(self) -> dict[str, str]:
+        """Short names of the attributes the file adds, by long name."""
+        self._specs()
+        return self._added_name_cache
+
+    def _added(self, short_name: str) -> AddedAttribute | None:
+        """The `addAttr` record of an attribute the file adds to the node."""
+        self._specs()
+        return self._added_cache.get(short_name)
 
     def attr(self, name: str) -> Attribute:
         """The attribute named `name`, by short or long names with indices
@@ -251,7 +286,6 @@ class Node:
         records. Attributes of node types the schema misses go by their
         stored name only.
         """
-        self._specs()  # reads the added attribute names once
         return Attribute(self, short_attribute_name(self.type, name, self._added_names))
 
     def __repr__(self) -> str:

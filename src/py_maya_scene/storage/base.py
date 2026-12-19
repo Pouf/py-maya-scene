@@ -10,10 +10,22 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple, Union
+from itertools import filterfalse
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from ..binary.scene_chunks import (
     AddedAttribute,
+    Attr,
     DataValue,
     ReferenceEdit,
     ReferenceEdits,
@@ -35,17 +47,34 @@ class RecordFlags(NamedTuple):
     channel_box: bool | None
 
 
-_MAYA_FILE_TYPES = {".ma": "mayaAscii", ".mb": "mayaBinary"}
+MAYA_FILE_TYPES = {".ma": "mayaAscii", ".mb": "mayaBinary"}
 _DATA_TYPE = re.compile(r'-(?:dataType|dt) "([^"]*)"')
+
+
+def remove_items(items: list[Any], gone: Collection[Any]) -> None:
+    """Remove objects from a list in place, a few one by one, many in one
+    pass. Records, chunks and nodes compare by identity."""
+    if len(gone) > 16:
+        leaving = set(gone)
+        items[:] = filterfalse(leaving.__contains__, items)
+        return
+    for item in gone:
+        # Added and moved items sit at the end of the list
+        for position in range(len(items) - 1, max(len(items) - 64, 0) - 1, -1):
+            if items[position] is item:
+                del items[position]
+                break
+        else:
+            items.remove(item)
 
 
 def file_type_for(path: str, current: str) -> str:
     """The file type a reference to `path` needs: Maya's own types follow the
     extension; another translator's type is kept."""
-    if current not in _MAYA_FILE_TYPES.values():
+    if current not in MAYA_FILE_TYPES.values():
         return current
     extension = path[path.rfind(".") :].lower() if "." in path else ""
-    return _MAYA_FILE_TYPES.get(extension, current)
+    return MAYA_FILE_TYPES.get(extension, current)
 
 
 def data_type_names(requires: str) -> list[str]:
@@ -113,6 +142,11 @@ class AttributeRecord(ABC):
         """A matrix or array value (`xform` matrices as `Xform`), else None."""
 
     @abstractmethod
+    def components(self) -> list[str] | None:
+        """The components of a component list as `.ma` writes them
+        (`f[0:2]`), None for another value."""
+
+    @abstractmethod
     def mentions(self, text: str) -> bool:
         """Quick test: could the stored value contain `text`."""
 
@@ -126,6 +160,12 @@ class NodeRecord(ABC):
 
     @property
     @abstractmethod
+    def shared(self) -> bool:
+        """Whether Maya has the node in every scene and the file creates it
+        all the same (`createNode -shared`), as the startup cameras."""
+
+    @property
+    @abstractmethod
     def name(self) -> str: ...
 
     @abstractmethod
@@ -136,7 +176,7 @@ class NodeRecord(ABC):
     def parent_name(self) -> str | None: ...
 
     @abstractmethod
-    def set_parent_name(self, value: str) -> None: ...
+    def set_parent_name(self, value: str | None) -> None: ...
 
     @property
     @abstractmethod
@@ -158,6 +198,14 @@ class NodeRecord(ABC):
     @abstractmethod
     def is_transform(self) -> bool: ...
 
+    @property
+    @abstractmethod
+    def locked(self) -> bool:
+        """Whether the node is locked (`lockNode`)."""
+
+    @abstractmethod
+    def set_locked(self, value: bool) -> None: ...
+
     @abstractmethod
     def attributes(self) -> list[AttributeRecord]: ...
 
@@ -168,6 +216,18 @@ class NodeRecord(ABC):
     @abstractmethod
     def added_attributes(self) -> list[AddedAttribute]:
         """The attributes the file adds to the node with `addAttr`, in file order."""
+
+    @abstractmethod
+    def add_attribute(self, attr: Attr, words: Sequence[str]) -> None:
+        """Add an attribute to the node, after the others it was added.
+        `words` are the arguments of the `addAttr` statement that makes `attr`."""
+
+    @abstractmethod
+    def remove_attributes(self, long_names: Collection[str]) -> None:
+        """Remove the `addAttr` records of attributes the file added."""
+
+    @abstractmethod
+    def remove_record(self, record: AttributeRecord) -> None: ...
 
     @abstractmethod
     def add_record(
@@ -186,6 +246,91 @@ class NodeRecord(ABC):
         the attribute's kind of value. `flags` is the plug's whole flag state,
         `defaults` the attribute's.
         """
+
+
+class UnstoredNodeRecord(NodeRecord):
+    """A default node every Maya scene has, which the file does not name."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    @property
+    def is_default(self) -> bool:
+        return True
+
+    @property
+    def shared(self) -> bool:
+        return False
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def set_name(self, value: str) -> None:
+        raise ValueError(f"cannot rename the default node {self._name}")
+
+    @property
+    def parent_name(self) -> str | None:
+        return None
+
+    def set_parent_name(self, value: str | None) -> None:
+        raise ValueError(f"the default node {self._name} has no parent")
+
+    @property
+    def type_name(self) -> str:
+        return DEFAULT_NODES.get(self._name, "")
+
+    @property
+    def type_id(self) -> int | None:
+        return None
+
+    @property
+    def uuid(self) -> str | None:
+        return None
+
+    @property
+    def is_dag(self) -> bool:
+        return False
+
+    @property
+    def is_transform(self) -> bool:
+        return False
+
+    @property
+    def locked(self) -> bool:
+        return False
+
+    def set_locked(self, value: bool) -> None:
+        raise NotImplementedError("Maya does not store the lock of a default node")
+
+    def attributes(self) -> list[AttributeRecord]:
+        return []
+
+    def string_attributes(self) -> list[AttributeRecord]:
+        return []
+
+    def added_attributes(self) -> list[AddedAttribute]:
+        return []
+
+    def add_attribute(self, attr: Attr, words: Sequence[str]) -> None:
+        raise NotImplementedError(f"the file does not name {self.name}")
+
+    def remove_attributes(self, long_names: Collection[str]) -> None:
+        raise NotImplementedError(f"the file does not name {self.name}")
+
+    def remove_record(self, record: AttributeRecord) -> None:
+        raise NotImplementedError(f"the file does not name {self.name}")
+
+    def add_record(
+        self,
+        name: str,
+        kind: str,
+        kinds: Sequence[str | None],
+        value: Sequence[float] | str | None,
+        flags: RecordFlags,
+        defaults: RecordFlags,
+    ) -> AttributeRecord:
+        raise NotImplementedError(f"the file does not name {self._name}")
 
 
 class ReferenceRecord(ABC):
@@ -209,6 +354,12 @@ class ReferenceRecord(ABC):
     @property
     @abstractmethod
     def namespace(self) -> str: ...
+
+    @property
+    @abstractmethod
+    def prefixed(self) -> bool:
+        """Whether `namespace` is the renaming prefix of a reference made
+        with no namespace."""
 
     @property
     @abstractmethod
@@ -379,12 +530,39 @@ class SceneStorage(ABC):
     @abstractmethod
     def file_info(self) -> dict[str, str]: ...
 
+    @abstractmethod
+    def set_file_info(self, key: str, value: str) -> None:
+        """Store `value` for `key`, after the other entries when it is new."""
+
+    @abstractmethod
+    def remove_file_info(self, key: str) -> None: ...
+
     @property
     @abstractmethod
     def plugins(self) -> list[Plugin]: ...
 
     @abstractmethod
     def nodes(self) -> list[NodeRecord]: ...
+
+    @abstractmethod
+    def add_node(
+        self,
+        node_type: str,
+        name: str,
+        parent: str | None,
+        uuid: str,
+        transform: bool,
+        shared: bool,
+    ) -> NodeRecord:
+        """Add a node after the last node the file creates, a DAG node when
+        `parent` is a name or `transform` says so."""
+
+    @abstractmethod
+    def remove_nodes(self, records: Collection[NodeRecord]) -> None: ...
+
+    @abstractmethod
+    def move_last(self, records: Sequence[NodeRecord]) -> None:
+        """Put nodes after the last node the file creates, in the order given."""
 
     @abstractmethod
     def references(self) -> list[ReferenceRecord]:
@@ -394,10 +572,28 @@ class SceneStorage(ABC):
     def connections(self) -> list[ConnectionRecord]: ...
 
     @abstractmethod
+    def add_connection(
+        self, source: str, destination: str, next_available: bool
+    ) -> ConnectionRecord:
+        """Add a connection after the others, between plugs named as files
+        name them."""
+
+    @abstractmethod
+    def remove_connections(self, records: Collection[ConnectionRecord]) -> None: ...
+
+    @abstractmethod
     def relationships(self) -> list[RelationshipRecord]: ...
 
     @abstractmethod
+    def remove_relationship(self, record: RelationshipRecord) -> None: ...
+
+    @abstractmethod
     def instances(self) -> list[InstanceRecord]: ...
+
+    @abstractmethod
+    def instance_anchors(self) -> list[NodeRecord | None]:
+        """For each record of `instances()`, the node the file creates right
+        before it, None for one before every node."""
 
     @abstractmethod
     def metadata(self) -> str | None:

@@ -73,6 +73,12 @@ def scene_value(value: float, kind: str | None, size: float) -> float:
     return value * (1 / size)
 
 
+def round_half_away(number: float) -> int:
+    """`number` rounded as Maya rounds it to a whole number, a half away
+    from zero."""
+    return int(math.copysign(math.floor(abs(number) + 0.5), number))
+
+
 def frames_per_second(time_unit: str) -> float:
     """Frames per second of a time unit (`film`, `23.976fps`)."""
     if time_unit in _FPS:

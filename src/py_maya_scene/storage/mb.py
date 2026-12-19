@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import io
-from typing import Callable, List, Sequence, cast
+from typing import Callable, Collection, List, Sequence, cast
 
-from ..binary import Chunk, GroupChunk, read_mb, write_mb
+from ..binary import AnyChunk, Chunk, GroupChunk, read_mb, write_mb
 from ..binary.scene_chunks import (
     CHANNEL_BOX_BIT,
     COMPOUND_TAGS,
     CREA_DAG,
+    CREA_LOCKED,
+    CREA_NO_PARENT,
+    CREA_SHARED,
     CREA_TRANSFORM,
     KEYABLE_BIT,
     LOCKED_BIT,
+    RENAMING_PREFIX,
     AddedAttribute,
+    Attr,
     Crea,
     DataValue,
     ReferenceEdits,
     decode_added_attribute,
+    decode_attr,
+    decode_components,
     decode_connection,
     decode_crea,
     decode_data,
@@ -34,6 +41,7 @@ from ..binary.scene_chunks import (
     decode_string,
     decode_string_array,
     decode_text,
+    encode_attr,
     encode_connection,
     encode_crea,
     encode_file_info,
@@ -55,6 +63,7 @@ from ..binary.scene_chunks import (
     is_size_record,
     join_attribute,
     number_offset,
+    parse_uuid,
     split_attribute,
     trailer_offset,
     type_id_of,
@@ -62,6 +71,7 @@ from ..binary.scene_chunks import (
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
 from ..metadata import CODEPAGE
 from ..resolvers.attribute_specs import NUMBER_KINDS
+from ..resolvers.schema import TYPE_IDS
 from ..units import Units
 from .base import (
     AttributeRecord,
@@ -78,6 +88,7 @@ from .base import (
     SceneStorage,
     data_type_names,
     file_type_for,
+    remove_items,
 )
 
 # Root groups that are not nodes; PING holds the extra parents of instancing
@@ -174,6 +185,12 @@ class MbAttribute(AttributeRecord):
         _, _, raw = split_attribute(self._chunk.data)
         return decode_data(self._chunk.tag, raw)
 
+    def components(self) -> list[str] | None:
+        if self._chunk.tag != b"CMP#":
+            return None
+        _, _, raw = split_attribute(self._chunk.data)
+        return decode_components(raw)
+
     def mentions(self, text: str) -> bool:
         return encode_text(text) in self._chunk.data
 
@@ -204,6 +221,10 @@ class MbNode(NodeRecord):
         return self._group.form_type == b"SLCT"
 
     @property
+    def shared(self) -> bool:
+        return not self.is_default and bool(self._crea().flags & CREA_SHARED)
+
+    @property
     def name(self) -> str:
         if self.is_default:
             # Stored with the root namespace prefix (`:time1`)
@@ -217,8 +238,12 @@ class MbNode(NodeRecord):
     def parent_name(self) -> str | None:
         return None if self.is_default else self._crea().parent
 
-    def set_parent_name(self, value: str) -> None:
-        self._store_crea(self._crea()._replace(parent=value))
+    def set_parent_name(self, value: str | None) -> None:
+        crea = self._crea()
+        flags = crea.flags & ~CREA_NO_PARENT
+        if value is None:
+            flags |= CREA_NO_PARENT
+        self._store_crea(crea._replace(parent=value, flags=flags))
 
     @property
     def type_id(self) -> int | None:
@@ -244,6 +269,17 @@ class MbNode(NodeRecord):
     def is_transform(self) -> bool:
         return not self.is_default and bool(self._crea().flags & CREA_TRANSFORM)
 
+    @property
+    def locked(self) -> bool:
+        return not self.is_default and bool(self._crea().flags & CREA_LOCKED)
+
+    def set_locked(self, value: bool) -> None:
+        if self.is_default:
+            raise NotImplementedError("Maya does not store the lock of a default node")
+        crea = self._crea()
+        flags = crea.flags | CREA_LOCKED if value else crea.flags & ~CREA_LOCKED
+        self._store_crea(crea._replace(flags=flags))
+
     def attributes(self) -> list[AttributeRecord]:
         return [
             MbAttribute(chunk)
@@ -265,6 +301,27 @@ class MbNode(NodeRecord):
             for chunk in self._group.chunks[1:]
             if isinstance(chunk, Chunk) and chunk.tag == b"ATTR"
         ]
+
+    def add_attribute(self, attr: Attr, words: Sequence[str]) -> None:
+        chunks = self._group.chunks
+        # After the node's other `ATTR` chunks, which come before its values
+        position = 1
+        for index, chunk in enumerate(chunks):
+            if isinstance(chunk, Chunk) and chunk.tag == b"ATTR":
+                position = index + 1
+        chunks.insert(position, Chunk(b"ATTR", encode_attr(attr)))
+
+    def remove_attributes(self, long_names: Collection[str]) -> None:
+        kept = []
+        for chunk in self._group.chunks:
+            added = isinstance(chunk, Chunk) and chunk.tag == b"ATTR"
+            if not added or decode_attr(chunk.data).long_name not in long_names:
+                kept.append(chunk)
+        self._group.chunks = kept
+
+    def remove_record(self, record: AttributeRecord) -> None:
+        assert isinstance(record, MbAttribute)  # a record of this storage
+        self._group.chunks = [c for c in self._group.chunks if c is not record._chunk]
 
     def add_record(
         self,
@@ -327,6 +384,10 @@ class MbReference(ReferenceRecord):
     @property
     def namespace(self) -> str:
         return decode_reference_chunk(self._chunk.data, True).namespace
+
+    @property
+    def prefixed(self) -> bool:
+        return decode_reference_chunk(self._chunk.data, True).flag == RENAMING_PREFIX
 
     @property
     def node(self) -> str:
@@ -439,22 +500,33 @@ class MbScene(SceneStorage):
             MbReference(_only_chunk(g), self) for g in groups if g.form_type == b"FRDI"
         ]
         self._nodes: list[NodeRecord] = [MbNode(g, self) for g in node_groups]
-        self._instances = [
-            c
-            for g in groups
-            if g.form_type == b"PING"
-            for c in g.chunks
-            if isinstance(c, Chunk) and c.tag == b"PRNT"
-        ]
+        self._instances: list[Chunk] = []
+        self._instance_anchors: list[NodeRecord | None] = []
+        by_group = {id(cast(MbNode, record)._group): record for record in self._nodes}
+        last: NodeRecord | None = None
+        for group in groups:
+            if id(group) in by_group:
+                last = by_group[id(group)]
+            elif group.form_type == b"PING":
+                for chunk in group.chunks:
+                    if isinstance(chunk, Chunk) and chunk.tag == b"PRNT":
+                        self._instances.append(chunk)
+                        self._instance_anchors.append(last)
+        # The `CONN` groups, which hold the connections and relationships
+        self._link_groups: list[GroupChunk] = []
+        for group in groups:
+            if group.form_type == b"CONS":
+                for conn in group.chunks:
+                    if isinstance(conn, GroupChunk):
+                        self._link_groups.append(conn)
         self._links = [
             chunk
-            for g in groups
-            if g.form_type == b"CONS"
-            for conn in g.chunks
-            if isinstance(conn, GroupChunk)
+            for conn in self._link_groups
             for chunk in conn.chunks
             if isinstance(chunk, Chunk)
         ]
+        self._connection_records: list[ConnectionRecord] | None = None
+        self._relationship_records: list[RelationshipRecord] | None = None
         self._plugin_types: dict[int, str] = {}
         for chunk in self._header_chunks(b"PLUG"):
             self._plugin_types.update(decode_plugin(chunk.data).node_types)
@@ -488,6 +560,25 @@ class MbScene(SceneStorage):
     def file_info(self) -> dict[str, str]:
         return dict(decode_file_info(c.data) for c in self._header_chunks(b"FINF"))
 
+    def set_file_info(self, key: str, value: str) -> None:
+        self.check_text(key, False)
+        self.check_text(value, False)
+        chunks = self._header_chunks(b"FINF")
+        for chunk in chunks:
+            if decode_file_info(chunk.data)[0] == key:
+                chunk.data = encode_file_info(key, value)
+                return
+        if not chunks:
+            raise NotImplementedError("a first fileInfo entry")
+        position = self._header.chunks.index(chunks[-1]) + 1
+        added = Chunk(b"FINF", encode_file_info(key, value))
+        self._header.chunks.insert(position, added)
+
+    def remove_file_info(self, key: str) -> None:
+        for chunk in self._header_chunks(b"FINF"):
+            if decode_file_info(chunk.data)[0] == key:
+                self._header.chunks.remove(chunk)
+
     @property
     def plugins(self) -> list[Plugin]:
         plugins = []
@@ -507,17 +598,141 @@ class MbScene(SceneStorage):
     def nodes(self) -> list[NodeRecord]:
         return self._nodes
 
+    def _after_nodes(self) -> tuple[int, int]:
+        """Where the next node goes, in the root and in the records: after
+        the last node the file creates."""
+        chunks = self._root.chunks
+        for position in range(len(chunks) - 1, -1, -1):
+            chunk = chunks[position]
+            if not isinstance(chunk, GroupChunk) or not chunk.chunks:
+                continue
+            first = chunk.chunks[0]
+            if isinstance(first, Chunk) and first.tag == b"CREA":
+                break
+        else:
+            raise NotImplementedError("a first node")
+        for record in range(len(self._nodes) - 1, -1, -1):
+            if not self._nodes[record].is_default:
+                break
+        return position + 1, record + 1
+
+    def _count_nodes(self, change: int) -> None:
+        """Keep the trailer's count of the nodes the file creates."""
+        chunk = self._trailer_chunk(b"OBJN")
+        chunk.data = encode_text(str(int(decode_text(chunk.data)) + change))
+
+    def add_node(
+        self,
+        node_type: str,
+        name: str,
+        parent: str | None,
+        uuid: str,
+        transform: bool,
+        shared: bool,
+    ) -> NodeRecord:
+        self.check_text(name, False)
+        type_id = TYPE_IDS.get(node_type)
+        if type_id is None:
+            raise NotImplementedError(f"node type {node_type}")
+        flags = CREA_SHARED if shared else 0
+        if parent is None:
+            flags |= CREA_NO_PARENT
+        if parent is not None or transform:
+            flags |= CREA_DAG
+        if transform:
+            flags |= CREA_TRANSFORM
+        crea = Crea(flags, name, parent, parse_uuid(uuid))
+        first: list[AnyChunk] = [Chunk(b"CREA", encode_crea(crea))]
+        group = GroupChunk(b"FOR8", type_id.to_bytes(4, "big"), first)
+        position, at = self._after_nodes()
+        self._root.chunks.insert(position, group)
+        record = MbNode(group, self)
+        self._nodes.insert(at, record)
+        self._count_nodes(1)
+        return record
+
+    def remove_nodes(self, records: Collection[NodeRecord]) -> None:
+        groups = []
+        for record in records:
+            assert isinstance(record, MbNode)  # a record of this storage
+            groups.append(record._group)
+        remove_items(self._root.chunks, groups)
+        remove_items(self._nodes, records)
+        self._count_nodes(-len(records))
+
+    def move_last(self, records: Sequence[NodeRecord]) -> None:
+        groups: list[AnyChunk] = []
+        for record in records:
+            assert isinstance(record, MbNode)  # a record of this storage
+            groups.append(record._group)
+        remove_items(self._root.chunks, groups)
+        remove_items(self._nodes, records)
+        position, at = self._after_nodes()
+        self._root.chunks[position:position] = groups
+        self._nodes[at:at] = records
+
     def references(self) -> list[ReferenceRecord]:
         return self._references
 
     def connections(self) -> list[ConnectionRecord]:
-        return [MbConnection(c) for c in self._links if c.tag == b"CWFL"]
+        if self._connection_records is None:
+            self._connection_records = [
+                MbConnection(c) for c in self._links if c.tag == b"CWFL"
+            ]
+        return self._connection_records
+
+    def add_connection(
+        self, source: str, destination: str, next_available: bool
+    ) -> ConnectionRecord:
+        self.check_text(source, False)
+        self.check_text(destination, False)
+        groups = self._link_groups
+        if not groups:
+            raise NotImplementedError("a first connection")
+        data = encode_connection(int(next_available), source, destination)
+        chunk = Chunk(b"CWFL", data)
+        records = self.connections()
+        groups[-1].chunks.append(chunk)
+        self._links.append(chunk)
+        record = MbConnection(chunk)
+        records.append(record)
+        return record
+
+    def _unlink(self, chunks: list[Chunk]) -> None:
+        """Remove connection or relationship chunks from their groups."""
+        if len(self._link_groups) == 1:
+            remove_items(self._link_groups[0].chunks, chunks)
+        else:
+            leaving = set(chunks)
+            for group in self._link_groups:
+                group.chunks = [c for c in group.chunks if c not in leaving]
+        remove_items(self._links, chunks)
+
+    def remove_connections(self, records: Collection[ConnectionRecord]) -> None:
+        chunks = []
+        for record in records:
+            assert isinstance(record, MbConnection)  # a record of this storage
+            chunks.append(record._chunk)
+        self._unlink(chunks)
+        remove_items(self.connections(), records)
 
     def relationships(self) -> list[RelationshipRecord]:
-        return [MbRelationship(c) for c in self._links if c.tag == b"RELA"]
+        if self._relationship_records is None:
+            self._relationship_records = [
+                MbRelationship(c) for c in self._links if c.tag == b"RELA"
+            ]
+        return self._relationship_records
+
+    def remove_relationship(self, record: RelationshipRecord) -> None:
+        assert isinstance(record, MbRelationship)  # a record of this storage
+        self._unlink([record._chunk])
+        remove_items(self.relationships(), [record])
 
     def instances(self) -> list[InstanceRecord]:
         return [MbInstance(chunk) for chunk in self._instances]
+
+    def instance_anchors(self) -> list[NodeRecord | None]:
+        return list(self._instance_anchors)
 
     def metadata(self) -> str | None:
         try:

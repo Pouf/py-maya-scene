@@ -124,7 +124,7 @@ class _Builder:
                 groups.append(self.node(node))
                 if not node.is_default:
                     created += 1
-                index = node._end
+                index += 1 + len(node._body)
                 continue
             tokens = document.tokens(index)
             if command == "file":

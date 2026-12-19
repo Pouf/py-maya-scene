@@ -610,8 +610,8 @@ own type first. `aTIM` has two blocks, every other code one.
 | `aTYP` | `-dt`. The block is the value tag, `STR `, `STR#`, `MATR`, `DBL#`, `I32#`, `I64#` (`Int64Array`), `MAT#` (`matrixArray`), `PNT#`, `VEC#`, `RRGB`, `SRGB`, `MESH`, `NRBC`, `CMP#` or `ATAL` | 1 | The value tag |
 
 Then come `long\0short\0` and, in this order, the fields the flags announce.
-The nice name, the enum names of an `aENM` such as `world:local:far=5`, the
-parent name, a u32 (0 so far), the minimum and maximum, the soft minimum and
+The nice name, the parent name, the enum names of an `aENM` such as
+`world:local:far=5`, a u32 (0 so far), the minimum and maximum, the soft minimum and
 maximum, the categories as a u32 count and the names, and `DBLE` with the
 default value, all numbers as doubles. These numbers are in internal units
 in both formats, so `-dv 3` on a `doubleLinear` in a scene in metres is
@@ -761,8 +761,11 @@ file has no reference).
   type string of `.mb` `FRDI`/`FREF`.
 - `dataReferenceEdits`: the owner, then every group of both sections in one
   list (`"node" count` and the edits), with no section counts. The first
-  section ends with the owner's own group (all fixtures and production
-  files). Edit arguments are MEL inside a MEL string, so escaped twice. Maya
+  section names every reference node of the hierarchy once, so the second
+  starts with the first node named again. With no node named twice the
+  first section ends with the owner's own group. The owner is not always
+  last in the first section (fixture `refs_nested`). Edit arguments are MEL
+  inside a MEL string, so escaped twice. Maya
   2018 to 2022 write the node of an addAttr edit as a bare word
   (`1 |grp|ns:node "note" "note" ...`), Maya 2024 and 2025 quote it.
 - Long string literals are split into MEL concatenations across lines:
@@ -808,6 +811,456 @@ the held value `h` of a `mute` node, hold a double in internal units in both
 formats. A muted rotate of 45 degrees holds 0.785 in `.ma` too.
 `nodeGraphEditorInfo` keeps its view rectangles as one record per child in
 `.mb` (`tgi[0].xl`, `tgi[0].yl`) and as one `double2` in `.ma`.
+
+## What Maya adds to a file
+
+A scene Maya has opened holds more than its file. `Scene.cmds` adds what
+follows to answer like Maya.
+
+- **Default nodes.** Every scene has 35 nodes Maya creates itself, 36 in
+  Maya 2022 to 2025 with `standardSurface1` after `lambert1` (measured on
+  Maya 2019, 2022, 2024 and 2025). `ls` lists them first, in a fixed order
+  (`time1`, `sequenceManager1`, `hardwareRenderingGlobals`...), then the nodes
+  of the file in file order. A file names a default node only where it sets
+  one of its attributes (`select -ne`, `SLCT`).
+- **Their connections** are not stored. Maya 2019 makes 15 (`lambert1.outColor`
+  to the two initial shading groups, each shader to `defaultShaderList1`...).
+  Maya 2022 adds `standardSurface1.message` to `defaultShaderList1.shaders[1]`,
+  and in Maya 2024 and 2025 `standardSurface1.outColor` replaces
+  `lambert1.outColor` as the surface shader of `initialShadingGroup` and
+  `initialParticleSE`.
+- **Light links** are `relationship` statements (`RELA`), which Maya holds as
+  connections to the light linker: the object's `message` to
+  `link[n].object` and the light's to `link[n].light`, or to
+  `shadowLink[n].shadowObject` and `shadowLight`, `n` being the first free
+  element.
+- **`connectAttr -nextAvailable`** takes the first free element of its
+  destination. On `defaultShaderList1.shaders` it does not: Maya 2025 took
+  element 5 with 3 and 4 free, then element 4 in a later file of the same
+  session.
+- **Plugins.** A plugin a file requires adds its own default nodes when it
+  loads (Arnold's `defaultArnoldRenderOptions`, `defaultArnoldFilter`,
+  `defaultArnoldDriver` and `defaultArnoldDisplayDriver`), and stays loaded
+  for the files opened after it in the session.
+- **Hidden nodes.** `ls` with a wildcard finds nodes a plain `ls` leaves out
+  (`partitionFilter`, `DefaultAllLightsFilter1`, `selectionListOperator1`...).
+
+### How commands name and order nodes
+
+Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
+
+- A command names a node by the shortest end of its path that no other node
+  shares (`a|b|leaf`), by the whole path when every end is shared (`|cube`
+  next to `|grp|cube`). A node under a shape goes by the shape, then by its
+  own name when no other node has it (`soloShape->soloCurveShape`), else by
+  its whole path under the shape (`a|planeShape->|curve1`).
+- `listRelatives` gives bare names unless `-path` or `-fullPath` is set, even
+  when several nodes share them.
+- `ls` with a name, a pattern or a type lists by name, the newest first among
+  the nodes of one name. A pattern of several levels (`*|*Shape`) sorts by
+  the names of each level, and several types come type after type. A
+  wildcard stays within one name, it crosses neither `|` nor a namespace.
+- `ls -dagObjects` goes down the hierarchy in file order and stops at shapes.
+  It names an instanced node by its first path, whichever parent led to it.
+  `listRelatives -allDescendents` lists the deepest first, and goes under a
+  shape only when the shape itself is asked.
+- `listConnections` names a shape by its transform unless `-shapes` or
+  `-plugs` is set. A node answers for all its plugs and a multi for its
+  elements, but a compound not for its children.
+- An attribute with one element per instance (`instObjGroups`, `worldMatrix`)
+  is written without index in files. The path that names the node tells the
+  element, and `connectionInfo` answers with the first path and the index
+  (`hero|heroShape.instObjGroups[1]`).
+- A missing node raises `ValueError` ("No object matches name") in most
+  commands, `RuntimeError` in `nodeType`. `ls` gives an empty list and
+  `objExists` false. A name Maya cannot read, with a space or a digit
+  first, raises `TypeError` ("Object x is invalid") in most commands, a
+  syntax error `RuntimeError` in `ls`, "Invalid object name" in `setAttr`
+  and "cannot be found" in `connectAttr`, and `ValueError` ("Invalid path")
+  in `delete` and `parent` in Maya 2022, while `objExists` gives false. A
+  node found by a name several nodes share comes first once renamed. Of
+  the nodes a plug name shares, Maya takes the one that has the
+  attribute, `getAttr` gives the value of each when several do, and a
+  pattern in `listConnections` stands for each node it matches. A file
+  read again lists an instance among the children of its parent where
+  the file adds it, right after the node before it.
+- A lambert inherits `shadingDependNode` in Maya 2019 and 2022 and
+  `paintableShadingDependNode` in Maya 2024 and 2025. `standardSurface`,
+  `blendShape` and `polyRetopo` changed parent between versions too.
+
+### What commands answer about attributes
+
+- `listAttr` lists the attributes of the parent types first, each type in
+  the order its class declares them. The class of a type lists late
+  additions to a parent type last (`hiddenInOutliner` on a transform), so
+  the order of a node is the chain of each type's own attributes
+  (`scripts/mayapy/dump_type_details.py`).
+- An attribute of the elements of a multi goes by the multis it is in
+  (`uvSet.uvSetPoints.uvSetPointsU`), a child of a plain compound by its own
+  name (`boundingBoxMinX`).
+- A plugin can add attributes to Maya's own node types. Arnold adds some to
+  21 types in Maya 2022 (`aiUserOptions` on cameras). They exist once the
+  plugin is loaded, so a file that does not require it has none.
+- Two attributes of one type may share a long name. With Arnold loaded a
+  mesh has `colors.colorR` (`clrr`) and Arnold's `color.colorR` (`scr`).
+  Short names stay unique.
+- `attributeQuery -keyable` and `-channelBox` give the state the attribute
+  is declared with, `getAttr -keyable` and `listAttr -keyable` the state of
+  the plug. The hard limits of an enum are its first and last fields.
+  `-listDefault` is in the scene's units.
+- `getAttr` on a connected plug gives the value of the plug that drives
+  it, child by child when a parent is connected. Maya puts a
+  `unitConversion` node between two plugs of different units, which gets
+  the source in centimetres or radians and multiplies it by its
+  `conversionFactor`. A message attribute has no value ("Message attributes
+  have no data values").
+- `time1.outTime` holds the time the file was saved at, which Maya opens
+  it at. An animation curve over time with no connected input gives the
+  value of the key at that time, of its first key before it and of its last
+  key after it when `preInfinity` and `postInfinity` are 0, constant.
+- The layer managers store the id of every layer but 0
+  (`setAttr -s 4 ".dli[1:3]" 1 2 3`), so an element of `displayLayerId` or
+  `renderLayerId` the file does not set holds 0.
+- The outputs of shaders are computed outside a render too. The `outColor`
+  of a `lambert` with an incandescence gives it, a `standardSurface` its
+  emission. A `groupId` gets its `groupId` when the file loads (104 in one
+  session, 101 in another), no file holds it.
+- A matrix attribute (`addAttr -at matrix`) with no stored value gives the
+  identity, matrix data (`-dt matrix`) gives nothing.
+- `getAttr -asString` gives the name of an enum value. Enum names are
+  stored as `addAttr -enumName` takes them (`low:mid=5:high`), and
+  `attributeQuery -listEnum` gives that text.
+- `attributeQuery -minimum`, `-maximum`, `-softMin`, `-softMax` answer in
+  the scene's units. `addAttr -min 0.5` on a `doubleLinear` is read in
+  centimetres whatever the unit, so a scene in metres answers `0.005`. A
+  compound has a limit when every child has it, and gives the one of each
+  child (`[0.0, 0.0]` and `[1.0, 1.0]` for two booleans).
+- `attributeQuery` in Maya 2025 takes a name with its parents when each is
+  the parent of the next (`lightDataArray.lightDirection`). It does not
+  know the name `listAttr` gives an attribute two levels under a multi
+  (`lightDataArray.lightDirectionX`). Maya 2022 takes no name with a parent.
+- `getAttr -settable` is false for a locked plug and for a connected one,
+  and stays true when an animation curve drives the plug.
+- `getAttr` gives the numbers of a compound as one tuple in a list
+  (`[(1.0, 2.0, 3.0)]`), and raises `ValueError` for an attribute of the
+  elements of a multi with no element named (`uvSet.uvSetName`). A compound
+  with a type of its own (`double3`, `long2`) keeps whole numbers whole.
+  Any other compound gives one number per child, the value of a number,
+  0 for a message and for a multi. They come as whole numbers when every
+  child holds one (`long`, `short`, `byte`, `char`, `enum`), as booleans
+  when every child is one, as decimals otherwise. A child that is a
+  string, a matrix, an array or another compound raises `RuntimeError`
+  ("The attribute is compound with mixed type elements.").
+- A multi named with no index gives one decimal per element it has, those
+  the file sets or connects (`[(1.0, 2.0)]`, `[()]` with none). Elements
+  that are not numbers raise the same error. A multi of messages raises the
+  message error. Nodes that keep their elements answer their own way, an
+  animation curve gives `[()]` for `keyTimeValue` whatever its keys.
+- `getAttr` gives `None` for the data it cannot show, meshes, curves,
+  surfaces, lattices, `Int64Array` and `matrixArray`, with a value or not
+  and connected or not. `floatArray` data is shown. A component list comes
+  as the strings `.ma` writes (`['f[0:2]']`), an empty list for the
+  `objectGrpCompList` of an object group with no components, and `None`
+  for other component lists with no value.
+- A plug that takes any data (`choice.input`, the `dagSetMembers` of a
+  set, the placeholders of a reference, generic attributes) shows what the
+  plug driving it gives. Numbers come as decimals in centimetres, radians
+  and seconds whatever the scene's units, the numbers of a compound as one
+  tuple of decimals, strings and arrays as they are, a mesh or a message
+  as `None`. The time of a compound stays in the scene's unit, and its
+  message counts for 0. A compound with a child that is neither raises
+  the mixed type error, so the `instObjGroups` of a member of a set does.
+  With nothing connected the plug gives the number the file stores, or
+  `None`.
+- The plug of a member of a set gives `None` until Maya has read the
+  `instObjGroups` of the member, and raises once it has.
+  `scripts/mayapy/dump_commands.py` reads them all first.
+- The placeholder of a reference that is not loaded holds 0, and a
+  compound it drives shows 0 for each child (`scale` gives
+  `[(0.0, 0.0, 0.0)]`).
+- `getAttr -type` names a multi with no element `TdataCompound`, a multi of
+  messages `message`.
+- A multi with one element per instance of the node (`worldMatrix`,
+  `instObjGroups`) is named with no index, the path of the node tells the
+  element (`blockShape.instObjGroups.objectGroups[0]`). Node classes flag
+  such multis, but for `instObjGroups`.
+- `listConnections` on a multi with no index answers for its elements and
+  for what is under them, on an element for the element alone.
+- `ls -materials` lists the nodes connected to `defaultShaderList1.shaders`
+  and `ls -textures` those connected to `defaultTextureList1.textures`,
+  whatever their types. `shadingNode` makes these connections and
+  `createNode` does not, so a `lambert` made with `createNode` is no
+  material for `ls`, and a `multiplyDivide` connected to the shader list is
+  one. `ls -readOnly` lists nothing while references are not loaded.
+
+### What edit commands do
+
+Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
+
+- `setAttr` takes numbers in the scene's units, one per child for a
+  compound of numbers. It reads no more values than it needs and ignores
+  the rest, raises `RuntimeError` when one is missing ("Error reading data
+  element number 3"), and does not take a list for a compound of numbers.
+  `-type "double3"` and the like change nothing.
+- A whole number takes a decimal rounded to the nearest, a half away from
+  zero (2.5 gives 3, -2.5 gives -3). A boolean takes what rounds to 0 or 1.
+- A number past a limit raises `RuntimeError` ("Cannot set the attribute
+  'x' past its maximum value of 5."), unless `-clamp` is given. The limits
+  of an enum are its first and last fields, and a number between two
+  fields is taken.
+- A locked plug, a plug under a locked one and a connected plug raise
+  `RuntimeError` ("The attribute 'x' is locked or connected and cannot be
+  modified."). A plug an animation curve drives takes the value. Maya saves
+  it with `setAttr -av` and shows it until it reads the curve again.
+- A multi with no index raises ("is a multi. Its values must be set
+  individually."), and an element the file does not hold yet is added.
+- Text needs `-type "string"`, else "'x' is not a simple numeric attribute.
+  Its values must be set with a -type flag.". A string array takes a count
+  then the strings, not a list.
+- A value comes before the flags of the same call, so `setAttr x 5 -lock
+  on` sets then locks, and `setAttr x 5 -lock off` on a locked plug fails.
+  `-keyable on -channelBox on` shows the plug in the channel box, not
+  keyable. Flags on a compound do not reach its children, but for a lock.
+- `getAttr -settable` is also false for a plug with a locked child and for
+  an element of a locked multi, whose own `-lock` stays false.
+- A locked node (`lockNode`) still takes values and `-keyable`. It refuses
+  `setAttr -lock` ("is from a locked node, so it cannot be locked") and
+  `rename` ("Cannot rename a locked node."). So in a `.ma` the `lockNode`
+  statement comes after the `setAttr` statements of its node.
+- Maya saves the lock of a multi in `.mb`, not in `.ma`, and reads it from
+  both. It does not save the lock of a default node, nor a value set on an
+  attribute that is not writable.
+- `rename` returns the new name as Maya names nodes. A name a sibling has,
+  or any node that is not in the hierarchy, gets the next free number at
+  its end (`grpB` gives `grpB1`), while a name used under another parent is
+  kept. A namespace the scene lacks is dropped, characters names cannot
+  have become `_`, digits at the start go, and a name left empty raises
+  "New name has no legal characters.". The nodes Maya makes in every
+  scene, its default nodes, the startup cameras, `lightLinker1` and the
+  layer managers with their default layers, raise "Cannot rename a read
+  only node." and stay when deleted. A node made with `createNode -shared`
+  renames and deletes like any other, also once the file is read again.
+  `createNode -shared` makes nothing for a name a node has, whatever its
+  type, but a node of the DAG numbers a name only nodes outside the DAG
+  have, `createNode transform -s -n lambert1` makes `lambert2`.
+- `connectAttr` returns what Maya prints, the nodes by their own names
+  and the attributes down from their top parent with no index ("Connected
+  source1.translate.translateY to compounds.numbers."). `disconnectAttr`
+  does too ("Disconnect ... from ...").
+- A destination takes one connection. A second one raises `RuntimeError`
+  ("'x' already has an incoming connection from 'y'."), unless `-force`
+  replaces the first. A parent and its child each take their own. The
+  same connection again raises "Maya command error", and nothing with
+  `-force`. A locked destination raises "is locked and cannot be
+  connected.".
+- Numbers of any kind connect, and compounds with as many numbers. Maya
+  puts a `unitConversion` node between a length, an angle and a plain
+  number that do not count alike, so not between a length and a plain
+  number in a scene in centimetres, and a `timeToUnitConversion` node
+  after a time. A number does not connect to a compound nor a string to
+  a number ("Data types of source and destination are not compatible."),
+  but a compound connects to one number, a message to a number, and a
+  number to a message the destination can write. A number into a whole
+  number rounds a half away from zero, 0.5 gives 1. `-lock` with
+  `-nextAvailable` locks nothing. A set counts as members
+  the object groups connected to it, a `.message` connected there is no
+  member.
+- A source must be readable and a destination writable ("The attribute
+  'x' cannot be connected to 'y'."). A plug under the elements of a multi
+  named with no element is not found ("The destination attribute 'x'
+  cannot be found."). A multi with no index is refused
+  ("Incompatible multi-attribute parent levels."), unless `-nextAvailable`
+  is given and its indices do not matter (`dagSetMembers`), where the
+  connection takes its first free element. Attribute classes tell that
+  (`indexMatters`), `addAttr -indexMatters false` for added ones.
+- `disconnectAttr` raises "There is no connection from 'x' to 'y' to
+  disconnect" for plugs that are not connected, a child of a connected
+  parent included, and "is locked and cannot be disconnected." for a
+  locked destination. Given the ends of a connection that goes through a
+  `unitConversion` node, it removes both connections and the node. The
+  layer managers keep their default layers, disconnecting them answers
+  "Can not disconnect." and changes nothing. `setAttr` on `defaultLayer`
+  raises "Maya command error".
+- Maya stores a connection from an instanced node by the path of the
+  instance, with no index on `worldMatrix` or `instObjGroups`
+  (`connectAttr "|copies|heroInstance|heroShape.wm" ...`).
+- A disconnected plug keeps the value its source gave. Attribute classes
+  say otherwise for some (`disconnectBehavior`): the element of
+  `dagSetMembers` and of `choice.input` goes, others go back to their
+  default.
+- `connectionInfo -sourceFromDestination` gives the source of the parent
+  for a child of a connected compound, and nothing for a multi named with
+  no index.
+- `addAttr` makes a `double` when no type is given, and gives the long
+  name for the short one or the reverse when one is missing. It raises
+  `RuntimeError` for a name with other characters than letters, digits and
+  `_` or with a digit first ("Long name 'x' contains invalid characters."),
+  for a name the node has, long or short ("Found no valid items to add the
+  attribute to."), for a type Maya lacks and for a locked node, and
+  `ValueError` for a missing node.
+- Maya gives some attributes more than was asked. A `bool` gets the limits
+  0 and 1, a `byte` and a `char` 0 and 255, an enum its first and last
+  fields, or 1000 and -1 with no names. A message is not storable, a multi
+  with `-indexMatters false` not readable, and every writable attribute is
+  cached internally (`-ci true`). The default and the limits are read in
+  centimetres, radians and seconds whatever the scene's units, and the
+  default of a time is dropped.
+- `addAttr` takes limits given the wrong way round the other way, `-min 5
+  -max 2` gives 2 and 5, and keeps soft limits as given. A default out of
+  the limits gives way to zero, and zero out of them to the minimum, or to
+  the maximum when there is none, so `-min 1` alone gives a default of 1,
+  `-min 0 -max 1 -dv 3` and `-min -1 -max 6 -dv -8` a default of 0, and
+  `-min -4 -max -1` a default of -4. Measured in Maya 2022 and 2025.
+- An enum with no names is written `-min 1000 -max -1`, and its default
+  stays 0. Maya 2022 and 2025 read that statement back as -1 and 1000,
+  while the `.mb` of the same scene keeps 1000 and -1. The commands
+  answer what the file says in both formats.
+- A compound is made once all its children are added. Until then neither
+  the compound nor its children exist, and a file saved meanwhile has
+  none. A child past the count raises "Too many children on this
+  compound.".
+- Given several nodes, `addAttr` leaves out the locked ones and those
+  that have the name, and raises only when no node is left. A node named
+  twice gets the attribute twice in Maya 2022, while Maya 2025 raises
+  "Maya command error" and adds nothing. The commands do as Maya 2025.
+- Maya writes the flags of an `addAttr` statement in this order: `-r`, `-w`,
+  `-s`, `-dcb`, `-is`, `-ci`, `-uaf`, `-h`, `-k`, `-uac`, `-m`, `-im`, `-sn`,
+  `-ln`, `-nn`, `-ct`, `-dv`, `-min`, `-max`, `-smn`, `-smx`, `-en`, `-at` or
+  `-dt`, `-p`, `-nc`. The statements come after `rename -uid` and before the
+  `setAttr` of the node, the `ATTR` chunks after `CREA`.
+- Maya 2025 did not save an attribute added to `lambert1`, a default node
+  with nothing else to save.
+- `attributeQuery -minimum`, `-maximum`, `-softMin` and `-softMax` raise
+  "Can only query -min for attributes with a min value." for a number
+  with no such limit, and give nothing for text and data. Soft limits are
+  doubles, also on an attribute of 32-bit floats.
+- `deleteAttr` removes an attribute a file added, with its children, its
+  values and its connections, and each plug it drove keeps or drops its
+  value as for a disconnect. Named by an element, it removes the whole
+  multi. It raises `RuntimeError` for a child of a compound, for an
+  attribute of the node type, for a locked attribute and for a locked
+  node, and `ValueError` for a missing one. An attribute that drives a
+  locked plug stays, with "Connection not made ... Destination is
+  locked.".
+- `createNode` names a node after its type then a number, the first one
+  no node has (`transform1`). A shape made with no parent gets a transform
+  of its own, named after the shape when its name ends with `Shape`
+  (`spotShape` under `spot`), else after the type (`locator1` above
+  `locatorShape1`), in the namespace of the shape (`noNs:ks` under
+  `noNs:curve1`). Some types take another name, a `mesh` is
+  `polySurfaceShape1` under `polySurface1` and an `objectSet` is `set1`.
+  The table `CREATED_NODES` holds the name of each type, measured in Maya
+  2022 and 2025 by `scripts/mayapy/dump_node_creation.py`.
+- A name given to `createNode` loses the characters names cannot have, a
+  `_` takes their place and digits at the start go. A node outside the DAG
+  takes no name another node has. A node of the DAG takes the name of
+  nodes under other parents, and the one under the same parent goes by a
+  path from then on (`grpB|grpA`). A name taken gets the next number no
+  node has (`grpA1`). A parent Maya does not find, or a parent given to a
+  node outside the DAG, is ignored. `-shared` gives `None` for a name
+  that exists. Maya connects `defaultColorMgtGlobals` to a new `file`,
+  `movie`, `psdFileTex` and image plane.
+- The nodes `createNode` adds come after the nodes the file creates and
+  before its connections. Maya lists a node added under the world after
+  the others in `ls -dagObjects`, and a child added to a parent after its
+  other children.
+- `delete` removes a node with what is under it and their connections.
+  Maya refuses its default nodes, the four nodes every scene creates
+  (`layerManager`, `defaultLayer`, `renderLayerManager`,
+  `defaultRenderLayer`) and shared nodes, with no error. A locked node
+  raises "Cannot delete locked node", a node with a locked node under it
+  is kept with no error, and a plug name is ignored when the node has the
+  attribute. The locked node error comes only when no node Maya refuses
+  was given too. A locked plug the node drove keeps its value and its lock.
+- `delete` also removes the nodes that lose their purpose. Per node type,
+  measured on every type of Maya 2022 and 2025, a node goes once it has no
+  input left (`1`), or none on either side (`2`), or stays (`-`), and the
+  same once it loses an output. An animation curve goes with its last
+  output and a utility node such as `multiplyDivide` too, a `network` with
+  its last input or output, a `choice` and a `groupId` once nothing is
+  connected to them. A set goes with its last member, a constraint with
+  its last target. Transforms, shapes, shading groups and render layers
+  stay. Deleting a mesh removes the component sets of its faces and their
+  group ids, and the element of `instObjGroups.objectGroups` each used.
+- Maya links a shading group made by `createNode` to the light linker only
+  once it reads the file again. Its own file of the same scene gives these
+  links too, so they are not written.
+- `parent` moves nodes under the last one named, or under the world with
+  `-world`, and gives their new names. A shape moves with its transform
+  unless `-shape` is given, a parent that is a shape stands for its
+  transform. A node that is there already is skipped, and Maya 2022
+  raises when it moved none where Maya 2025 gives `None`. A name a sibling
+  has gets the next free number, like `rename`, shapes included
+  (`cube1|cube1Shape`). A node under the node it would go under raises
+  "Cannot parent an object to one of its children", a locked node "is
+  locked and cannot be reparented". A locked parent takes children. The
+  node moves last in the file, after the nodes the file creates, with what
+  is under it.
+- `fileInfo` stores its value with quotes, backslashes, tabs and line ends
+  escaped, and `fileInfo -query` gives it that way. Keys are stored as
+  given. `.mb` holds that text, and `.ma` writes it between quotes as it
+  is. A new key goes after the others, a key set again keeps its place.
+  On save Maya writes its own keys again (`application`, `product`,
+  `version`, `cutIdentifier`, `osv`, `UUID`).
+
+### What commands answer about references
+
+Measured with references not loaded (`file -loadReferenceDepth "none"`).
+
+- A file referenced twice gets a copy number, `{1}` for the second
+  reference in file order. `file -query -reference` and `referenceQuery
+  -filename` give it, `-withoutCopyNumber` drops it.
+- `referenceQuery -isLoaded` is false, `-nodes` gives nothing and
+  `-namespace` fails ("Cannot find the associated namespace") but for a
+  reference made with a prefix, which gives `:`. Loaded, it gives `:ns`.
+  `file -query -namespace` gives the namespace or the prefix either way.
+- `referenceQuery -editStrings` shows one command per edit, in file order,
+  the edits of the first section then those of the second. `-editNodes`
+  lists the nodes each edit names and `-editAttrs` the attributes, a
+  connection giving two of each.
+- Only the edits of the group named like the reference are listed. Those on
+  the references of the referenced file (`outer:aRN` under `outerRN`)
+  belong to reference nodes Maya has once the file is loaded.
+- A connection edit whose placeholder the file connects to nothing is not
+  listed. Checked on production files with 666 edits, Maya 2022.
+
+| Kind | Shown as |
+|---|---|
+| 0 | `parent -s -r "<node>" "<parent>"` |
+| 1 | `addAttr -longName <long> -shortName <short><arguments> <node>` |
+| 2 | `setAttr <node>.<attribute><arguments>` |
+| 3 | `disconnectAttr -na "<source>" "<destination>"`, without `-na` when the edit has no flag |
+| 4 | `deleteAttr "<node>.<attribute>"` |
+| 5 | `connectAttr "<source>" "<destination>"`, the local plug being what the file connects to the placeholder, then `-referenceDest "<extra>"` and `-nextAvailable` when the edit and the connection have them |
+| 8, 9 | `setAttr <node>.<attribute> -lock on ` and `-lock off `, with a space at the end |
+
+A local DAG node goes by its full path and attributes by long name
+(`|localLoc.translate`, `localSG.dagSetMembers`).
+
+Numbers of a `setAttr` edit are stored in full and shown shorter, with six
+decimals from one up and six digits below one (Maya 2025, the fixtures of
+Maya 2022 agree):
+
+| Stored | Shown |
+|---|---|
+| `1234567.89100000006146729` | `1234567.891` |
+| `123456.7890123` | `123456.789012` |
+| `33.33333333299999879` | `33.333333` |
+| `0.9999999` | `1` |
+| `0.66333335999999998` | `0.663333` |
+| `0.0123456789` | `0.0123457` |
+| `0.000123456789` | `0.000123457` |
+| `1.2345677999999999e-05` | `1.23457e-05` |
+
+Maya shows a whole number beyond 32 bits as another number (`1.5e15` gives
+`-148258816`), and writes `123456789012` as `-1097262572` in the file
+itself.
+
+`sets -query` lists the members of a set in an order of Maya's own, which
+differs between the `.mb` and the `.ma` of one scene. A member in a
+reference that is not loaded is not listed. Components come one per entry
+of the component list of the object group, by the transform of the shape
+(`block.f[0:2]`, from `blockShape.iog[0].og[0].gcl`).
 
 ## Shared traps
 
