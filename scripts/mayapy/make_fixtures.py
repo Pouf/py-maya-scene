@@ -556,6 +556,265 @@ cmds.addAttr(holder, longName="watch", attributeType="double")
 cmds.connectAttr("|a|planeShape->|curve1.tx", holder + ".watch")
 save("underworld")
 
+# queries: what the query commands answer that no other scene holds, plugs
+# driven by other plugs, the flags and limits of added attributes, enum
+# names, sets of components, each kind of data, compounds and multis,
+# plugs that take any data, nodes in the default lists of materials and
+# textures or out of them, and animation curves read where no key is
+# interpolated. In metres so that lengths differ from `.mb`
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="m", angle="deg")
+source = cmds.createNode("transform", name="source")
+cmds.setAttr(source + ".t", 1.5, 2, 3)
+cmds.setAttr(source + ".r", 30, 0, 0)
+cmds.setAttr(source + ".s", 2, 1, 1)
+cmds.setAttr(source + ".ro", 3)
+cmds.setAttr(source + ".ro", keyable=True)
+cmds.setAttr(source + ".v", False)
+direct = cmds.createNode("transform", name="direct")
+cmds.connectAttr(source + ".tx", direct + ".tx")
+whole = cmds.createNode("transform", name="whole")
+cmds.connectAttr(source + ".t", whole + ".t")
+mixed = cmds.createNode("transform", name="mixed")
+cmds.setAttr(mixed + ".t", 7, 8, 9)
+cmds.connectAttr(source + ".ty", mixed + ".ty")
+chained = cmds.createNode("transform", name="chained")
+cmds.connectAttr(direct + ".tx", chained + ".tz")
+crossed = cmds.createNode("transform", name="crossed")
+cmds.connectAttr(source + ".tx", crossed + ".sy")
+cmds.connectAttr(source + ".rx", crossed + ".sz")
+cmds.connectAttr(source + ".sx", crossed + ".tx")
+cmds.connectAttr(source + ".v", crossed + ".v")
+cmds.connectAttr(source + ".ro", crossed + ".ro")
+shown = cmds.createNode("transform", name="shown")
+cmds.addAttr(shown, longName="hiddenOne", attributeType="double", hidden=True)
+cmds.addAttr(shown, longName="noRead", attributeType="double", readable=False)
+cmds.addAttr(shown, longName="noWrite", attributeType="double", writable=False)
+cmds.addAttr(shown, longName="tint", attributeType="float3", usedAsColor=True)
+for channel in "RGB":
+    cmds.addAttr(shown, longName="tint" + channel, attributeType="float", parent="tint")
+cmds.addAttr(
+    shown,
+    longName="choice",
+    attributeType="enum",
+    enumName="low:mid=5:high",
+    keyable=True,
+)
+cmds.setAttr(shown + ".choice", 5)
+cmds.addAttr(
+    shown,
+    longName="ranged",
+    attributeType="doubleLinear",
+    minValue=0.5,
+    maxValue=2,
+    softMinValue=0.75,
+    softMaxValue=1.5,
+    defaultValue=1,
+)
+cmds.addAttr(
+    shown, longName="turn", attributeType="doubleAngle", minValue=-90, maxValue=90
+)
+cmds.addAttr(shown, longName="link", attributeType="message")
+cmds.addAttr(shown, longName="atMatrix", attributeType="matrix")
+cmds.addAttr(shown, longName="driven", attributeType="double")
+cmds.connectAttr(source + ".sx", shown + ".driven")
+cmds.connectAttr(source + ".message", shown + ".link")
+block = cmds.polyCube(name="block", constructionHistory=False)[0]
+cmds.sets(block + ".f[0:2]", name="faceSet")
+cmds.sets(block + ".vtx[0]", block + ".vtx[3]", name="vertexSet")
+cmds.sets(source, block + ".e[1]", name="mixedSet")
+# Each kind of data, with a value and with none
+kinds = cmds.createNode("network", name="kinds")
+KIND_VALUES = (
+    ("string", '"text"'),
+    ("stringArray", '2 "a" "b"'),
+    ("doubleArray", "2 1.5 2.5"),
+    ("floatArray", "2 1.5 0.1"),
+    ("Int32Array", "2 1 -2"),
+    ("Int64Array", "2 1 -2"),
+    ("vectorArray", "2 1 2 3 4 5 6"),
+    ("pointArray", "2 1 2 3 1 4 5 6 1"),
+    ("matrixArray", "1 1 0 0 0 0 1 0 0 0 0 1 0 1 2 3 1"),
+    ("componentList", '2 "vtx[0]" "vtx[3:5]"'),
+    ("matrix", "1 0 0 0 0 1 0 0 0 0 1 0 1 2 3 1"),
+)
+for data_type, words in KIND_VALUES:
+    title = data_type[0].upper() + data_type[1:]
+    cmds.addAttr(kinds, longName="empty" + title, dataType=data_type)
+    cmds.addAttr(kinds, longName="held" + title, dataType=data_type)
+    mel.eval('setAttr -type "%s" kinds.held%s %s' % (data_type, title, words))
+cmds.addAttr(kinds, longName="emptyLattice", dataType="lattice")
+cmds.addAttr(kinds, longName="emptyMesh", dataType="mesh")
+cmds.addAttr(kinds, longName="heldMesh", dataType="mesh")
+cmds.connectAttr(block + "Shape.outMesh", kinds + ".heldMesh")
+
+
+# Compounds and multis, which getAttr shows as numbers or refuses
+def add_compound(node, name, children, multi=False):
+    cmds.addAttr(
+        node,
+        longName=name,
+        attributeType="compound",
+        numberOfChildren=len(children),
+        multi=multi,
+    )
+    for suffix, flags in children:
+        cmds.addAttr(node, longName=name + suffix, parent=name, **flags)
+
+
+DOUBLE = {"attributeType": "double"}
+LONG = {"attributeType": "long"}
+compounds = cmds.createNode("network", name="compounds")
+add_compound(compounds, "pair", [("A", DOUBLE), ("B", LONG)])
+add_compound(
+    compounds,
+    "whole",
+    [("A", LONG), ("B", {"attributeType": "short"}), ("C", {"attributeType": "bool"})],
+)
+add_compound(
+    compounds,
+    "picks",
+    [("A", {"attributeType": "enum", "enumName": "x:y"}), ("B", LONG)],
+)
+add_compound(
+    compounds,
+    "measures",
+    [
+        ("A", DOUBLE),
+        ("B", {"attributeType": "doubleAngle"}),
+        ("C", {"attributeType": "doubleLinear"}),
+        ("D", {"attributeType": "time"}),
+    ],
+)
+add_compound(
+    compounds,
+    "toggles",
+    [("A", {"attributeType": "bool"}), ("B", {"attributeType": "bool"})],
+)
+add_compound(compounds, "labelled", [("A", DOUBLE), ("B", {"dataType": "string"})])
+add_compound(compounds, "linked", [("A", DOUBLE), ("B", {"attributeType": "message"})])
+cmds.addAttr(compounds, longName="nested", attributeType="compound", numberOfChildren=2)
+cmds.addAttr(compounds, longName="nestedV", attributeType="double3", parent="nested")
+for axis in "XYZ":
+    cmds.addAttr(
+        compounds, longName="nestedV" + axis, attributeType="double", parent="nestedV"
+    )
+cmds.addAttr(compounds, longName="nestedW", attributeType="double", parent="nested")
+cmds.addAttr(compounds, longName="holds", attributeType="compound", numberOfChildren=2)
+cmds.addAttr(
+    compounds, longName="holdsList", attributeType="double", multi=True, parent="holds"
+)
+cmds.addAttr(compounds, longName="holdsOne", attributeType="double", parent="holds")
+add_compound(compounds, "pairs", [("A", DOUBLE), ("B", DOUBLE)], multi=True)
+add_compound(compounds, "noPairs", [("A", DOUBLE), ("B", DOUBLE)], multi=True)
+cmds.addAttr(compounds, longName="numbers", attributeType="double", multi=True)
+cmds.addAttr(compounds, longName="noNumbers", attributeType="double", multi=True)
+cmds.addAttr(compounds, longName="wholes", attributeType="long", multi=True)
+cmds.addAttr(compounds, longName="switches", attributeType="bool", multi=True)
+cmds.addAttr(compounds, longName="followers", attributeType="double", multi=True)
+cmds.addAttr(compounds, longName="texts", dataType="string", multi=True)
+cmds.addAttr(compounds, longName="noTexts", dataType="string", multi=True)
+cmds.addAttr(compounds, longName="vectors", attributeType="double3", multi=True)
+for axis in "XYZ":
+    cmds.addAttr(
+        compounds, longName="vectors" + axis, attributeType="double", parent="vectors"
+    )
+cmds.addAttr(compounds, longName="links", attributeType="message", multi=True)
+cmds.setAttr(compounds + ".pair", 1.5, 2)
+cmds.setAttr(compounds + ".whole", 3, 4, True)
+cmds.setAttr(compounds + ".picksA", 1)
+cmds.setAttr(compounds + ".togglesA", True)
+cmds.setAttr(compounds + ".measures", 1, 90, 2, 12)
+cmds.setAttr(compounds + ".labelledA", 1.5)
+cmds.setAttr(compounds + ".labelledB", "x", type="string")
+cmds.setAttr(compounds + ".nestedV", 1, 2, 3)
+cmds.setAttr(compounds + ".nestedW", 4)
+cmds.setAttr(compounds + ".holdsList[0]", 1)
+cmds.setAttr(compounds + ".holdsList[2]", 2)
+cmds.setAttr(compounds + ".holdsOne", 3)
+cmds.setAttr(compounds + ".pairs[0]", 1, 2)
+cmds.setAttr(compounds + ".pairs[3]", 3, 4)
+cmds.setAttr(compounds + ".numbers[0]", 1)
+cmds.setAttr(compounds + ".numbers[4]", 2)
+cmds.setAttr(compounds + ".wholes[0]", 3)
+cmds.setAttr(compounds + ".wholes[2]", 4)
+cmds.setAttr(compounds + ".switches[1]", True)
+cmds.setAttr(compounds + ".followers[0]", 1)
+cmds.connectAttr(source + ".sx", compounds + ".followers[1]")
+cmds.setAttr(compounds + ".texts[0]", "a", type="string")
+cmds.setAttr(compounds + ".texts[2]", "b", type="string")
+cmds.setAttr(compounds + ".vectors[0]", 1, 2, 3)
+cmds.setAttr(compounds + ".vectors[2]", 4, 5, 6)
+cmds.connectAttr(source + ".message", compounds + ".links[0]")
+# Plugs that take any data, each driven by another kind of plug
+picked = cmds.createNode("choice", name="picked")
+PICKED = (
+    source + ".tx",
+    source + ".t",
+    source + ".rx",
+    source + ".ro",
+    source + ".v",
+    source + ".message",
+    kinds + ".heldString",
+    kinds + ".heldStringArray",
+    kinds + ".heldDoubleArray",
+    kinds + ".heldComponentList",
+    kinds + ".heldMatrix",
+    kinds + ".heldInt64Array",
+    block + "Shape.outMesh",
+    block + ".instObjGroups[0]",
+    compounds + ".pair",
+    compounds + ".measures",
+    compounds + ".measuresD",
+    compounds + ".nested",
+    compounds + ".labelled",
+    compounds + ".wholes[0]",
+    shown + ".tint",
+    compounds + ".linked",
+    compounds + ".picks",
+    compounds + ".toggles",
+)
+for index, plug in enumerate(PICKED):
+    cmds.connectAttr(plug, "%s.input[%d]" % (picked, index))
+# Maya lists as materials and textures the nodes of its default lists,
+# whatever their types, and no shader or texture made out of them
+cmds.createNode("lambert", name="plainLambert")
+cmds.createNode("file", name="plainFile")
+cmds.shadingNode("lambert", asShader=True, name="listedLambert")
+cmds.shadingNode("checker", asTexture=True, name="listedChecker")
+cmds.connectAttr(
+    cmds.createNode("multiplyDivide", name="utilityInMaterials") + ".message",
+    "defaultShaderList1.shaders",
+    nextAvailable=True,
+)
+cmds.connectAttr(
+    cmds.createNode("lambert", name="lambertInTextures") + ".message",
+    "defaultTextureList1.textures",
+    nextAvailable=True,
+)
+# Animation curves at the time the scene is saved at, after the last key,
+# at a key and before the first one
+timed = cmds.createNode("transform", name="timed")
+for attribute, keys in (
+    ("tx", ((1, 1), (5, 2))),
+    ("ty", ((2, 7), (10, 8), (20, 9))),
+    ("rz", ((20, 45), (30, 90))),
+):
+    for time, value in keys:
+        cmds.setKeyframe(timed + "." + attribute, time=time, value=value)
+cmds.currentTime(10)
+save("queries")
+
+# refs_nested: a reference whose own references hold edits made from here
+cmds.file(new=True, force=True)
+cmds.file("$PY_MAYA_SAMPLES/refs.mb", reference=True, namespace="outer")
+nest = cmds.spaceLocator(name="nestLoc")[0]
+cmds.setAttr("outer:localLoc.scaleX", 9)
+cmds.setAttr("outer:a:refCube.translateY", 4)
+cmds.connectAttr("outer:b:refCube.scale", nest + ".scale")
+cmds.parent("outer:a:refCube", cmds.group(empty=True, name="nestGrp"))
+save("refs_nested")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):
