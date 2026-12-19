@@ -92,6 +92,8 @@ def add_creation_values(
 def main(paths: list[str]) -> None:
     names: dict[int, str] = {}
     parents: dict[str, str] = {}
+    # Maya version > type name > parent type name
+    parents_by_version: dict[str, dict[str, str]] = {}
     file_attributes: dict[str, set[tuple[str, str]]] = {}
     short_names: dict[str, set[tuple[str, str]]] = {}
     default_nodes: dict[str, str] = {}
@@ -106,6 +108,7 @@ def main(paths: list[str]) -> None:
         found = read_types(dump["types"])
         names.update(found.ids)
         parents.update(found.parents)
+        parents_by_version.setdefault(version, {}).update(found.parents)
         for name, pairs in found.file_attributes.items():
             file_attributes.setdefault(name, set()).update(pairs)
         for name, pairs in found.names.items():
@@ -135,14 +138,20 @@ def main(paths: list[str]) -> None:
             if missing:
                 absent.setdefault(version, {})[name] = missing
 
+    # Older version > type name > its parent there, where a newer Maya moved it
+    parent_changes: dict[str, dict[str, str]] = {}
+    for version in versions[:-1]:
+        for name, parent in sorted(parents_by_version[version].items()):
+            if parents[name] != parent:
+                parent_changes.setdefault(version, {})[name] = parent
+
     attribute_names = []
     for name, pairs in sorted(short_names.items()):
-        # A name two versions give to different attributes would be a guess
-        longs = Counter(long for long, _ in pairs)
+        # A short name two versions give to different attributes would be a guess
         shorts = Counter(short for _, short in pairs)
         kept = []
         for long, short in sorted(pairs):
-            if long != short and longs[long] == 1 and shorts[short] == 1:
+            if long != short and shorts[short] == 1:
                 kept.append(f"{short} {long}")
         if kept:
             text = " ".join(kept)
@@ -167,6 +176,15 @@ def main(paths: list[str]) -> None:
         *(f"    {name!r}: {parent!r}," for name, parent in sorted(parents.items())),
         "}",
         "",
+        "# Older Maya version > type name > its parent type in that version, for the",
+        "# types a newer Maya gave another parent",
+        "PARENT_TYPE_CHANGES: dict[str, dict[str, str]] = {",
+        *(
+            f"    {version!r}: {changed!r},"
+            for version, changed in parent_changes.items()
+        ),
+        "}",
+        "",
         "# Type name > (short name, long name) of the attributes it declares with",
         "# `usedAsFilename`; subtypes inherit them",
         "FILE_ATTRIBUTES: dict[str, tuple[tuple[str, str], ...]] = {",
@@ -178,7 +196,8 @@ def main(paths: list[str]) -> None:
         "",
         "# Type name > `short long` name pairs of the attributes it declares whose two",
         "# names differ, one string per type because strings import faster than tuples.",
-        "# Names that Maya versions give to different attributes are left out",
+        "# Short names that Maya versions give to different attributes are left out.",
+        "# A plugin may give an attribute the long name of another one of the type",
         "ATTRIBUTE_NAMES: dict[str, str] = {",
         *attribute_names,
         "}",

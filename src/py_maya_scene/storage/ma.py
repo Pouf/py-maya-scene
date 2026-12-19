@@ -24,6 +24,7 @@ from ..binary.scene_chunks import (
     AddedAttribute,
     DataValue,
     ReferenceEdits,
+    float32_or_infinity,
     group_numbers,
 )
 from ..data.node_types import DEFAULT_NODES, PARENT_TYPES
@@ -52,8 +53,6 @@ _NODE_STATEMENTS = ("setAttr", "addAttr", "rename", "lockNode")
 _VALUE_TYPES = {"string": "STR", "stringArray": "STR#", "dataReferenceEdits": "REFE"}
 # `setAttr -type` of values made of numbers alone, None for no type
 _NUMBER_TYPES = (None, *COMPOUND_TAGS)
-# Array types read as values. `.mb` does not decode `FLT#` yet, so neither does `.ma`
-_ARRAY_SIZES = {k: v for k, v in ARRAY_SIZES.items() if k != "floatArray"}
 
 
 # Long spellings of the flags read here, for the commands that read them,
@@ -456,10 +455,12 @@ class MaAttribute(AttributeRecord):
         texts = [tokens[p].text for p in positions]
         if value_type == "matrix":
             return read_matrix(texts)
-        if value_type not in _ARRAY_SIZES:
+        if value_type not in ARRAY_SIZES:
             return None
-        size = _ARRAY_SIZES[value_type]
+        size = ARRAY_SIZES[value_type]
         values = read_array(texts, size)
+        if value_type == "floatArray":
+            values = [float32_or_infinity(value) for value in values]
         return values if size == 1 else group_numbers(values, size)
 
     def mentions(self, text: str) -> bool:

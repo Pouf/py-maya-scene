@@ -374,14 +374,16 @@ def group_numbers(numbers: Sequence[float], size: int) -> list[tuple[float, ...]
 
 
 def decode_data(tag: bytes, value: bytes) -> DataValue | None:
-    """Array and matrix values of `I32#`, `DBL#`, `PNT#` with 4 doubles per
-    point, `VEC#` with 3 per vector, `MAT#` with 16 per matrix and `MATR`
-    with 16 doubles or an `xform`. None for other tags. Arrays have no
-    count, the value size gives it."""
+    """Array and matrix values of `I32#`, `FLT#`, `DBL#`, `PNT#` with 4
+    doubles per point, `VEC#` with 3 per vector, `MAT#` with 16 per matrix
+    and `MATR` with 16 doubles or an `xform`. None for other tags. Arrays
+    have no count, the value size gives it."""
     if tag == b"I32#":
         if len(value) % 4:
             raise ValueError(f"unexpected I32# size {len(value)}")
         return [float(v) for v in struct.unpack(f">{len(value) // 4}i", value)]
+    if tag == b"FLT#":
+        return decode_floats(value)
     if tag not in (b"DBL#", b"PNT#", b"VEC#", b"MAT#", b"MATR"):
         return None
     if tag == b"MATR" and len(value) == XFORM_SIZE:
@@ -655,8 +657,8 @@ DATA_TYPES = {
 # the kind `data`
 DATA_KINDS = frozenset(
     (
-        "string stringArray matrix doubleArray Int32Array pointArray vectorArray "
-        "mesh nurbsCurve nurbsSurface componentList attributeAlias"
+        "string stringArray matrix doubleArray floatArray Int32Array pointArray "
+        "vectorArray mesh nurbsCurve nurbsSurface componentList attributeAlias"
     ).split()
 )
 

@@ -225,7 +225,8 @@ def attributes(node_type):
     for obj in om.MNodeClass(node_type).getAttributes():
         fn = om.MFnAttribute(obj)
         parent = om.MFnAttribute(fn.parent).name if not fn.parent.isNull() else None
-        out[fn.name] = [
+        # By short name, a plugin may give an attribute the long name of another
+        out[fn.shortName] = [
             fn.name,
             fn.shortName,
             obj.apiTypeStr,

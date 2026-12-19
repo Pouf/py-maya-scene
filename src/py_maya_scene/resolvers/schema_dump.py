@@ -42,6 +42,8 @@ DATA_KINDS = {
     "kNurbsCurve": "nurbsCurve",
     "kNurbsSurface": "nurbsSurface",
     "kComponentList": "componentList",
+    "kFloatArray": "floatArray",
+    "kAny": "any",
 }
 API_KINDS = {
     "kDoubleLinearAttribute": "linear",

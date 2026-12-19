@@ -615,8 +615,9 @@ def test_added_attribute_kinds_match_in_both_formats(tmp_path: Path) -> None:
     for added in binary.node("holder")._record.added_attributes():
         binary_kinds[added.long_name] = added.kind
     assert binary_kinds == kinds
-    assert kinds["dt_float3"] == kinds["dt_floatArray"] == "data"
+    assert kinds["dt_float3"] == kinds["dt_matrixArray"] == "data"
     assert kinds["dt_doubleArray"] == "doubleArray"
+    assert kinds["dt_floatArray"] == "floatArray"
     assert kinds["at_reflectance"] == "float3"
 
 
