@@ -552,6 +552,15 @@ ADDED_TYPES = [
             "745f6d617472697841727261790000000000"
         ),
     ),
+    # An enum under a compound, its parent comes before its enum names
+    (
+        'addAttr -ci true -sn "picksA" -ln "picksA" -min 0 -max 1 -en "x:y" -at "enum" -p "picks"',
+        (
+            "61454e4d00f8026e00000001000000007069636b7341007069636b7341007069"
+            "636b7300783a79000000000000000000000000003ff000000000000044424c45"
+            "0000000000000000"
+        ),
+    ),
 ]
 
 

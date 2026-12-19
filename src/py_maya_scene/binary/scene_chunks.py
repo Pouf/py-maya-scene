@@ -736,7 +736,7 @@ def attr_blocks_size(data: bytes) -> int:
 
 def decode_attr(data: bytes) -> Attr:
     """`ATTR`, a type code, 4 flag bytes, a u32 child count, type blocks,
-    `long\\0short\\0`, then in turn the nice name, enum names, parent, a u32,
+    `long\\0short\\0`, then in turn the nice name, parent, enum names, a u32,
     minimum, maximum, soft minimum, soft maximum, categories (a u32 count and
     the names) and `DBLE` with the default, each when its flag announces it."""
     if len(data) < 16:
@@ -751,10 +751,10 @@ def decode_attr(data: bytes) -> Attr:
     }
     if flags[NICE_NAME[0]] & NICE_NAME[1]:
         fields["nice_name"] = cursor.string()
-    if code == b"aENM" and flags[ENUM_NAMES[0]] & ENUM_NAMES[1]:
-        fields["enum_names"] = cursor.string()
     if flags[PARENT[0]] & PARENT[1]:
         fields["parent"] = cursor.string()
+    if code == b"aENM" and flags[ENUM_NAMES[0]] & ENUM_NAMES[1]:
+        fields["enum_names"] = cursor.string()
     fields["extra"] = cursor.u32()
     for flag, field in (
         (MINIMUM, "minimum"),
@@ -780,7 +780,7 @@ def decode_attr(data: bytes) -> Attr:
 def encode_attr(attr: Attr) -> bytes:
     parts = [attr.code, attr.flags, encode_u32(attr.children), attr.blocks]
     parts += [encode_string(attr.long_name), encode_string(attr.short_name)]
-    for text in (attr.nice_name, attr.enum_names, attr.parent):
+    for text in (attr.nice_name, attr.parent, attr.enum_names):
         if text is not None:
             parts.append(encode_string(text))
     parts.append(_U32.pack(attr.extra))
