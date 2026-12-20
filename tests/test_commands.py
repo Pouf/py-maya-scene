@@ -651,3 +651,14 @@ def test_moved_nodes_keep_their_paths_listed(tmp_path: Path) -> None:
     again = py_maya_scene.parse(tmp_path / "moved.ma")
     assert again.cmds.ls("gpuCache1", long=True) == ["|transform2|transform1|gpuCache1"]
     assert again._storage.metadata() == scene._storage.metadata()
+
+
+def test_byte_attributes_keep_their_limits() -> None:
+    """Maya writes `-min 0 -max 255`, the default put within the limits
+    given. Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    node = cmds.createNode("transform", name="flags")
+    cmds.addAttr(node, longName="flagA", attributeType="byte", minValue=1, maxValue=4)
+    assert cmds.attributeQuery("flagA", node=node, minimum=True) == [0.0]
+    assert cmds.attributeQuery("flagA", node=node, maximum=True) == [255.0]
+    assert cmds.attributeQuery("flagA", node=node, listDefault=True) == [1.0]

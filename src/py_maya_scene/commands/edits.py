@@ -690,6 +690,15 @@ def _new_attr(flags: dict[str, Any]) -> Attr:
                 break
         if default:
             numbers["defaultValue"] = default
+    if kind in ("byte", "char"):
+        # Maya keeps the limits of the kind once the default is within the
+        # limits given
+        if not 0 <= numbers.get("defaultValue", 0.0) <= 255:
+            # Maya gives that default, then reads it back as zero
+            raise NotImplementedError(
+                f"addAttr of a {kind} with a default past 0 to 255"
+            )
+        numbers["minValue"], numbers["maxValue"] = 0.0, 255.0
     for flag, number in numbers.items():
         values[_ADD_SHORT[flag]] = [number_literal(number)]
     if kind == "message":

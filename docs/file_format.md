@@ -1105,6 +1105,10 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   cached internally (`-ci true`). The default and the limits are read in
   centimetres, radians and seconds whatever the scene's units, and the
   default of a time is dropped.
+- `addAttr` of a `byte` or a `char` keeps the limits 0 and 255 whatever
+  is given, once the default is within the limits given, and writes
+  `-min 0 -max 255`. Maya gives a default out of 0 to 255 and reads it
+  back as zero, which is refused.
 - `addAttr` takes limits given the wrong way round the other way, `-min 5
   -max 2` gives 2 and 5, and keeps soft limits as given. A default out of
   the limits gives way to zero, and zero out of them to the minimum, or to
