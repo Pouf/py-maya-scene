@@ -815,6 +815,63 @@ cmds.connectAttr("outer:b:refCube.scale", nest + ".scale")
 cmds.parent("outer:a:refCube", cmds.group(empty=True, name="nestGrp"))
 save("refs_nested")
 
+# transforms: where transforms put what is under them, with pivots and their
+# translations, shear, rotate orders and axes, joints that compensate their
+# parent's scale or not, an offset parent matrix, a child that does not
+# inherit its parent's transform and a mesh with a moved vertex. In
+# millimetres and radians, so that lengths and angles differ from `.mb`
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="mm", angle="rad")
+pivoted = cmds.createNode("transform", name="pivoted")
+for attribute, values in (
+    ("translate", (10, 20, 30)),
+    ("rotate", (0.3, -0.5, 1.1)),
+    ("scale", (1.5, 2, 0.5)),
+    ("shear", (0.2, -0.1, 0.3)),
+    ("rotatePivot", (4, -2, 6)),
+    ("scalePivot", (-3, 5, 1)),
+    ("rotatePivotTranslate", (1, 2, 3)),
+    ("scalePivotTranslate", (-1, 0.5, 2)),
+    ("rotateAxis", (0.2, 0.4, -0.3)),
+):
+    cmds.setAttr(pivoted + "." + attribute, *values)
+cmds.setAttr(pivoted + ".rotateOrder", 2)
+kid = cmds.createNode("transform", name="kid", parent=pivoted)
+cmds.setAttr(kid + ".translate", 5, -6, 7)
+cmds.setAttr(kid + ".rotate", -0.4, 0.8, 0.2)
+cmds.setAttr(kid + ".scale", 0.5, 1.5, 2)
+box = cmds.polyCube(name="box", constructionHistory=False)[0]
+box = cmds.parent(box, kid, relative=True)[0]
+cmds.setAttr(box + ".translate", 2, 0, -1)
+cmds.move(3, 4, 5, box + ".vtx[2]", relative=True, objectSpace=True)
+offset = cmds.createNode("transform", name="offset", parent=pivoted)
+cmds.setAttr(
+    offset + ".offsetParentMatrix",
+    *[0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0, 1],
+    type="matrix",
+)
+cmds.setAttr(offset + ".translate", 1, 1, 1)
+loose = cmds.createNode("transform", name="loose", parent=pivoted)
+cmds.setAttr(loose + ".inheritsTransform", False)
+cmds.setAttr(loose + ".translate", 7, 8, 9)
+for order in range(6):
+    turned = cmds.createNode("transform", name="order%d" % order)
+    cmds.setAttr(turned + ".rotateOrder", order)
+    cmds.setAttr(turned + ".rotate", 0.5, -0.7, 1.2)
+cmds.select(clear=True)
+root = cmds.joint(name="root", position=(0, 10, 0))
+elbow = cmds.joint(name="elbow", position=(20, 30, 5))
+tip = cmds.joint(name="tip", position=(40, 20, -10))
+cmds.joint(root, edit=True, orientJoint="xyz", secondaryAxisOrient="yup", children=True)
+cmds.setAttr(root + ".rotate", 0.1, 0.2, 0.3)
+cmds.setAttr(root + ".scale", 2, 1, 1)
+cmds.setAttr(elbow + ".rotate", -0.3, 0.1, 0.5)
+cmds.setAttr(elbow + ".rotateAxis", 0.1, 0, 0.2)
+cmds.setAttr(elbow + ".scale", 1, 0.5, 1.5)
+cmds.setAttr(tip + ".segmentScaleCompensate", False)
+cmds.select(clear=True)
+save("transforms")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):

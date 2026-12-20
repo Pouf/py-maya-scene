@@ -168,6 +168,92 @@ def added(node, *names):
     return calls
 
 
+# `addAttr -query` flags asked after an `addAttr -edit`
+EDITED = [
+    "niceName",
+    "defaultValue",
+    "minValue",
+    "maxValue",
+    "softMinValue",
+    "softMaxValue",
+    "hasMinValue",
+    "hasMaxValue",
+    "hasSoftMinValue",
+    "hasSoftMaxValue",
+    "enumName",
+    "keyable",
+    "hidden",
+    "storable",
+    "readable",
+    "writable",
+    "usedAsColor",
+    "usedAsFilename",
+    "indexMatters",
+    "disconnectBehaviour",
+    "category",
+]
+
+
+def edited(*plugs):
+    """The queries that tell what `addAttr -edit` changed on plugs."""
+    calls = []
+    for name in plugs:
+        node, _, attribute = name.partition(".")
+        for flag in EDITED:
+            calls.append(("addAttr", [name], {"query": True, flag: True}))
+        for flag in ("minimum", "maximum", "softMin", "softMax", "listEnum"):
+            calls.append(("attributeQuery", [attribute], {"node": node, flag: True}))
+        calls.append(("getAttr", [name], {}))
+        calls.append(("getAttr", [name], {"keyable": True}))
+        calls.append(("getAttr", [name], {"channelBox": True}))
+    return calls
+
+
+def edit(name, **flags):
+    flags["edit"] = True
+    return ("addAttr", [name], flags)
+
+
+SELECTED = [
+    ("ls", [], {"selection": True}),
+    ("ls", [], {"selection": True, "long": True}),
+]
+
+
+def select(*names, **flags):
+    return ("select", list(names), flags)
+
+
+def sets(*names, **flags):
+    return ("sets", list(names), flags)
+
+
+def shading(node_type, **flags):
+    return ("shadingNode", [node_type], flags)
+
+
+def placed(*names):
+    """The queries that tell where transforms are, in their parent and in
+    the world."""
+    calls = []
+    for name in names:
+        for flag in ("translation", "rotation", "scale"):
+            calls.append(("xform", [name], {"query": True, flag: True}))
+            calls.append(
+                ("xform", [name], {"query": True, "worldSpace": True, flag: True})
+            )
+        calls.append(("xform", [name], {"query": True, "matrix": True}))
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "matrix": True})
+        )
+        for attribute in ("translate", "rotate", "scale", "worldMatrix[0]"):
+            calls.append(("getAttr", [name + "." + attribute], {}))
+    return calls
+
+
+SG = sets(renderable=True, noSurfaceShader=True, empty=True, name="paintSG")
+LIGHTS = [("listConnections", ["paintSG"], {"connections": True, "plugs": True})]
+R = "shown.ranged"
 S = "source1."
 
 
@@ -208,6 +294,62 @@ CASES = {
                 connect("|hero|heroShape.worldMatrix[0]", "probeMult.i[0]"),
             ],
             LINKED,
+        ),
+    ],
+    "transforms": [
+        ("move a child", [("move", [1, 2, 3, "kid"], {})], placed("kid", "box")),
+        (
+            "move a pivoted node",
+            [("move", [1, 2, 3, "pivoted"], {})],
+            placed("pivoted"),
+        ),
+        (
+            "move a pivoted node relative",
+            [("move", [1, 2, 3, "pivoted"], {"relative": True})],
+            placed("pivoted"),
+        ),
+        (
+            "rotate a pivoted node",
+            [("rotate", [0.1, 0.2, 0.3, "pivoted"], {})],
+            placed("pivoted"),
+        ),
+        (
+            "scale a pivoted node",
+            [("scale", [2, 1, 1, "pivoted"], {})],
+            placed("pivoted"),
+        ),
+        ("move a loose node", [("move", [1, 2, 3, "loose"], {})], placed("loose")),
+        ("move an offset node", [("move", [1, 2, 3, "offset"], {})], placed("offset")),
+        (
+            "xform world translation of a joint",
+            [("xform", ["elbow"], {"worldSpace": True, "translation": [1, 2, 3]})],
+            placed("elbow", "tip"),
+        ),
+        (
+            "xform world rotation of a joint",
+            [("xform", ["elbow"], {"worldSpace": True, "rotation": [0.1, 0.2, 0.3]})],
+            placed("elbow"),
+        ),
+        (
+            "rotate a joint relative",
+            [("rotate", [0.1, 0, 0, "elbow"], {"relative": True})],
+            placed("elbow"),
+        ),
+        (
+            "xform matrix of an offset node",
+            [("xform", ["offset"], {"matrix": MATRIX})],
+            placed("offset"),
+        ),
+        (
+            "parent keeping the place under a sheared group",
+            [parent("order1", "kid")],
+            placed("order1"),
+        ),
+        ("parent a joint keeping the place", [parent("tip", "kid")], placed("tip")),
+        (
+            "parent to the world keeping the place",
+            [parent("kid", world=True)],
+            placed("kid"),
         ),
     ],
     "units": [
@@ -540,6 +682,27 @@ CASES = {
             INFO,
         ),
         ("ask a missing info", [], [("fileInfo", ["noSuchKey"], {"query": True})]),
+        (
+            "size of a multi",
+            [set_attr("added.sparse", size=5)],
+            [
+                ("getAttr", ["added.sparse"], {"size": True}),
+                ("getAttr", ["added.sparse"], {"multiIndices": True}),
+                ("getAttr", ["added.sparse"], {}),
+            ],
+        ),
+        (
+            "size of an element",
+            [set_attr("added.sparse[7]", 2, size=1)],
+            [
+                ("getAttr", ["added.sparse"], {"size": True}),
+                ("getAttr", ["added.sparse"], {"multiIndices": True}),
+                ("getAttr", ["added.sparse[7]"], {}),
+            ],
+        ),
+        ("size of a number", [set_attr(TX, 2, size=3)], plug(TX)),
+        ("edit flag", [set_attr(TX, edit=True, keyable=False)], plug(TX)),
+        ("edit flag with a value", [set_attr(TX, 3, edit=True)], plug(TX)),
     ],
     "queries": [
         (
@@ -1553,6 +1716,324 @@ CASES = {
             [remove("source1", "kinds")],
             tree("picked", "compounds") + kinds("unitConversion"),
         ),
+        ("edit minimum", [edit(R, minValue=0)], edited(R)),
+        ("edit maximum", [edit(R, maxValue=5)], edited(R)),
+        ("edit maximum below default", [edit(R, maxValue=0.8)], edited(R)),
+        ("edit minimum above value", [edit(R, minValue=1.5)], edited(R)),
+        ("edit soft limits", [edit(R, softMinValue=0.6, softMaxValue=1.8)], edited(R)),
+        ("edit soft beyond hard", [edit(R, softMaxValue=3)], edited(R)),
+        ("edit default", [edit(R, defaultValue=1.25)], edited(R)),
+        ("edit default beyond", [edit(R, defaultValue=4)], edited(R)),
+        ("edit no minimum", [edit(R, hasMinValue=False)], edited(R)),
+        ("edit no soft maximum", [edit(R, hasSoftMaxValue=False)], edited(R)),
+        ("edit nice name", [edit(R, niceName="Range It")], edited(R)),
+        ("edit keyable", [edit(R, keyable=True)], edited(R)),
+        ("edit hidden", [edit(R, hidden=True)], edited(R)),
+        ("edit storable", [edit(R, storable=False)], edited(R)),
+        (
+            "edit used as color",
+            [edit("shown.tint", usedAsColor=False)],
+            edited("shown.tint"),
+        ),
+        (
+            "edit enum names",
+            [edit("shown.choice", enumName="a:b:c")],
+            edited("shown.choice"),
+        ),
+        (
+            "edit enum names with values",
+            [edit("shown.choice", enumName="off=0:on=5")],
+            edited("shown.choice"),
+        ),
+        (
+            "edit angle maximum",
+            [edit("shown.turn", maxValue=0.5)],
+            edited("shown.turn"),
+        ),
+        (
+            "edit built-in",
+            [edit("shown.translateX", minValue=0)],
+            edited("shown.translateX"),
+        ),
+        ("edit missing", [edit("shown.noSuchAttribute", minValue=0)], NAMES),
+        (
+            "edit child",
+            [edit("shown.tintR", minValue=0, maxValue=1)],
+            edited("shown.tintR"),
+        ),
+        ("edit long name", [edit(R, longName="other")], edited(R)),
+        ("edit locked node", [lock("shown"), edit(R, maxValue=3)], edited(R)),
+        (
+            "connect angles twice",
+            [
+                connect(S + "rotateX", "mixed.scaleY"),
+                connect(S + "rotateY", "mixed.scaleZ"),
+            ],
+            wires("mixed.scaleY", "mixed.scaleZ"),
+        ),
+        (
+            "connect a number to an angle",
+            [connect(S + "scaleX", "mixed.rotateX")],
+            wires("mixed.rotateX"),
+        ),
+        (
+            "connect an angle to a float",
+            [connect(S + "rotateX", "shown.tintR")],
+            wires("shown.tintR"),
+        ),
+        (
+            "connect angles to numbers",
+            [connect(S + "rotate", "mixed.scale")],
+            wires("mixed.scale", "mixed.scaleX"),
+        ),
+        (
+            "force over a conversion",
+            [connect(S + "scaleX", "crossed.scaleY", force=True)],
+            wires("crossed.scaleY") + tree("unitConversion1"),
+        ),
+        (
+            "force a conversion over a conversion",
+            [connect(S + "rotateZ", "crossed.scaleY", force=True)],
+            wires("crossed.scaleY") + tree("unitConversion1"),
+        ),
+        (
+            "disconnect an angle from a number",
+            [
+                connect(S + "rotateX", "mixed.scaleY"),
+                disconnect(S + "rotateX", "mixed.scaleY"),
+            ],
+            wires("mixed.scaleY"),
+        ),
+        ("nothing selected", [], SELECTED),
+        ("select", [select("mixed")], SELECTED),
+        ("select several", [select("mixed", "shown")], SELECTED),
+        ("select a list", [select(["shown", "mixed"])], SELECTED),
+        ("select add", [select("mixed"), select("shown", add=True)], SELECTED),
+        (
+            "select add again",
+            [select("mixed", "shown"), select("mixed", add=True)],
+            SELECTED,
+        ),
+        (
+            "select deselect",
+            [select("mixed", "shown"), select("mixed", deselect=True)],
+            SELECTED,
+        ),
+        (
+            "select toggle",
+            [select("mixed", "shown"), select("shown", "direct", toggle=True)],
+            SELECTED,
+        ),
+        ("select clear", [select("mixed"), select(clear=True)], SELECTED),
+        ("select replace", [select("mixed"), select("shown", replace=True)], SELECTED),
+        ("select no name", [select("mixed"), select()], SELECTED),
+        ("select a pattern", [select("s*")], SELECTED),
+        ("select missing", [select("noSuchNode")], SELECTED),
+        ("select a set", [select("mixedSet")], SELECTED),
+        ("select a set unexpanded", [select("mixedSet", noExpand=True)], SELECTED),
+        (
+            "select components",
+            [select("block.f[0:1]")],
+            SELECTED + [("ls", [], {"selection": True, "flatten": True})],
+        ),
+        ("select a plug", [select("mixed.translateX")], SELECTED),
+        ("select a hierarchy", [select("block", hierarchy=True)], SELECTED),
+        ("select every dag node", [select(allDagObjects=True)], SELECTED),
+        ("create selects", [create("transform", name="made")], SELECTED),
+        ("create a shape selects", [create("mesh", name="madeShape")], SELECTED),
+        (
+            "create without selecting",
+            [select("mixed"), create("transform", name="made", skipSelect=True)],
+            SELECTED,
+        ),
+        ("delete the selection", [select("mixed"), remove()], tree("mixed") + SELECTED),
+        (
+            "delete a selected node",
+            [select("mixed", "shown"), remove("mixed")],
+            SELECTED,
+        ),
+        (
+            "rename the selection",
+            [select("mixed"), ("rename", ["renamed"], {})],
+            tree("renamed") + SELECTED,
+        ),
+        (
+            "rename a selected node",
+            [select("mixed"), ("rename", ["mixed", "renamed"], {})],
+            SELECTED,
+        ),
+        (
+            "parent the selection",
+            [select("mixed", "shown"), parent(relative=True)],
+            tree("mixed") + SELECTED,
+        ),
+        (
+            "parent under the selection",
+            [select("shown"), parent("mixed", relative=True)],
+            tree("mixed") + SELECTED,
+        ),
+        (
+            "lock the selection",
+            [select("mixed"), ("lockNode", [], {"lock": True})],
+            node("mixed"),
+        ),
+        (
+            "add to the selection",
+            [select("mixed"), ("addAttr", [], {"longName": "extra"})],
+            added("mixed", "extra"),
+        ),
+        (
+            "queries of the selection",
+            [select("block")],
+            [
+                ("listRelatives", [], {}),
+                ("listConnections", [], {}),
+                ("listAttr", [], {"userDefined": True}),
+                ("nodeType", [], {}),
+                ("lockNode", [], {"query": True}),
+            ],
+        ),
+        (
+            "set of the selection",
+            [select("mixed", "shown"), sets(name="bag")],
+            members("bag") + SELECTED,
+        ),
+        (
+            "make a set",
+            [sets("mixed", "shown", name="bag")],
+            members("bag") + tree("bag"),
+        ),
+        (
+            "make an empty set",
+            [sets(empty=True, name="bag")],
+            members("bag") + tree("bag"),
+        ),
+        ("make a set of nothing", [sets(name="bag")], members("bag") + tree("bag")),
+        ("make a shading group", [SG], members("paintSG") + tree("paintSG") + LIGHTS),
+        (
+            "make a shading group with no flag",
+            [sets(renderable=True, empty=True, name="paintSG")],
+            members("paintSG") + tree("paintSG") + LIGHTS,
+        ),
+        ("add to a set", [sets("shown", addElement="mixedSet")], members("mixedSet")),
+        (
+            "add to a set in edit",
+            [sets("shown", edit=True, addElement="mixedSet")],
+            members("mixedSet"),
+        ),
+        (
+            "add a member again",
+            [sets("source1", addElement="mixedSet")],
+            members("mixedSet"),
+        ),
+        (
+            "remove from a set",
+            [sets("source1", remove="mixedSet")],
+            members("mixedSet"),
+        ),
+        (
+            "remove a component",
+            [sets("block.e[1]", remove="mixedSet")],
+            members("mixedSet"),
+        ),
+        (
+            "add a component",
+            [sets("block.f[3]", addElement="faceSet")],
+            members("faceSet"),
+        ),
+        (
+            "force an element",
+            [SG, sets("block", edit=True, forceElement="paintSG")],
+            members("paintSG", "initialShadingGroup")
+            + [
+                (
+                    "listConnections",
+                    ["blockShape"],
+                    {"connections": True, "plugs": True},
+                )
+            ],
+        ),
+        (
+            "force a shape",
+            [SG, sets("blockShape", edit=True, forceElement="paintSG")],
+            members("paintSG", "initialShadingGroup"),
+        ),
+        (
+            "force faces",
+            [SG, sets("block.f[0:1]", edit=True, forceElement="paintSG")],
+            members("paintSG", "initialShadingGroup"),
+        ),
+        (
+            "force into the initial group",
+            [sets("block", edit=True, forceElement="initialShadingGroup")],
+            members("initialShadingGroup"),
+        ),
+        (
+            "add to a shading group",
+            [SG, sets("block", addElement="paintSG")],
+            members("paintSG", "initialShadingGroup"),
+        ),
+        (
+            "make a shader",
+            [shading("lambert", asShader=True)],
+            tree("lambert2") + [("ls", [], {"materials": True})],
+        ),
+        (
+            "make a named shader",
+            [shading("lambert", asShader=True, name="paint")],
+            tree("paint") + [("ls", [], {"materials": True})] + SELECTED,
+        ),
+        (
+            "make a texture",
+            [shading("file", asTexture=True)],
+            tree("file1") + [("ls", [], {"textures": True})],
+        ),
+        (
+            "make a utility",
+            [shading("multiplyDivide", asUtility=True)],
+            tree("multiplyDivide1"),
+        ),
+        (
+            "make a light",
+            [shading("pointLight", asLight=True)],
+            tree("pointLight1") + members("defaultLightSet"),
+        ),
+        ("make a shader of another type", [shading("transform", asShader=True)], NAMES),
+        (
+            "make a shader with a group",
+            [
+                shading("lambert", asShader=True, name="paint"),
+                SG,
+                connect("paint.outColor", "paintSG.surfaceShader"),
+                sets("block", edit=True, forceElement="paintSG"),
+            ],
+            members("paintSG", "initialShadingGroup")
+            + [
+                (
+                    "listConnections",
+                    ["blockShape"],
+                    {"connections": True, "plugs": True},
+                )
+            ],
+        ),
+        (
+            "parent keeping the place under a rotated group",
+            [
+                set_attr("block.rotateY", 90),
+                set_attr("block.translateX", 2),
+                parent("mixed", "block"),
+            ],
+            placed("mixed"),
+        ),
+        (
+            "parent to the world keeping the place",
+            [
+                parent("mixed", "block", relative=True),
+                set_attr("block.translateX", 2),
+                parent("mixed", world=True),
+            ],
+            placed("mixed"),
+        ),
     ],
     "names": [
         ("rename", [("rename", ["|grpA|cube", "box"], {})], NAMES),
@@ -2301,6 +2782,126 @@ CASES = {
             [parent("grp*", "ns:target", relative=True)],
             tree("ns:target"),
         ),
+        ("move", [("move", [1, 2, 3, "grpB"], {})], placed("grpB", "|grpB|cube")),
+        (
+            "move relative",
+            [("move", [1, 2, 3, "grpB"], {"relative": True})],
+            placed("grpB"),
+        ),
+        (
+            "move a child",
+            [set_attr("grpB.rotateY", 90), ("move", [1, 2, 3, "|grpB|cube"], {})],
+            placed("|grpB|cube"),
+        ),
+        (
+            "move a child relative",
+            [
+                set_attr("grpB.rotateY", 90),
+                ("move", [1, 2, 3, "|grpB|cube"], {"relative": True}),
+            ],
+            placed("|grpB|cube"),
+        ),
+        (
+            "move a child in object space",
+            [
+                set_attr("grpB.rotateY", 90),
+                (
+                    "move",
+                    [1, 2, 3, "|grpB|cube"],
+                    {"relative": True, "objectSpace": True},
+                ),
+            ],
+            placed("|grpB|cube"),
+        ),
+        ("move one axis", [("move", [5, "grpB"], {"moveX": True})], placed("grpB")),
+        ("move a driven node", [("move", [1, 2, 3, "grpA"], {})], placed("grpA")),
+        ("rotate", [("rotate", [0, 45, 0, "grpB"], {})], placed("grpB", "|grpB|cube")),
+        (
+            "rotate relative",
+            [
+                set_attr("grpB.rotateY", 10),
+                ("rotate", [0, 45, 0, "grpB"], {"relative": True}),
+            ],
+            placed("grpB"),
+        ),
+        ("scale", [("scale", [2, 2, 2, "grpB"], {})], placed("grpB", "|grpB|cube")),
+        (
+            "scale relative",
+            [
+                set_attr("grpB.scaleX", 3),
+                ("scale", [2, 2, 2, "grpB"], {"relative": True}),
+            ],
+            placed("grpB"),
+        ),
+        (
+            "xform translation",
+            [("xform", ["grpB"], {"translation": [1, 2, 3]})],
+            placed("grpB"),
+        ),
+        (
+            "xform world translation of a child",
+            [
+                set_attr("grpB.rotateY", 90),
+                (
+                    "xform",
+                    ["|grpB|cube"],
+                    {"worldSpace": True, "translation": [1, 2, 3]},
+                ),
+            ],
+            placed("|grpB|cube"),
+        ),
+        (
+            "xform rotation",
+            [("xform", ["grpB"], {"rotation": [10, 20, 30]})],
+            placed("grpB"),
+        ),
+        (
+            "xform world rotation of a child",
+            [
+                set_attr("grpB.rotateY", 90),
+                (
+                    "xform",
+                    ["|grpB|cube"],
+                    {"worldSpace": True, "rotation": [10, 20, 30]},
+                ),
+            ],
+            placed("|grpB|cube"),
+        ),
+        ("xform scale", [("xform", ["grpB"], {"scale": [1, 2, 3]})], placed("grpB")),
+        ("xform matrix", [("xform", ["grpB"], {"matrix": MATRIX})], placed("grpB")),
+        (
+            "xform world matrix of a child",
+            [
+                set_attr("grpB.translateX", 3),
+                ("xform", ["|grpB|cube"], {"worldSpace": True, "matrix": MATRIX}),
+            ],
+            placed("|grpB|cube"),
+        ),
+        (
+            "xform rotate order",
+            [
+                set_attr("grpB.rotate", 10, 20, 30),
+                ("xform", ["grpB"], {"rotateOrder": "zxy"}),
+            ],
+            placed("grpB"),
+        ),
+        (
+            "xform rotate order kept",
+            [
+                set_attr("grpB.rotate", 10, 20, 30),
+                ("xform", ["grpB"], {"rotateOrder": "zxy", "preserve": True}),
+            ],
+            placed("grpB"),
+        ),
+        (
+            "parent to the world keeping the place",
+            [
+                set_attr("grpB.translateX", 3),
+                set_attr("grpB.rotateY", 90),
+                parent("|grpB|cube", world=True),
+            ],
+            placed("|cube"),
+        ),
     ],
 }
 
@@ -2395,7 +2996,11 @@ def write(scene, cases):
 
 STARTUP_PLUGINS = set(cmds.pluginInfo(query=True, listPlugins=True) or [])
 samples = os.path.abspath(sys.argv[1])
+# Scene names after the folder limit the cases to those scenes
+wanted = set(sys.argv[2:])
 for scene in sorted(CASES):
+    if wanted and scene not in wanted:
+        continue
     cases = []
     for case in CASES[scene]:
         by_format = {}

@@ -122,6 +122,86 @@ REFERENCE_QUERIES = [
     {"editStrings": True, "showDagPath": True},
     {"editNodes": True},
     {"editAttrs": True},
+    {"editStrings": True, "editCommand": "setAttr"},
+    {"editStrings": True, "editCommand": "connectAttr"},
+    {"editStrings": True, "editCommand": "parent"},
+    {"editStrings": True, "editCommand": "addAttr"},
+    {"editNodes": True, "editCommand": "setAttr"},
+    {"editAttrs": True, "editCommand": "connectAttr"},
+    {"editStrings": True, "failedEdits": True},
+    {"editStrings": True, "successfulEdits": True},
+    {"editStrings": True, "failedEdits": True, "successfulEdits": True},
+    {"editNodes": True, "dagPath": True},
+    {"nodes": True, "dagPath": True},
+    {"referenceNode": True, "topReference": True},
+]
+# `xform -query` flags asked of each transform, in object and world space
+XFORMS = [
+    {"matrix": True},
+    {"translation": True},
+    {"rotation": True},
+    {"scale": True},
+    {"shear": True},
+    {"rotatePivot": True},
+    {"scalePivot": True},
+    {"rotateOrder": True},
+    {"boundingBox": True},
+]
+MATRICES = [
+    "matrix",
+    "inverseMatrix",
+    "worldMatrix[0]",
+    "worldInverseMatrix[0]",
+    "parentMatrix[0]",
+    "parentInverseMatrix[0]",
+    "xformMatrix",
+]
+# `listAttr` flags asked once per node type of the detailed scenes
+ATTRIBUTE_FILTERS = [
+    {"multi": True},
+    {"shortNames": True},
+    {"unlocked": True},
+    {"scalar": True},
+    {"settable": True},
+    {"hasData": True},
+    {"string": "t*"},
+    {"string": ["t*", "*X"], "keyable": True},
+    {"userDefined": True, "shortNames": True},
+    {"multi": True, "keyable": True},
+]
+# `addAttr -query` flags asked of each attribute the file added
+ADDED_QUERIES = [
+    "exists",
+    "longName",
+    "shortName",
+    "niceName",
+    "attributeType",
+    "dataType",
+    "defaultValue",
+    "minValue",
+    "maxValue",
+    "softMinValue",
+    "softMaxValue",
+    "hasMinValue",
+    "hasMaxValue",
+    "hasSoftMinValue",
+    "hasSoftMaxValue",
+    "enumName",
+    "keyable",
+    "hidden",
+    "storable",
+    "readable",
+    "writable",
+    "usedAsColor",
+    "usedAsFilename",
+    "numberOfChildren",
+    "parent",
+    "multi",
+    "indexMatters",
+    "cachedInternally",
+    "internalSet",
+    "disconnectBehaviour",
+    "category",
 ]
 
 
@@ -161,8 +241,28 @@ def scene_calls(calls):
         record(calls, "currentUnit", query=True, **{unit: True})
         record(calls, "currentUnit", query=True, fullName=True, **{unit: True})
     record(calls, "namespaceInfo", listOnlyNamespaces=True, recurse=True)
+    record(calls, "namespaceInfo", currentNamespace=True)
+    record(calls, "namespaceInfo", currentNamespace=True, absoluteName=True)
+    record(calls, "namespaceInfo", absoluteName=True)
+    record(
+        calls, "namespaceInfo", listOnlyNamespaces=True, recurse=True, absoluteName=True
+    )
+    record(calls, "currentTime", query=True)
+    record(calls, "ls", selection=True)
+    record(calls, "ls", references=True)
+    record(calls, "ls", shortNames=True)
+    record(calls, "ls", dagObjects=True, shortNames=True)
+    for pattern in LS_PATTERNS:
+        record(calls, "ls", pattern, recursive=True)
     for objects in cmds.ls(type="objectSet") or []:
-        record(calls, "sets", objects, query=True)
+        found = record(calls, "sets", objects, query=True)
+        if found:
+            # The formats may order the members their own way
+            found = sorted(found)
+            record(calls, "ls", found)
+            record(calls, "ls", found, flatten=True)
+            record(calls, "ls", found, objectsOnly=True)
+            record(calls, "ls", found, flatten=True, long=True)
 
 
 def type_calls(calls, nodes):
@@ -174,6 +274,11 @@ def type_calls(calls, nodes):
     for node_type in sorted(own):
         chain = record(calls, "nodeType", own[node_type], inherited=True)
         inherited.update(chain or [])
+        record(calls, "objectType", own[node_type])
+        record(calls, "objectType", own[node_type], isType=node_type)
+        record(calls, "objectType", own[node_type], isType="transform")
+        record(calls, "objectType", own[node_type], isAType="dagNode")
+        record(calls, "objectType", own[node_type], isAType="transform")
         record(calls, "ls", exactType=node_type)
     for node_type in sorted(inherited):
         record(calls, "ls", type=node_type)
@@ -186,12 +291,21 @@ def name_calls(calls, nodes):
         record(calls, "ls", name)
         record(calls, "ls", name, long=True)
         record(calls, "objExists", name)
+    for bare in sorted({name.split(":")[-1] for name in names}):
+        record(calls, "ls", bare, recursive=True)
 
 
 def node_calls(calls, node, dag):
     record(calls, "nodeType", node)
     record(calls, "lockNode", node, query=True, lock=True)
+    record(calls, "ls", node, objectsOnly=True)
+    # Maya draws the UUID of a node the file does not store each session
+    if (cmds.ls(node, uuid=True) or [None])[0] in STORED_UUIDS:
+        uuid = record(calls, "ls", node, uuid=True)
+        record(calls, "ls", uuid)
+        record(calls, "ls", uuid, long=True)
     if dag:
+        transform_calls(calls, node)
         for flags in RELATIVES:
             record(calls, "listRelatives", node, **flags)
         record(calls, "listRelatives", node, type="transform", fullPath=True)
@@ -203,6 +317,15 @@ def node_calls(calls, node, dag):
             record(calls, "listConnections", node, **flags)
         record(calls, "listConnections", node, shapes=True)
         record(calls, "listConnections", node, type="transform")
+        record(calls, "listConnections", node, skipConversionNodes=True)
+        record(
+            calls,
+            "listConnections",
+            node,
+            connections=True,
+            plugs=True,
+            skipConversionNodes=True,
+        )
     if dag and cmds.attributeQuery("translate", node=node, exists=True):
         # The connections of a compound, with those of its children or not
         for flags in ({"connections": True, "plugs": True}, {"source": False}):
@@ -211,6 +334,8 @@ def node_calls(calls, node, dag):
         record(calls, "connectionInfo", node + ".translate", isSource=True)
         record(calls, "objExists", node + ".translate")
         record(calls, "objExists", node + ".tx")
+        record(calls, "ls", node + ".translate")
+        record(calls, "ls", node + ".tx", objectsOnly=True)
     for flag in ATTRIBUTE_LISTS:
         record(calls, "listAttr", node, **{flag: True})
     # The value of each plug a connection drives
@@ -234,6 +359,18 @@ def node_calls(calls, node, dag):
             record(calls, "getAttr", "%s[%d]" % (groups, index))
             record(calls, "getAttr", "%s[%d].objectGrpCompList" % (groups, index))
         record(calls, "getAttr", groups + "[99].objectGrpCompList")
+
+
+def transform_calls(calls, node):
+    """Where the node is, in its parent and in the world."""
+    if cmds.objectType(node, isAType="transform"):
+        for flags in XFORMS:
+            record(calls, "xform", node, query=True, **flags)
+            record(calls, "xform", node, query=True, worldSpace=True, **flags)
+        for plug in MATRICES:
+            record(calls, "getAttr", node + "." + plug)
+    if cmds.objectType(node, isAType="shape") or cmds.listRelatives(node, shapes=True):
+        record(calls, "exactWorldBoundingBox", node)
 
 
 def connection_calls(calls, nodes):
@@ -265,7 +402,7 @@ def connection_calls(calls, nodes):
         record(calls, "connectionInfo", destination, sourceFromDestination=True)
 
 
-def attribute_calls(calls, node, attributes):
+def attribute_calls(calls, node, attributes, added):
     for attribute in attributes:
         answers = {}
         for flag in ATTRIBUTE_QUERIES:
@@ -280,7 +417,12 @@ def attribute_calls(calls, node, attributes):
             record(calls, "getAttr", plug, **flags)
         if answers["attributeType"] == "enum":
             record(calls, "getAttr", plug, asString=True)
+        if attribute in added:
+            for flag in ADDED_QUERIES:
+                record(calls, "addAttr", plug, query=True, **{flag: True})
         if answers["multi"]:
+            record(calls, "getAttr", plug, multiIndices=True)
+            record(calls, "getAttr", plug, size=True)
             for index in cmds.getAttr(plug, multiIndices=True) or []:
                 record(calls, "getAttr", "%s[%d]" % (plug, index))
                 record(calls, "getAttr", "%s[%d]" % (plug, index), type=True)
@@ -322,6 +464,14 @@ def error_calls(calls, node):
     record(calls, "referenceQuery", node, isNodeReferenced=True)
     record(calls, "isConnected", node + ".message", node + ".message")
     record(calls, "lockNode", MISSING, query=True, lock=True)
+    record(calls, "objectType", MISSING)
+    record(calls, "objectType", node, isType="noSuchType")
+    record(calls, "ls", MISSING, uuid=True)
+    record(calls, "ls", "00000000-0000-0000-0000-000000000000")
+    record(calls, "addAttr", node + ".translateX", query=True, minValue=True)
+    record(calls, "addAttr", node + ".noSuchAttribute", query=True, exists=True)
+    record(calls, "getAttr", node + ".translate", multiIndices=True)
+    record(calls, "getAttr", node + ".translate", size=True)
 
 
 def new_scene():
@@ -338,6 +488,15 @@ def dump(path):
     folder = os.path.dirname(os.path.abspath(path)).replace("\\", "/")
     os.environ["PY_MAYA_SAMPLES"] = folder
     new_scene()
+    # The UUIDs both files of the scene store, from their `dump_scene.py` JSON
+    STORED_UUIDS.clear()
+    for extension in (".ma", ".mb"):
+        with io.open(os.path.splitext(path)[0] + extension + ".json") as handle:
+            found = {node["uuid"] for node in json.load(handle)["nodes"]}
+        if extension == ".ma":
+            STORED_UUIDS.update(found)
+        else:
+            STORED_UUIDS.intersection_update(found)
     cmds.file(path, open=True, force=True, loadReferenceDepth="none")
     nodes = cmds.ls(long=True) or []
     dag = set(cmds.ls(dagObjects=True, long=True) or [])
@@ -359,11 +518,14 @@ def dump(path):
         node_calls(calls, node, node in dag)
         attributes = cmds.listAttr(node, userDefined=True) or []
         node_type = cmds.nodeType(node)
+        added = set(attributes)
         if detailed and node not in NEW_SCENE and node_type not in seen_types:
             seen_types.add(node_type)
             record(calls, "listAttr", node)
+            for flags in ATTRIBUTE_FILTERS:
+                record(calls, "listAttr", node, **flags)
             attributes = (cmds.listAttr(node, keyable=True) or []) + attributes
-        attribute_calls(calls, node, attributes)
+        attribute_calls(calls, node, attributes, added)
     connection_calls(calls, asked)
     reference_calls(calls)
     error_calls(calls, "persp")
@@ -398,6 +560,7 @@ def write(scene, answers):
 
 
 STARTUP_PLUGINS = set(cmds.pluginInfo(query=True, listPlugins=True) or [])
+STORED_UUIDS = set()
 cmds.file(new=True, force=True)
 NEW_SCENE = set(cmds.ls(long=True) or [])
 scenes = {}
