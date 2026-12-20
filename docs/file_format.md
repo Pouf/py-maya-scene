@@ -1154,7 +1154,10 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   `noNs:curve1`). Some types take another name, a `mesh` is
   `polySurfaceShape1` under `polySurface1` and an `objectSet` is `set1`.
   The table `CREATED_NODES` holds the name of each type, measured in Maya
-  2022 and 2025 by `scripts/mayapy/dump_node_creation.py`.
+  2022 and 2025 by `scripts/mayapy/dump_node_creation.py`. A transform
+  whose name is taken gets the next number and the shape follows it
+  (`a1Shape`), but a shape in a namespace keeps its name
+  (`ns:target1|ns:targetShape`).
 - A name given to `createNode` loses the characters names cannot have, a
   `_` takes their place and digits at the start go. A node outside the DAG
   takes no name another node has. A node of the DAG takes the name of

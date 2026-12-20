@@ -127,7 +127,9 @@ def create_node(
         # its name ends with `Shape`
         if name is not None and name.endswith("Shape") and len(name) > 5:
             holder = _free_name(scene, name[:-5], True, None)
-            name = f"{holder}Shape"
+            if ":" not in name:
+                # A shape in a namespace keeps its name, measured in Maya 2025
+                name = f"{holder}Shape"
         else:
             # The transform takes the namespace of the shape
             namespace = "" if name is None else name.rpartition(":")[0]

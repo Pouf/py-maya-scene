@@ -662,3 +662,12 @@ def test_byte_attributes_keep_their_limits() -> None:
     assert cmds.attributeQuery("flagA", node=node, minimum=True) == [0.0]
     assert cmds.attributeQuery("flagA", node=node, maximum=True) == [255.0]
     assert cmds.attributeQuery("flagA", node=node, listDefault=True) == [1.0]
+
+
+def test_shape_in_a_namespace_keeps_its_name() -> None:
+    """Its transform gets the next number, the shape keeps the name given.
+    With no namespace the shape follows the transform. Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    assert cmds.createNode("mesh", name="ns:targetShape") == "ns:target1|ns:targetShape"
+    cmds.createNode("transform", name="plain")
+    assert cmds.createNode("mesh", name="plainShape") == "plain1Shape"
