@@ -8,14 +8,13 @@ from typing import TYPE_CHECKING, Any
 
 from ..attribute_paths import path_name
 from ..binary.scene_chunks import COMPOUND
-from ..convert.common import AT_CODES, DT_TAGS, attr_from_addattr
 from ..data.command_flags import COMMAND_FLAGS
 from ..data.node_types import DEFAULT_NODES
 from ..mel import number_literal, quote
 from ..models.rename import _check_free
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
 from ..resolvers.default_nodes import STARTUP_NODES
-from ..storage.ma import AddAttr
+from ..storage.ma import AT_CODES, DT_TAGS, AddAttr, attr_from_addattr
 from ..units import round_half_away, scene_value
 from .attributes import (
     _ANY_KINDS,

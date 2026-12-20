@@ -302,7 +302,7 @@ class MbNode(NodeRecord):
             if isinstance(chunk, Chunk) and chunk.tag == b"ATTR"
         ]
 
-    def add_attribute(self, attr: Attr, words: Sequence[str]) -> None:
+    def add_attribute(self, attr: Attr) -> None:
         chunks = self._group.chunks
         # After the node's other `ATTR` chunks, which come before its values
         position = 1

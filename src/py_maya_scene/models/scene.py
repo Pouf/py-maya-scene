@@ -11,7 +11,6 @@ from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import Attr, ReferenceEdit, ReferenceEdits
 from ..commands import Commands
 from ..convert import to_ma, to_mb
-from ..convert.common import addattr_words
 from ..dag_paths import last_name, names_path, path_parts
 from ..data.node_types import DEFAULT_NODES
 from ..mel import number, string_setattr_arguments, string_setattr_value
@@ -632,7 +631,7 @@ class Scene:
         """Add attributes to a node, a compound with its children, with no check."""
         self._before_edit()
         for attr in attrs:
-            node._record.add_attribute(attr, addattr_words(attr))
+            node._record.add_attribute(attr)
         node._forget_attributes()
 
     def _remove_attribute(self, node: Node, attribute: Attribute) -> None:

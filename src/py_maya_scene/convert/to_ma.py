@@ -40,14 +40,13 @@ from ..mel import (
     raw_literal,
 )
 from ..resolvers.schema import DATA_TYPE_IDS
+from ..storage.ma import DT_NAMES, addattr_words
 from ..storage.mb import MbAttribute
 from ..units import ANGLE_NAMES, LINEAR_NAMES, scene_value
 from .common import (
-    DT_NAMES,
     NUMBERS_PER_STATEMENT,
     TAG_TYPES,
     Specs,
-    addattr_words,
     check_count,
     check_numbers,
     element_kinds,

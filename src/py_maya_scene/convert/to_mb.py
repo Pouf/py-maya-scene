@@ -50,6 +50,7 @@ from ..resolvers.attribute_specs import FLOAT_KINDS
 from ..resolvers.schema import DATA_TYPE_IDS, TYPE_IDS
 from ..storage.base import data_type_names
 from ..storage.ma import (
+    DT_TAGS,
     AddAttr,
     MaInstance,
     MaNode,
@@ -59,13 +60,12 @@ from ..storage.ma import (
     _flag_text,
     _flag_value,
     _is_flag,
+    attr_from_addattr,
 )
 from ..units import TICKS_PER_SECOND
 from .common import (
-    DT_TAGS,
     MESH_ATTRIBUTES,
     Specs,
-    attr_from_addattr,
     check_count,
     check_numbers,
     element_kinds,

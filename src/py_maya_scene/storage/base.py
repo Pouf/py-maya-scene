@@ -218,9 +218,8 @@ class NodeRecord(ABC):
         """The attributes the file adds to the node with `addAttr`, in file order."""
 
     @abstractmethod
-    def add_attribute(self, attr: Attr, words: Sequence[str]) -> None:
-        """Add an attribute to the node, after the others it was added.
-        `words` are the arguments of the `addAttr` statement that makes `attr`."""
+    def add_attribute(self, attr: Attr) -> None:
+        """Add an attribute to the node, after the others it was added."""
 
     @abstractmethod
     def remove_attributes(self, long_names: Collection[str]) -> None:
@@ -312,7 +311,7 @@ class UnstoredNodeRecord(NodeRecord):
     def added_attributes(self) -> list[AddedAttribute]:
         return []
 
-    def add_attribute(self, attr: Attr, words: Sequence[str]) -> None:
+    def add_attribute(self, attr: Attr) -> None:
         raise NotImplementedError(f"the file does not name {self.name}")
 
     def remove_attributes(self, long_names: Collection[str]) -> None:

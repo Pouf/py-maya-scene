@@ -14,7 +14,7 @@ from py_maya_scene.binary import Chunk, GroupChunk, read_mb, walk
 from py_maya_scene.binary import geometry as geo
 from py_maya_scene.binary import scene_chunks as sc
 from py_maya_scene.binary.plugin_data import StrandChannel, StrandData
-from py_maya_scene.convert.common import AT_CODES, DT_TAGS, MESH_ATTRIBUTES, is_mesh
+from py_maya_scene.convert.common import MESH_ATTRIBUTES, is_mesh
 from py_maya_scene.data.attribute_specs import ATTRIBUTE_SPECS
 from py_maya_scene.data.node_types import (
     ATTRIBUTE_NAMES,
@@ -25,6 +25,7 @@ from py_maya_scene.data.node_types import (
 from py_maya_scene.mel import check_words
 from py_maya_scene.models import Scene
 from py_maya_scene.resolvers import schema
+from py_maya_scene.storage.ma import AT_CODES, DT_TAGS
 from py_maya_scene.storage.mb import MbScene
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
