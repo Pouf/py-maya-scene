@@ -28,6 +28,15 @@ def check_flags(command: str, flags: dict[str, Any], handled: tuple[str, ...]) -
             raise NotImplementedError(f"{command} flag {name}")
 
 
+def numbers_and_names(args: tuple[Any, ...]) -> tuple[list[float], list[str]]:
+    """The numbers that come first, as `move` takes them, then the names."""
+    numbers = []
+    rest = list(args)
+    while rest and isinstance(rest[0], (int, float)) and not isinstance(rest[0], bool):
+        numbers.append(float(rest.pop(0)))
+    return numbers, strings(tuple(rest))
+
+
 def strings(values: tuple[Any, ...]) -> list[str]:
     """Arguments as one list of strings, Maya takes names loose or in lists."""
     found = []

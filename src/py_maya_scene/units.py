@@ -73,6 +73,10 @@ def scene_value(value: float, kind: str | None, size: float) -> float:
     return value * (1 / size)
 
 
+# Conversion nodes count time in these ticks a second
+CONVERSION_TICKS = 6000
+
+
 def round_half_away(number: float) -> int:
     """`number` rounded as Maya rounds it to a whole number, a half away
     from zero."""
@@ -134,3 +138,10 @@ class Units(NamedTuple):
         if kind == "time":
             return self.ticks_per_frame
         return 1.0
+
+    def conversion_size(self, kind: str | None) -> float:
+        """`size` as conversion nodes count it, a time in `CONVERSION_TICKS`."""
+        size = self.size(kind)
+        if kind == "time":
+            size *= CONVERSION_TICKS / TICKS_PER_SECOND
+        return size

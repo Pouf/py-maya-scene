@@ -7,14 +7,24 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from ..attribute_paths import path_name
+from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import COMPOUND
+from ..convert.common import TAG_TYPES
 from ..data.command_flags import COMMAND_FLAGS
 from ..data.node_types import DEFAULT_NODES
 from ..mel import number_literal, quote
 from ..models.rename import _check_free
+from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
 from ..resolvers.default_nodes import STARTUP_NODES
-from ..storage.ma import AT_CODES, DT_TAGS, AddAttr, attr_from_addattr
+from ..storage.ma import (
+    AT_CODES,
+    AT_NAMES,
+    DT_NAMES,
+    DT_TAGS,
+    AddAttr,
+    attr_from_addattr,
+)
 from ..units import round_half_away, scene_value
 from .attributes import (
     _ANY_KINDS,
@@ -26,9 +36,9 @@ from .attributes import (
     _plug,
     _resolved,
 )
-from .connections import Plug, instanced
+from .connections import CONVERSIONS, Plug, instanced
 from .flags import check_flags, strings
-from .nodes import has_attribute, having, is_a, long_name
+from .nodes import has_attribute, having, is_a, is_startup, long_name
 from .scenes import namespaces
 
 if TYPE_CHECKING:
@@ -46,7 +56,7 @@ _NUMBER_TYPES = frozenset(
         "short2 short3 long2 long3 int32Array float2 float3 double2 double3 double4"
     ).split()
 )
-_SET_FLAGS = ("lock", "keyable", "channelBox", "type", "clamp")
+_SET_FLAGS = ("lock", "keyable", "channelBox", "type", "clamp", "size", "edit")
 # Attributes of the default display layer `setAttr` refuses and takes
 _LAYER_KEPT = frozenset(("v", "c", "dt", "ovca", "hpb"))
 _LAYER_SET = frozenset(("do", "bnm"))
@@ -150,6 +160,9 @@ def _set_value(
     if spec is None or spec.kind in ("", "other"):
         raise NotImplementedError(f"setAttr on {name}, of no known kind")
     node = attribute.node
+    if node.name == "renderLayerManager" and spec.short_name == "crl":
+        # Maya takes the number of a render layer only
+        raise NotImplementedError(f"setAttr on {name}")
     if node.name == "defaultLayer" and STARTUP_NODES["defaultLayer"] == node.type:
         if spec.short_name in _LAYER_KEPT:
             # Maya keeps how the default display layer shows
@@ -191,7 +204,10 @@ def _set_value(
 
 
 def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
+    sized = "size" in flags
     check_flags("setAttr", flags, _SET_FLAGS)
+    # A size is a hint and the edit flag changes nothing, in Maya too
+    flags = {k: v for k, v in flags.items() if k not in ("size", "edit")}
     if not args or not isinstance(args[0], str):
         raise TypeError("setAttr takes the name of a plug first")
     name, values = args[0], args[1:]
@@ -203,6 +219,8 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
         raise RuntimeError(f"setAttr: {error}") from None
     except TypeError:
         raise RuntimeError(f"setAttr: Invalid object name: {name}") from None
+    if sized and not values and not flags:
+        return
     if "lock" in flags and attribute.node.locked:
         # Maya then sets no value either
         raise RuntimeError(
@@ -271,7 +289,7 @@ def rename(
         node, _ = names.one(words[0])
     except (ValueError, TypeError):
         raise RuntimeError(f"Invalid path '{words[0]}'.") from None
-    if node.is_default or DEFAULT_NODES.get(node.name) == node.type:
+    if is_startup(node):
         # A node Maya makes in every scene
         raise RuntimeError("Cannot rename a read only node.")
     if node.locked:
@@ -314,6 +332,20 @@ def _unit(kind: str) -> str:
     if kind in ("angle", "fangle"):
         return "angle"
     return "time" if kind == "time" else ""
+
+
+def _used(scene: Scene, name: str) -> bool:
+    return name in scene._names() or name in DEFAULT_NODES
+
+
+def next_name(scene: Scene, name: str) -> str:
+    """The name with the next number at its end that no node has."""
+    stem = name.rstrip("0123456789")
+    number = int(name[len(stem) :] or 0)
+    while True:
+        number += 1
+        if not _used(scene, f"{stem}{number}"):
+            return f"{stem}{number}"
 
 
 def _converted(scene: Scene, source: str, destination: str) -> bool:
@@ -377,11 +409,8 @@ def _numbers_of(attribute: Attribute) -> list[Attribute] | None:
     return [_child(attribute, name) for name in spec.children]
 
 
-def _check_kinds(
-    scene: Scene, source: Attribute, destination: Attribute, refused: str
-) -> None:
-    """Refuse the connections Maya refuses for the kinds of their ends, and
-    those that need a node between them."""
+def _check_kinds(source: Attribute, destination: Attribute, refused: str) -> None:
+    """Refuse the connections Maya refuses for the kinds of their ends."""
     given, taken = source.spec, destination.spec
     if given is None or taken is None:
         raise NotImplementedError("connectAttr on a plug of no known kind")
@@ -401,15 +430,45 @@ def _check_kinds(
         if given.kind == "message":
             # Maya connects it, and the number keeps its value
             raise NotImplementedError("connectAttr from a message to a number")
+        if numbers and others:
+            first, other = numbers[0].spec, others[0].spec
+            assert first is not None and other is not None  # numbers have one
+            if _converted(source.node.scene, first.kind, other.kind):
+                # Maya connects them through a conversion node
+                raise NotImplementedError("connectAttr of numbers in other units")
         raise RuntimeError(refused)
     if len(numbers) != len(others):
         raise NotImplementedError("connectAttr from a compound to a number")
+
+
+def _conversion(
+    scene: Scene, source: Attribute, destination: Attribute
+) -> tuple[str, float] | None:
+    """The type and the factor of the node Maya puts between two plugs of
+    numbers in different units, None when it puts none. The factor takes
+    the source from internal units to the scene's, then to the internal
+    units of the destination."""
+    numbers, others = _numbers_of(source), _numbers_of(destination)
+    if numbers is None or others is None:
+        return None
+    found = set()
     for number, other in zip(numbers, others):
         assert number.spec is not None and other.spec is not None  # numbers have one
-        if _converted(scene, number.spec.kind, other.spec.kind):
-            raise NotImplementedError(
-                "connectAttr between units, which needs a unitConversion node"
-            )
+        given, taken = number.spec.kind, other.spec.kind
+        if not _converted(scene, given, taken):
+            found.add(None)
+            continue
+        units = scene.units
+        factor = units.conversion_size(given) ** -1 * units.conversion_size(taken)
+        node_type = "unitConversion"
+        if given == "time":
+            node_type = "timeToUnitConversion"
+        elif taken == "time":
+            node_type = "unitToTimeConversion"
+        found.add((node_type, factor))
+    if len(found) > 1:
+        raise NotImplementedError("connectAttr of children in different units")
+    return found.pop() if found else None
 
 
 def connect_attr(
@@ -440,15 +499,16 @@ def connect_attr(
             raise RuntimeError("Maya command error")
     elif next_available:
         raise NotImplementedError("connectAttr -nextAvailable to one plug")
-    _check_kinds(scene, source, destination, refused)
+    _check_kinds(source, destination, refused)
     if destination.locked:
         raise RuntimeError(
             f"The attribute '{args[1]}' is locked and cannot be connected."
         )
     told = f"Connected {_told(source)} to {_told(destination)}."
     replaced = None
-    for position, driver, driven in wiring.entries(destination.node):
-        if next_available or driven.node is not destination.node:
+    entries = [] if next_available else wiring.entries(destination.node)
+    for position, driver, driven in entries:
+        if driven.node is not destination.node:
             continue
         if destination.node.attr(instanced(driven))._path != destination._path:
             continue
@@ -462,14 +522,24 @@ def connect_attr(
                 f"'{wiring.name(driver)}'."
             )
         replaced = position
+    conversion = _conversion(scene, source, destination)
     if replaced is not None:
         record = wiring.record(replaced)
-        if record is None or wiring.links[replaced][0].node.type == "unitConversion":
-            # A connection no file holds, or a node Maya deletes with it
+        if record is None:
+            # A connection no file holds
             raise NotImplementedError(f"connectAttr -force over what drives {args[1]}")
+        # A conversion node that drove the plug stays, with its input
         scene._disconnect_all([record])
         wiring.drop(replaced)
     stored, end = _stored(plug, source), _stored(other, destination)
+    if conversion is not None:
+        node_type, factor = conversion
+        middle = scene._create_node(node_type, next_name(scene, node_type), None)
+        middle.attr("cf").value = factor
+        given = wiring.plug(f"{middle.name}.i")
+        record = scene._connect(stored, given, False)
+        wiring.add(stored, given, False, record)
+        stored = wiring.plug(f"{middle.name}.o")
     record = scene._connect(stored, end, next_available)
     wiring.add(stored, end, next_available, record)
     if flags.get("lock") and not next_available:
@@ -503,7 +573,9 @@ def _kept(wiring: Wiring, element: Attribute) -> Any:
 
 def disconnect_attr(
     scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> str:
+) -> tuple[str, Node | None]:
+    """What Maya prints, and a conversion node the connection went through,
+    which Maya deletes."""
     check_flags("disconnectAttr", flags, ("nextAvailable",))
     if len(args) != 2:
         raise RuntimeError("disconnectAttr takes a source and a destination")
@@ -512,7 +584,7 @@ def disconnect_attr(
     # With `nextAvailable` a multi stands for its elements
     loose = bool(flags.get("nextAvailable")) and destination._is_array()
     found = None
-    through = False
+    through = None
     for position, driver, driven in wiring.entries(destination.node):
         if driven.node is not destination.node:
             continue
@@ -526,16 +598,18 @@ def disconnect_attr(
             continue
         if wiring.same(driver, plug):
             found = (position, element)
-        elif driver.node.type == "unitConversion":
+        elif driver.node.type in CONVERSIONS:
             for _, inner, end in wiring.entries(driver.node):
-                through = through or (
-                    end.node is driver.node and wiring.same(inner, plug)
-                )
+                if end.node is driver.node and wiring.same(inner, plug):
+                    through = (position, element, driver.node)
+    middle = None
+    if found is None and through is not None:
+        found = through[:2]
+        middle = through[2]
+        if len(wiring.ends(middle)[1]) > 1:
+            # Maya then gives the node and its other connections an odd state
+            raise NotImplementedError(f"disconnectAttr through {middle.name}, shared")
     if found is None:
-        if through:
-            raise NotImplementedError(
-                "disconnectAttr through a unitConversion node, which Maya deletes"
-            )
         raise RuntimeError(
             f"There is no connection from '{args[0]}' to '{args[1]}' to disconnect"
         )
@@ -547,9 +621,9 @@ def disconnect_attr(
     ends = (source.node, element.node)
     if all(STARTUP_NODES.get(end.name) == end.type for end in ends):
         # The layer managers keep their default layers
-        return "Can not disconnect."
+        return "Can not disconnect.", None
     _unwire(scene, wiring, position, element)
-    return f"Disconnect {_told(source)} from {_told(element)}."
+    return f"Disconnect {_told(source)} from {_told(element)}.", middle
 
 
 def _unwire(
@@ -771,6 +845,268 @@ def add_attr(
             for made in attrs:
                 pending.pop((id(node), made.long_name), None)
             scene._add_attributes(node, attrs)
+
+
+_NOT_NUMBERS = frozenset(("message", "matrix", "fltMatrix"))
+# Answers of `addAttr -query` that read one state of the `ATTR`
+_ADD_STATE_BITS = {
+    "keyable": sc.KEYABLE,
+    "hidden": sc.HIDDEN,
+    "storable": sc.STORABLE,
+    "readable": sc.READABLE,
+    "writable": sc.WRITABLE,
+    "usedAsColor": sc.USED_AS_COLOR,
+    "usedAsFilename": sc.USED_AS_FILENAME,
+    "multi": sc.MULTI,
+    "cachedInternally": sc.CACHED_INTERNALLY,
+    "internalSet": sc.INTERNAL_SET,
+}
+_ADD_LIMITS = {
+    "minValue": ("minimum", sc.MINIMUM),
+    "maxValue": ("maximum", sc.MAXIMUM),
+    "softMinValue": ("soft_minimum", sc.SOFT_MINIMUM),
+    "softMaxValue": ("soft_maximum", sc.SOFT_MAXIMUM),
+}
+_HAS_LIMITS = {
+    "hasMinValue": sc.MINIMUM,
+    "hasMaxValue": sc.MAXIMUM,
+    "hasSoftMinValue": sc.SOFT_MINIMUM,
+    "hasSoftMaxValue": sc.SOFT_MAXIMUM,
+}
+# Answers of `addAttr -query` that read one field of the `ATTR`
+_ADD_FIELDS = {
+    "longName": "long_name",
+    "shortName": "short_name",
+    "enumName": "enum_names",
+    "disconnectBehaviour": "disconnect_behaviour",
+}
+# What `addAttr -edit` takes, measured in Maya 2022 and 2025
+_EDITABLE = (
+    "niceName",
+    "enumName",
+    "defaultValue",
+    "hasMinValue",
+    "hasMaxValue",
+    "category",
+    *_ADD_LIMITS,
+)
+_UNEDITABLE = "The 'addAttr' command does not support editing this flag."
+
+
+def _added_of(names: Names, args: tuple[Any, ...]) -> tuple[Node, str, Attr | None]:
+    """The node a plug of `addAttr -query` or `-edit` names, the attribute's
+    name, and its `ATTR`, None for an attribute of the node type."""
+    (name,) = strings(args)
+    node_name, _, attribute = name.partition(".")
+    node, _ = names.one(node_name)
+    if attribute.endswith("]") and "." not in attribute:
+        # An element stands for its multi
+        attribute = attribute.partition("[")[0]
+    if "." in attribute:
+        leaf = attribute.rpartition(".")[2].partition("[")[0]
+        if has_attribute(node, leaf) and not _is_added(node, leaf):
+            # Maya answers for some paths of the node type, raises for others
+            raise NotImplementedError(f"addAttr of the path {name}")
+        raise ValueError(f"No object matches name: {name}")
+    if not has_attribute(node, attribute):
+        raise ValueError(f"No object matches name: {name}")
+    short = short_attribute_name(node.type, attribute, node._added_names)
+    return node, attribute, node._added_attr(short)
+
+
+def _is_added(node: Node, name: str) -> bool:
+    short = short_attribute_name(node.type, name, node._added_names)
+    return node._added(short) is not None
+
+
+def _type_names(attr: Attr) -> tuple[str, list[str]]:
+    """The `attributeType` and the `dataType` answers of an `ATTR`."""
+    if attr.code == b"aTYP":
+        if attr.blocks not in DT_NAMES:
+            raise NotImplementedError(
+                f"addAttr of a plugin data type, {attr.long_name}"
+            )
+        return "typed", [DT_NAMES[attr.blocks]]
+    if attr.code not in AT_NAMES:
+        raise NotImplementedError(f"addAttr of an unknown type, {attr.long_name}")
+    at = AT_NAMES[attr.code]
+    if at == "compound":
+        return at, ["TdataCompound"]
+    if attr.has(COMPOUND):
+        # The types it also takes, in the order Maya stores and gives them
+        found = []
+        for start in range(4, len(attr.blocks), 4):
+            tag = attr.blocks[start : start + 4]
+            if tag not in TAG_TYPES:
+                raise NotImplementedError(f"addAttr of {attr.long_name}, of {tag!r}")
+            found.append(TAG_TYPES[tag])
+        return at, found or [at]
+    if at in _NOT_NUMBERS:
+        return at, [at]
+    return at, ["time", "TdataNumeric"] if at == "time" else ["TdataNumeric"]
+
+
+def query_attr(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+    """`addAttr -query`. Numbers are in centimetres, radians and seconds."""
+    check_flags("addAttr", flags, (*_ADD_FLAGS, *_HAS_LIMITS, "exists"))
+    if len(flags) != 1:
+        raise NotImplementedError("addAttr query of several flags")
+    (flag,) = flags
+    _, attribute, attr = _added_of(names, args)
+    if attr is None:
+        if flag == "exists":
+            raise NotImplementedError(f"addAttr query exists of {attribute}")
+        # Maya tells nothing of an attribute of the node type
+        return None
+    at, data_types = _type_names(attr)
+    numeric = data_types[-1] == "TdataNumeric"
+    if flag == "exists":
+        return True
+    if flag in _ADD_FIELDS:
+        return getattr(attr, _ADD_FIELDS[flag])
+    if flag == "niceName":
+        return attr.nice_name or ""
+    if flag == "attributeType":
+        return at
+    if flag == "dataType":
+        return data_types
+    if flag == "defaultValue":
+        return float(attr.default or 0) if numeric else None
+    if flag in _ADD_LIMITS:
+        field, bit = _ADD_LIMITS[flag]
+        return getattr(attr, field) if attr.has(bit) else None
+    if flag in _HAS_LIMITS:
+        return attr.has(_HAS_LIMITS[flag]) if numeric else None
+    if flag in _ADD_STATE_BITS:
+        return attr.has(_ADD_STATE_BITS[flag])
+    if flag == "indexMatters":
+        return not attr.has(sc.INDEX_MATTERS_OFF)
+    if flag == "numberOfChildren":
+        return attr.children if attr.has(COMPOUND) else None
+    if flag == "parent":
+        # A top attribute is its own parent
+        return attr.parent or attr.long_name
+    if flag == "category":
+        return list(attr.categories) or None
+    raise NotImplementedError(f"addAttr query {flag}")
+
+
+def _with(attr: Attr, bit: tuple[int, int], on: bool) -> bytes:
+    """The flag bytes of `attr` with one bit set or cleared."""
+    flags = bytearray(attr.flags)
+    if on:
+        flags[bit[0]] |= bit[1]
+    else:
+        flags[bit[0]] &= ~bit[1] & 0xFF
+    return bytes(flags)
+
+
+def _enum_text(text: str) -> str:
+    """Enum names as Maya stores them, a value left out where it follows
+    the one before, `off=0:on=5` as `off:on=5`."""
+    parts = []
+    expected = 0
+    for part in text.split(":"):
+        name, equals, number = part.partition("=")
+        if equals and not number.lstrip("-").isdigit():
+            raise NotImplementedError(f"addAttr -enumName with {part}")
+        value = int(number) if equals else expected
+        parts.append(name if value == expected else f"{name}={value}")
+        expected = value + 1
+    return ":".join(parts)
+
+
+def edit_attr(
+    scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    """`addAttr -edit` of an attribute the file adds. Numbers are in
+    centimetres, radians and seconds."""
+    check_flags("addAttr", flags, (*_ADD_FLAGS, *_HAS_LIMITS))
+    if "indexMatters" in flags:
+        raise NotImplementedError("addAttr edit indexMatters")
+    edited = {}
+    for flag, value in flags.items():
+        if flag in _EDITABLE:
+            edited[flag] = value
+    if not edited:
+        raise RuntimeError(_UNEDITABLE)
+    # Maya leaves out the other flags once one it edits is given
+    flags = edited
+    node, attribute, attr = _added_of(names, args)
+    if attr is None:
+        raise RuntimeError(
+            f"'{attribute}' is not a dynamic attribute of node '{node.name}'."
+        )
+    if _type_names(attr)[1][-1] != "TdataNumeric" and set(flags) - {"niceName"}:
+        raise NotImplementedError(f"addAttr edit of the limits of {attribute}")
+    if "niceName" in flags:
+        nice = str(flags["niceName"])
+        attr = attr._replace(nice_name=nice, flags=_with(attr, sc.NICE_NAME, True))
+    if "enumName" in flags:
+        if attr.code != AT_CODES["enum"]:
+            raise RuntimeError(
+                "The -en/-enumName flag is only valid with attributes of type enum."
+            )
+        text = _enum_text(str(flags["enumName"]))
+        attr = attr._replace(enum_names=text, flags=_with(attr, sc.ENUM_NAMES, True))
+    for flag, field, bit in (
+        ("hasMinValue", "minimum", sc.MINIMUM),
+        ("hasMaxValue", "maximum", sc.MAXIMUM),
+    ):
+        if flags.get(flag):
+            # Maya drops the maximum for `-hasMaxValue true`
+            raise NotImplementedError(f"addAttr edit {flag} on")
+        if flag in flags and field == "minimum":
+            attr = attr._replace(minimum=None, flags=_with(attr, bit, False))
+        elif flag in flags:
+            attr = attr._replace(maximum=None, flags=_with(attr, bit, False))
+    if "category" in flags:
+        if attr.categories:
+            raise NotImplementedError(f"addAttr edit of the categories of {attribute}")
+        categories = tuple(strings((flags["category"],)))
+        attr = attr._replace(
+            categories=categories, flags=_with(attr, sc.CATEGORIES, True)
+        )
+    default = float(attr.default or 0)
+    for flag, (field, bit) in _ADD_LIMITS.items():
+        if flag not in flags:
+            continue
+        number = float(flags[flag])
+        attr = attr._replace(flags=_with(attr, bit, True))
+        if field == "minimum":
+            attr = attr._replace(minimum=number)
+        elif field == "maximum":
+            attr = attr._replace(maximum=number)
+        elif field == "soft_minimum":
+            attr = attr._replace(soft_minimum=number)
+        else:
+            attr = attr._replace(soft_maximum=number)
+        # A hard limit past the default takes the default along
+        if flag == "minValue" and default < number:
+            default = number
+        if flag == "maxValue" and default > number:
+            default = number
+    low = attr.minimum if attr.has(sc.MINIMUM) else None
+    high = attr.maximum if attr.has(sc.MAXIMUM) else None
+    if low is not None and high is not None and low > high:
+        raise NotImplementedError("addAttr edit of limits that cross")
+    if "defaultValue" in flags:
+        given = float(flags["defaultValue"])
+        # Maya ignores a default past the limits
+        if (low is None or given >= low) and (high is None or given <= high):
+            default = given
+    kept = None
+    if default != float(attr.default or 0):
+        if attr.has(sc.MULTI):
+            raise NotImplementedError(f"addAttr edit of the default of {attribute}")
+        # The plug keeps the value it had, which a file stores once it is
+        # not the default
+        kept = node.attr(attribute).value
+    flags_bytes = _with(attr, sc.DEFAULT, bool(default))
+    attr = attr._replace(default=default or None, flags=flags_bytes)
+    scene._edit_attribute(node, attr)
+    if kept is not None:
+        node.attr(attribute)._write(kept)
 
 
 def delete_attr(

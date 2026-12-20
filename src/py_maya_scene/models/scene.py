@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         ConnectionRecord,
         InstanceRecord,
         Plugin,
+        RelationshipRecord,
         SceneStorage,
     )
     from ..units import Units
@@ -632,6 +633,18 @@ class Scene:
         self._before_edit()
         for attr in attrs:
             node._record.add_attribute(attr)
+        node._forget_attributes()
+
+    def _relate(self, kind: str, node: str, plugs: list[str]) -> RelationshipRecord:
+        """Add a `relationship`, as a light link, with no check."""
+        self._before_edit()
+        return self._storage.add_relationship(kind, node, plugs)
+
+    def _edit_attribute(self, node: Node, attr: Attr) -> None:
+        """Write the `ATTR` of an attribute the file adds to a node again,
+        with no check."""
+        self._before_edit()
+        node._record.replace_attribute(attr)
         node._forget_attributes()
 
     def _remove_attribute(self, node: Node, attribute: Attribute) -> None:

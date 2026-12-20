@@ -199,8 +199,7 @@ class Document:
         for position in sorted(replacements, reverse=True):
             token = tokens[position]
             text = text[: token.start] + replacements[position] + text[token.end :]
-        self._edited[index] = text
-        self._tokens_cached -= len(self._tokens_cache.pop(index, ()))
+        self.replace(index, text)
 
     def insert_after(self, index: int, text: str) -> int:
         """Add the statement `text`, with the whitespace before it, right after
@@ -251,6 +250,10 @@ class Document:
         text = self.statement(index)
         tokens = self.tokens(index)
         text = text[: tokens[first - 1].end] + text[tokens[last].end :]
+        self.replace(index, text)
+
+    def replace(self, index: int, text: str) -> None:
+        """Write `text` in place of statement `index`, which keeps its command."""
         self._edited[index] = text
         self._tokens_cached -= len(self._tokens_cache.pop(index, ()))
 

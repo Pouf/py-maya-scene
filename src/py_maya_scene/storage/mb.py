@@ -311,6 +311,26 @@ class MbNode(NodeRecord):
                 position = index + 1
         chunks.insert(position, Chunk(b"ATTR", encode_attr(attr)))
 
+    def _attr_chunk(self, long_name: str) -> Chunk | None:
+        """The `ATTR` chunk of an attribute the file adds."""
+        name = long_name.encode("utf-8")
+        for chunk in self._group.chunks:
+            if not isinstance(chunk, Chunk) or chunk.tag != b"ATTR":
+                continue
+            # Only the chunks that hold the name are worth decoding
+            if name in chunk.data and decode_attr(chunk.data).long_name == long_name:
+                return chunk
+        return None
+
+    def added_attr(self, long_name: str) -> Attr | None:
+        chunk = self._attr_chunk(long_name)
+        return None if chunk is None else decode_attr(chunk.data)
+
+    def replace_attribute(self, attr: Attr) -> None:
+        chunk = self._attr_chunk(attr.long_name)
+        assert chunk is not None  # an attribute the file adds
+        chunk.data = encode_attr(attr)
+
     def remove_attributes(self, long_names: Collection[str]) -> None:
         kept = []
         for chunk in self._group.chunks:
@@ -722,6 +742,26 @@ class MbScene(SceneStorage):
                 MbRelationship(c) for c in self._links if c.tag == b"RELA"
             ]
         return self._relationship_records
+
+    def add_relationship(
+        self, kind: str, node: str, plugs: Sequence[str]
+    ) -> RelationshipRecord:
+        for text in (node, *plugs):
+            self.check_text(text, False)
+        records = self.relationships()
+        if not records:
+            raise NotImplementedError("a first relationship")
+        last = cast(MbRelationship, records[-1])._chunk
+        chunk = Chunk(b"RELA", encode_relationship(kind, node, list(plugs)))
+        # Right after the last one, in its group
+        for group in self._link_groups:
+            if last in group.chunks:
+                group.chunks.insert(group.chunks.index(last) + 1, chunk)
+                break
+        self._links.insert(self._links.index(last) + 1, chunk)
+        record = MbRelationship(chunk)
+        records.append(record)
+        return record
 
     def remove_relationship(self, record: RelationshipRecord) -> None:
         assert isinstance(record, MbRelationship)  # a record of this storage

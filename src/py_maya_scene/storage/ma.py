@@ -847,6 +847,32 @@ class MaNode(NodeRecord):
         statement = f"{document.newline}\taddAttr {document.encode(text)};"
         self._attributes.append(document.insert_after(after, statement))
 
+    def _addattr(self, long_name: str) -> tuple[int, AddAttr] | None:
+        """The `addAttr` statement of an attribute the file adds, with its flags."""
+        document = self._document
+        for index in self._statements():
+            if document.command(index) != "addAttr":
+                continue
+            arguments = AddAttr(document, document.tokens(index))
+            if (arguments.text("-ln") or arguments.text("-sn")) == long_name:
+                return index, arguments
+        return None
+
+    def added_attr(self, long_name: str) -> Attr | None:
+        found = self._addattr(long_name)
+        return None if found is None else attr_from_addattr(found[1])
+
+    def replace_attribute(self, attr: Attr) -> None:
+        document = self._document
+        found = self._addattr(attr.long_name)
+        assert found is not None  # an attribute the file adds
+        index = found[0]
+        text = " ".join(addattr_words(attr))
+        self._storage.check_text(text, False)
+        old = document.statement(index)
+        lead = old[: old.index("addAttr")]
+        document.replace(index, f"{lead}addAttr {document.encode(text)};")
+
     def remove_attributes(self, long_names: Collection[str]) -> None:
         document = self._document
         for index in self._statements():
@@ -1441,6 +1467,20 @@ class MaScene(SceneStorage):
 
     def relationships(self) -> list[RelationshipRecord]:
         return [MaRelationship(self._document, i) for i in self._relationships]
+
+    def add_relationship(
+        self, kind: str, node: str, plugs: Sequence[str]
+    ) -> RelationshipRecord:
+        document = self._document
+        for text in (node, *plugs):
+            self.check_text(text, False)
+        if not self._relationships:
+            raise NotImplementedError("a first relationship")
+        words = [_literal(document, word) for word in (kind, node, *plugs)]
+        statement = f"{document.newline}relationship {' '.join(words)};"
+        index = document.insert_after(self._relationships[-1], statement)
+        self._relationships.append(index)
+        return MaRelationship(document, index)
 
     def remove_relationship(self, record: RelationshipRecord) -> None:
         assert isinstance(record, MaRelationship)  # a record of this storage

@@ -12,12 +12,15 @@ from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year, type_chain
 from ..resolvers.type_details import creation
 from .attributes import _drivers
-from .connections import instanced
-from .edits import _kept, legal_name
+from .connections import CONVERSIONS, instanced
+from .edits import _kept, connect_attr, disconnect_attr, legal_name, next_name
 from .flags import check_flags, strings
-from .nodes import has_attribute, is_member
+from .nodes import has_attribute, is_startup, makes_member
+from .transforms import kept_values, world_matrix, write
 
 if TYPE_CHECKING:
+    from typing import Callable
+
     from ..models.attribute import Attribute
     from ..models.node import Node
     from ..models.scene import Scene
@@ -42,10 +45,6 @@ _PLACING = {
 
 # Kinds of data a shape is made of, which no file tells while a node gives it
 _SHAPE_KINDS = frozenset(("mesh", "nurbsCurve", "nurbsSurface", "lattice", "subd"))
-
-
-def _used(scene: Scene, name: str) -> bool:
-    return name in scene._names() or name in DEFAULT_NODES
 
 
 def _shared(scene: Scene, name: str, dag: bool) -> bool:
@@ -74,26 +73,34 @@ def _taken(scene: Scene, name: str, dag: bool, parent: Node | None) -> bool:
     return False
 
 
-def _next_name(scene: Scene, name: str) -> str:
-    """The name with the next number at its end that no node has."""
-    stem = name.rstrip("0123456789")
-    number = int(name[len(stem) :] or 0)
-    while True:
-        number += 1
-        if not _used(scene, f"{stem}{number}"):
-            return f"{stem}{number}"
-
-
 def _free_name(scene: Scene, name: str, dag: bool, parent: Node | None) -> str:
     if _taken(scene, name, dag, parent):
-        return _next_name(scene, name)
+        return next_name(scene, name)
     return name
 
 
 def create_node(
+    scene: Scene,
+    names: Names,
+    wiring: Callable[[], Wiring],
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+) -> Node | None:
+    """The node `createNode` makes, with the connections Maya makes along,
+    None for a shared node that exists."""
+    node = _new_node(scene, names, args, flags)
+    if node is None:
+        return None
+    made = creation(node.type, scene.version)
+    assert made is not None  # a type `_new_node` knows
+    for source, attribute in made.connections:
+        connect_attr(scene, wiring(), (source, f"{node.path}.{attribute}"), {})
+    return node
+
+
+def _new_node(
     scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Node | None:
-    """The node `createNode` makes, None for a shared node that exists."""
     check_flags("createNode", flags, ("name", "parent", "shared", "skipSelect"))
     types = strings(args)
     if not types:
@@ -134,31 +141,18 @@ def create_node(
             # The transform takes the namespace of the shape
             namespace = "" if name is None else name.rpartition(":")[0]
             stem = f"{namespace}:{made.parent}" if namespace else made.parent
-            holder = _next_name(scene, stem)
+            holder = next_name(scene, stem)
         parent = scene._create_node("transform", holder, None)
     if name is None:
-        name = _next_name(scene, made.name)
+        name = next_name(scene, made.name)
     else:
         name = _free_name(scene, name, dag, parent)
     return scene._create_node(node_type, name, parent, bool(flags.get("shared")))
 
 
-def _picked(scene: Scene, names: Names, word: str) -> list[Named]:
-    """The nodes `delete` and `parent` take for a word."""
-    try:
-        return names.pick(word)
-    except TypeError:
-        if maya_year(scene.version) < 2025:
-            # Maya 2022 takes a name it cannot read for a path
-            raise ValueError(f"Invalid path '{word}'.") from None
-        raise
-
-
 def _protected(scene: Scene, node: Node) -> bool:
     """Whether Maya refuses to delete the node, one every scene has."""
-    if node.is_default or DEFAULT_NODES.get(node.name) == node.type:
-        return True
-    return node.name in default_node_names(scene.version)
+    return is_startup(node) or node.name in default_node_names(scene.version)
 
 
 def _element(plug: Plug) -> str | None:
@@ -246,10 +240,10 @@ class _Removal:
                 outputs += 1
                 continue
             inputs += 1
-            first = destination.attribute.partition(".")[0].partition("[")[0]
-            if first == "dnsm" or (first == "dsm" and is_member(source)):
+            if makes_member(source, destination):
                 members += 1
-            targets += first == "tg"
+            if destination.attribute.partition(".")[0].partition("[")[0] == "tg":
+                targets += 1
         chain = type_chain(node.type, scene.version)
         if "objectSet" in chain:
             # A set goes with its last member
@@ -265,20 +259,12 @@ class _Removal:
         return False
 
 
-def delete(
-    scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> None:
-    check_flags("delete", flags, ())
+def _plan(
+    scene: Scene, wiring: Wiring, targets: list[Named]
+) -> tuple[_Removal, list[tuple[Attribute, Any]]] | None:
+    """What `delete` takes away and what the plugs that stay keep, after
+    every refusal. None when it takes nothing away."""
     names = wiring.names
-    targets: list[Named] = []
-    for word in strings(args):
-        node_name, dot, attribute = word.partition(".")
-        if not dot:
-            targets += _picked(scene, names, word)
-            continue
-        # Maya deletes no plug, and raises nothing for one that exists
-        if not any(has_attribute(node, attribute) for node, _ in names.find(node_name)):
-            raise ValueError(f"No object matches name: {word}")
     removal = _Removal(scene, wiring)
     locked = None
     protected = False
@@ -291,9 +277,6 @@ def delete(
         if node.locked:
             locked = locked or names.name(node, path)
             continue
-        if node.type == "unitConversion":
-            # Maya connects its source to its destination in its place
-            raise NotImplementedError(f"delete of the conversion node {node.name}")
         subtree = scene._subtree(node)
         held = False
         for below in subtree[1:]:
@@ -306,7 +289,7 @@ def delete(
         # Maya raises for a locked node only when no node it keeps silently came too
         if locked is not None and not protected:
             raise RuntimeError(f"Cannot delete locked node '{locked}'.")
-        return
+        return None
     doomed = removal.doomed
     for node in doomed.values():
         if node.type == "reference":
@@ -357,6 +340,38 @@ def delete(
                     f"delete of {source.node.name}, which drives the locked {element}"
                 )
         kept.append((element, value))
+    return removal, kept
+
+
+def delete(
+    scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    check_flags("delete", flags, ())
+    names = wiring.names
+    targets: list[Named] = []
+    for word in strings(args):
+        node_name, dot, attribute = word.partition(".")
+        if not dot:
+            targets += names.picked(word)
+            continue
+        # Maya deletes no plug, and raises nothing for one that exists
+        if not any(has_attribute(node, attribute) for node, _ in names.find(node_name)):
+            raise ValueError(f"No object matches name: {word}")
+    plan = _plan(scene, wiring, targets)
+    if plan is None:
+        return
+    bypassed = False
+    for node, _ in targets:
+        if node.type in CONVERSIONS and id(node) in plan[0].doomed:
+            # Maya connects the source of a conversion node to its
+            # destinations before it deletes it, which changes what the
+            # others keep
+            bypassed = _bypass(wiring, node) or bypassed
+    if bypassed:
+        plan = _plan(scene, wiring, targets)
+        assert plan is not None  # the same nodes go
+    removal, kept = plan
+    doomed = removal.doomed
     records = []
     for position in sorted(removal.cut):
         record = wiring.record(position)
@@ -380,6 +395,29 @@ def delete(
                         node._record.remove_record(record)
         node._forget_attributes()
     scene._remove_nodes(list(doomed.values()))
+
+
+def disconnect(
+    scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> str:
+    """`disconnectAttr`, which deletes a conversion node the connection went
+    through, as Maya does."""
+    told, middle = disconnect_attr(scene, wiring, args, flags)
+    if middle is not None:
+        delete(scene, wiring, (middle.name,), {})
+    return told
+
+
+def _bypass(wiring: Wiring, node: Node) -> bool:
+    """Connect the source of a conversion node to its destinations, through
+    a new node where the units differ, as Maya does before deleting it.
+    Whether it connected any."""
+    sources, destinations = wiring.ends(node)
+    for source in sources:
+        for destination in destinations:
+            plugs = (wiring.name(source), wiring.name(destination))
+            connect_attr(wiring.names.scene, wiring, plugs, {"force": True})
+    return bool(sources and destinations)
 
 
 def _plain(scene: Scene, node: Node | None) -> bool:
@@ -409,13 +447,18 @@ def _plain(scene: Scene, node: Node | None) -> bool:
 
 
 def parent(
-    scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
+    scene: Scene,
+    names: Names,
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+    wiring: Callable[[], Wiring],
 ) -> list[Node] | None:
-    """The nodes `parent` moved, None when it moved none."""
+    """The nodes `parent` moved, None when it moved none. `wiring` is read
+    for the values that keep a node in its place only."""
     check_flags("parent", flags, ("relative", "world", "shape", "absolute"))
     found: list[Node] = []
     for word in strings(args):
-        for node, _ in _picked(scene, names, word):
+        for node, _ in names.picked(word):
             if node not in found:
                 found.append(node)
     target = None
@@ -459,6 +502,8 @@ def parent(
                 )
             above = above.parent
     moved = []
+    kept = {}
+    target_world = None
     for node in children:
         if node.parent is target:
             # Maya skips a node that is there already
@@ -473,10 +518,10 @@ def parent(
                 raise NotImplementedError(f"parent of {node.name}, above an instance")
         if not flags.get("relative"):
             if not (_plain(scene, node.parent) and _plain(scene, target)):
-                raise NotImplementedError(
-                    f"parent of {node.path} that keeps its place, under transforms "
-                    "that move it"
-                )
+                # Maya changes the values of the node to keep its place
+                if target_world is None and target is not None:
+                    target_world = world_matrix(wiring(), target, target.path)
+                kept[id(node)] = kept_values(wiring(), node, target_world)
         moved.append(node)
     if not moved:
         if maya_year(scene.version) < 2025:
@@ -488,4 +533,6 @@ def parent(
         if name != node.name:
             node.rename(name, shapes=not node._is_shape)
         scene._reparent(node, target)
+        if id(node) in kept:
+            write(wiring(), node, kept[id(node)])
     return moved

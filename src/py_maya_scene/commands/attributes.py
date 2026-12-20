@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
 from ..models.attribute import _overlap
@@ -13,8 +14,8 @@ from ..resolvers.type_details import (
     attribute_details,
     attribute_order,
 )
-from ..units import TICKS_PER_SECOND
-from .connections import Plug, instanced, plug_at
+from ..units import CONVERSION_TICKS, TICKS_PER_SECOND
+from .connections import CONVERSIONS, Plug, instanced, plug_at
 from .flags import check_flags, strings
 from .nodes import absent_attributes, has_attribute, having, is_a, long_name, owner
 
@@ -44,6 +45,8 @@ _HIDDEN_DATA = frozenset(
 )
 # Multis of ids their node keeps, by node type. Files store every id but 0
 _KEPT_IDS = {"displayLayerManager": "dli", "renderLayerManager": "rlmi"}
+# The matrices a DAG node computes, by short name
+_MATRICES = frozenset(("m", "im", "xm", "wm", "wim", "pm", "pim"))
 # The plugs a chain of connections went through
 Seen = frozenset
 
@@ -80,9 +83,35 @@ def _drivers(wiring: Wiring, attribute: Attribute) -> list[tuple[Attribute, Plug
 
 
 def _converts(attribute: Attribute) -> bool:
-    """Whether the plug is the output of a `unitConversion` node, which Maya
-    puts between two plugs of different units."""
-    return attribute.node.type == "unitConversion" and attribute.name == "o"
+    """Whether the plug is the output of a conversion node, which Maya puts
+    between two plugs of different units."""
+    return attribute.node.type in CONVERSIONS and attribute.name == "o"
+
+
+def _conversion_numbers(wiring: Wiring, output: Attribute, seen: Seen) -> list[float]:
+    """The numbers the output of a conversion node gives, one per child of
+    its input, in the units connections pass."""
+    node = output.node
+    factor = float(node.attr("cf").value)
+    for driven, source in _drivers(wiring, node.attr("i")):
+        if driven.name != "i":
+            continue
+        driver = source.node.attr(instanced(source))
+        spec = driver.spec
+        drivers = [driver]
+        if spec is not None and spec.children:
+            drivers = [_child(driver, name) for name in spec.children]
+        numbers = []
+        for plug in drivers:
+            number = _internal(wiring, plug, seen)
+            if plug.spec is not None and plug.spec.kind == "time":
+                number *= CONVERSION_TICKS / TICKS_PER_SECOND
+            number *= factor
+            if node.type == "unitToTimeConversion":
+                number *= TICKS_PER_SECOND / CONVERSION_TICKS
+            numbers.append(number)
+        return numbers
+    raise NotImplementedError(f"{output} has no connected input")
 
 
 def _curve_output(attribute: Attribute) -> bool:
@@ -126,6 +155,11 @@ def _held(wiring: Wiring, attribute: Attribute) -> Any:
         if node._added(spec.short_name) is not None:
             # No node computes an attribute a file added, it keeps its default
             return attribute._default(spec.short_name)
+    if spec is not None and spec.short_name in _MATRICES and node.is_dag:
+        # Transforms read the values that place them through this module
+        from .transforms import plug_matrix
+
+        return plug_matrix(wiring, attribute)
     return attribute.value
 
 
@@ -160,12 +194,10 @@ def _internal(wiring: Wiring, attribute: Attribute, seen: Seen) -> float:
     radians and ticks."""
     node = attribute.node
     if _converts(attribute):
-        factor = node.attr("cf").value
-        for driven, source in _drivers(wiring, node.attr("i")):
-            if driven.name == "i":
-                driver = source.node.attr(instanced(source))
-                return _internal(wiring, driver, seen) * float(factor)
-        raise NotImplementedError(f"{attribute} has no connected input")
+        numbers = _conversion_numbers(wiring, attribute, seen)
+        if len(numbers) != 1:
+            raise NotImplementedError(f"{attribute} is not one number")
+        return numbers[0]
     spec = attribute.spec
     if spec is not None and spec.kind in _ANY_KINDS:
         number = _passed(wiring, attribute, seen)
@@ -187,6 +219,16 @@ def _given(wiring: Wiring, attribute: Attribute, driver: Attribute, seen: Seen) 
         raise NotImplementedError(f"{driver} drives {attribute}, Maya computes it")
     if spec is not None and spec.kind == other.kind and not _converts(driver):
         return _resolved(wiring, driver, seen)
+    if spec is not None and spec.children and _converts(driver):
+        numbers = _conversion_numbers(wiring, driver, seen)
+        if len(numbers) != len(spec.children):
+            raise NotImplementedError(f"{driver} drives {attribute}, of another kind")
+        values = []
+        for name, number in zip(spec.children, numbers):
+            child = _child(attribute, name)
+            kind = child.spec.kind if child.spec is not None else None
+            values.append(child._convert(number, kind, True))
+        return tuple(values)
     if spec is not None and spec.children and len(other.children) == len(spec.children):
         # Compounds of other kinds of number, `double3` into `float3`
         values = []
@@ -221,6 +263,14 @@ def _resolved(wiring: Wiring, attribute: Attribute, seen: Seen) -> Any:
         driver = source.node.attr(instanced(source))
         if driven._path == path:
             return _given(wiring, attribute, driver, seen)
+        if len(driven._path) < len(path) and _converts(driver):
+            # A child of a compound a conversion node drives
+            children = driven.spec.children if driven.spec is not None else ()
+            name, index = path[-1]
+            direct = len(path) == len(driven._path) + 1 and index is None
+            if not direct or name not in children:
+                raise NotImplementedError(f"{attribute} is under a connected attribute")
+            return _given(wiring, driven, driver, seen)[children.index(name)]
         if len(driven._path) < len(path):
             child = _matching_child(driven, attribute, driver)
             return _given(wiring, attribute, child, seen)
@@ -307,9 +357,9 @@ def _element_number(wiring: Wiring, element: Attribute, seen: Seen) -> float:
     raise RuntimeError(_MIXED)
 
 
-def _elements(wiring: Wiring, attribute: Attribute, seen: Seen) -> tuple[float, ...]:
-    """The numbers `getAttr` gives for a multi named with no index, one for
-    each element Maya has, those the file sets or connects."""
+def _indices(wiring: Wiring, attribute: Attribute) -> list[int]:
+    """The indices of the elements Maya has of a multi named with no index,
+    those the file sets or connects."""
     node = attribute.node
     stored = attribute._element_indices()
     if stored and attribute._in_internal_multi():
@@ -329,8 +379,15 @@ def _elements(wiring: Wiring, attribute: Attribute, seen: Seen) -> tuple[float, 
             index = path[level][1]
             if index is not None:
                 indices.add(index[0])
+    return sorted(indices)
+
+
+def _elements(wiring: Wiring, attribute: Attribute, seen: Seen) -> tuple[float, ...]:
+    """The numbers `getAttr` gives for a multi named with no index, one for
+    each element Maya has."""
+    node = attribute.node
     numbers = []
-    for index in sorted(indices):
+    for index in _indices(wiring, attribute):
         element = node.attr(f"{attribute.name}[{index}]")
         numbers.append(_element_number(wiring, element, seen))
     return tuple(numbers)
@@ -491,7 +548,16 @@ def _locked_around(attribute: Attribute) -> bool:
     return False
 
 
-_GET_FLAGS = ("lock", "keyable", "channelBox", "settable", "type", "asString")
+_GET_FLAGS = (
+    "lock",
+    "keyable",
+    "channelBox",
+    "settable",
+    "type",
+    "asString",
+    "multiIndices",
+    "size",
+)
 
 
 def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
@@ -510,13 +576,13 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
     if flags.get("channelBox"):
         return attribute.channel_box
     if flags.get("settable"):
-        # An animated attribute stays settable
-        for _, source in _drivers(wiring, attribute):
-            if not is_a(source.node, "animCurve"):
-                return False
-        return not _locked_around(attribute)
+        return _settable(wiring, attribute)
     if flags.get("type"):
         return _type_name(attribute)
+    if flags.get("size"):
+        return len(_indices(wiring, attribute)) if attribute._is_array() else 1
+    if flags.get("multiIndices"):
+        return (_indices(wiring, attribute) or None) if attribute._is_array() else None
     if flags.get("asString"):
         names = _details(attribute).enum_names
         if spec is None or spec.kind != "enum" or names is None:
@@ -526,6 +592,15 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
             raise NotImplementedError("getAttr asString but on a named enum value")
         return _enum_fields(names)[value]
     return _shown(wiring, attribute, frozenset())
+
+
+def _settable(wiring: Wiring, attribute: Attribute) -> bool:
+    """Whether `setAttr` takes a value for the plug. An animated plug
+    stays settable."""
+    for _, source in _drivers(wiring, attribute):
+        if not is_a(source.node, "animCurve"):
+            return False
+    return not _locked_around(attribute)
 
 
 def _listed(node: Node) -> list[tuple[str, str]]:
@@ -560,7 +635,28 @@ def _listed(node: Node) -> list[tuple[str, str]]:
     return found
 
 
-_LIST_FLAGS = ("userDefined", "keyable", "locked", "channelBox")
+_LIST_FLAGS = (
+    "userDefined",
+    "keyable",
+    "locked",
+    "unlocked",
+    "channelBox",
+    "scalar",
+    "hasData",
+    "string",
+    "shortNames",
+)
+
+
+def _scalar(attribute: Attribute) -> bool:
+    """Whether the attribute holds one number, which `listAttr -scalar`
+    lists. Maya counts its addresses as numbers."""
+    spec = attribute.spec
+    if spec is None or spec.children:
+        return False
+    if spec.kind == "other":
+        return _details(attribute).type_name == "addr"
+    return spec.kind in NUMBER_KINDS
 
 
 def list_attr(
@@ -570,19 +666,36 @@ def list_attr(
     nodes = []
     for name in strings(args):
         nodes += names.pick(name)
+    patterns = strings((flags["string"],)) if "string" in flags else []
     found = []
     for node, _ in nodes:
         added = set(node._added_names.values())
         for shown, path in _listed(node):
             if flags.get("userDefined") and path.split(".")[0] not in added:
                 continue
+            leaf = shown.rpartition(".")[2]
+            if patterns and not any(fnmatchcase(leaf, p) for p in patterns):
+                continue
             attribute = node.attr(path)
             if flags.get("keyable") and not attribute.keyable:
                 continue
             if flags.get("locked") and not attribute.locked:
                 continue
+            if flags.get("unlocked") and attribute.locked:
+                continue
             if flags.get("channelBox") and not attribute.channel_box:
                 continue
+            if flags.get("scalar") and not _scalar(attribute):
+                continue
+            spec = attribute.spec
+            if flags.get("hasData") and spec is not None and spec.kind == "message":
+                continue
+            if flags.get("shortNames"):
+                # The multis the attribute is in, then its own name
+                specs = node._specs()
+                parts = path.split(".")
+                kept = [part for part in parts[:-1] if specs[part].multi]
+                shown = ".".join([*kept, parts[-1]])
             found.append(shown)
     return found or None
 
@@ -640,16 +753,17 @@ def _defaults(attribute: Attribute) -> list[float] | None:
 
 def _own_limits(attribute: Attribute) -> dict[str, float | None]:
     """The hard and soft limits of an attribute by `attributeQuery` flag.
-    The hard limits of an enum are its first and last fields."""
+    The hard limits of an enum of the node type are its first and last
+    fields, an added one keeps those its `addAttr` gives."""
     spec = attribute.spec
     assert spec is not None  # the caller found the attribute by its spec
     added = attribute.node._added(spec.short_name)
     details = _details(attribute)
-    if details.enum_names is not None:
+    if added is not None:
+        hard = (added.minimum, added.maximum)
+    elif details.enum_names is not None:
         fields = list(_enum_fields(details.enum_names))
         hard = (float(min(fields)), float(max(fields)))
-    elif added is not None:
-        hard = (added.minimum, added.maximum)
     elif spec.fields:
         hard = (float(min(spec.fields)), float(max(spec.fields)))
     else:

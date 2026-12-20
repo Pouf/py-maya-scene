@@ -226,6 +226,16 @@ class NodeRecord(ABC):
         """Remove the `addAttr` records of attributes the file added."""
 
     @abstractmethod
+    def added_attr(self, long_name: str) -> Attr | None:
+        """The `ATTR` of an attribute the file adds to the node, None when
+        it adds none of that long name."""
+
+    @abstractmethod
+    def replace_attribute(self, attr: Attr) -> None:
+        """Write `attr` in place of the `addAttr` record of the attribute of
+        its long name the file added."""
+
+    @abstractmethod
     def remove_record(self, record: AttributeRecord) -> None: ...
 
     @abstractmethod
@@ -315,6 +325,12 @@ class UnstoredNodeRecord(NodeRecord):
         raise NotImplementedError(f"the file does not name {self.name}")
 
     def remove_attributes(self, long_names: Collection[str]) -> None:
+        raise NotImplementedError(f"the file does not name {self.name}")
+
+    def added_attr(self, long_name: str) -> Attr | None:
+        return None
+
+    def replace_attribute(self, attr: Attr) -> None:
         raise NotImplementedError(f"the file does not name {self.name}")
 
     def remove_record(self, record: AttributeRecord) -> None:
@@ -582,6 +598,12 @@ class SceneStorage(ABC):
 
     @abstractmethod
     def relationships(self) -> list[RelationshipRecord]: ...
+
+    @abstractmethod
+    def add_relationship(
+        self, kind: str, node: str, plugs: Sequence[str]
+    ) -> RelationshipRecord:
+        """Add a `relationship` after the last one."""
 
     @abstractmethod
     def remove_relationship(self, record: RelationshipRecord) -> None: ...

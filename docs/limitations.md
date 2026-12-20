@@ -54,12 +54,13 @@ out of attribute records, where `.ma` writes `setAttr` statements.
 
 ## Commands
 
-`Scene.cmds` answers `ls`, `objExists`, `nodeType`, `listRelatives`,
-`listConnections`, `connectionInfo`, `isConnected`, `getAttr`, `listAttr`,
-`attributeQuery`, `referenceQuery`, `sets -query`, `lockNode -query`,
-`currentUnit -query`, `fileInfo -query`, `namespaceInfo` and the scene name,
-type and references of `file -query` as Maya does for the same file opened
-without loading its references. Each is checked against Maya 2022 and 2025
+`Scene.cmds` answers `ls`, `objExists`, `nodeType`, `objectType`,
+`listRelatives`, `listConnections`, `connectionInfo`, `isConnected`,
+`getAttr`, `listAttr`, `attributeQuery`, `addAttr -query`, `referenceQuery`,
+`sets -query`, `lockNode -query`, `xform -query`, `currentUnit -query`,
+`currentTime -query`, `fileInfo -query`, `namespaceInfo` and the scene
+name, type and references of `file -query` as Maya does for the same file
+opened without loading its references. Each is checked against Maya 2022 and 2025
 on every fixture. Not everything Maya knows is in a file:
 
 - Maya's own default nodes (`time1`, `lambert1`, `initialShadingGroup`...) and
@@ -115,12 +116,23 @@ on every fixture. Not everything Maya knows is in a file:
   below one. Maya shows another number for a whole number beyond 32 bits,
   py_maya_scene shows the stored one. Edits on the references of a
   referenced file are not listed, as in Maya while it is not loaded.
-- `sets -query` lists members in file order, Maya orders them its own way.
+- `sets -query` lists members in file order, Maya orders them its own way,
+  and so does `select` of a set.
+- `getAttr` of the matrices of a transform and `xform` compute them as Maya
+  does, up to the last bits of a number. A node placed by a connection Maya
+  computes, as a constraint, raises `NotImplementedError`, and so does
+  `xform -boundingBox` and `exactWorldBoundingBox`, which need the points
+  of shapes.
+- `listAttr -multi`, `-settable` and `-category`, `ls -visible` and
+  `lockNode -lockName` are not handled. Maya lists for `-multi` the
+  elements it made, which depends on what was asked before.
+- `addAttr -query -exists` of an attribute of the node type is not handled.
 - The commands that need the scene evaluated are not handled.
 
 `Scene.cmds` also edits with `setAttr`, `rename`, `lockNode`, `fileInfo`,
 `connectAttr`, `disconnectAttr`, `addAttr`, `deleteAttr`, `createNode`,
-`delete` and `parent`.
+`delete`, `parent`, `select`, `sets`, `shadingNode`, `xform`, `move`,
+`rotate` and `scale`.
 After each edit the scene, the file it saves and the file it converts to
 answer what Maya answers after the same edit, and Maya 2022 and 2025 read
 the saved files back with those answers. What they refuse where Maya does
@@ -138,21 +150,17 @@ not, with `NotImplementedError`:
   `lockName` and `lockUnpublished` flags.
 - A number that does not fit its kind (40000 for a `short`) raises
   `RuntimeError`. Maya wraps it around.
-- `connectAttr` between a length, an angle or a time and a number of
-  another unit, where Maya puts a `unitConversion` node. A scene in
-  centimetres connects a length to a plain number with no such node, and so
-  does `connectAttr`.
 - `connectAttr` from a compound to one number and from a message to a
   number, which Maya makes, and on a name several nodes have, of which Maya
   takes one.
-- `connectAttr -force` over a connection Maya makes itself or over a
-  `unitConversion` node, and `disconnectAttr` through such a node. Maya
-  deletes the node.
+- `connectAttr -force` over a connection Maya makes itself, and between
+  compounds whose children are in different units.
 - `disconnectAttr` when the destination would keep a value Maya computes,
   as the output of a constraint, or data with no setter, as a mesh, or
   what it was passed, as the input of a `unitConversion` node.
-- `addAttr -edit` and `-query`, and `addAttr` on a default node the file
-  does not name yet.
+- `addAttr` on a default node the file does not name yet, and `addAttr
+  -edit` of `hasMaxValue` and `hasSoftMinValue`, of the limits of what
+  holds no number, of limits that cross, and of the default of a multi.
 - `deleteAttr` of an attribute that holds a file name, and of one an
   animation curve or a `unitConversion` node is connected to, which Maya
   deletes with it.
@@ -161,18 +169,44 @@ not, with `NotImplementedError`:
   shape or under an instanced node, its `skipNotify` flag, and a name that
   starts with `|` given with a parent, which Maya numbers.
 - `delete` that takes along a constraint or the history of a shape, which
-  leave values and a shape Maya computed, of a `unitConversion` node, in
-  whose place Maya connects its source to its destination, of a reference
-  node, of an instanced node, of a node a reference edit names, and its
+  leave values and a shape Maya computed, of a reference node, of an instanced node, of a node a reference edit names, and its
   flags (`constructionHistory`, `channels`...).
 - `parent` of a node outside the DAG, which Maya takes for the members of
   a set, of an instanced node or of a node above one, after which Maya
   lists the instance by another path, of a node under a shape or under a
   shape, of a shape under its own transform, after which Maya moves the
-  transform under another node given, with `addObject`, and without `relative`
-  when a parent moves the node, since Maya then changes its values to keep
-  it in place. Without `relative` under parents that move nothing, the node
-  moves as with it.
+  transform under another node given, and with `addObject`. Without
+  `relative` under parents that move it, a joint, a node with pivots or a
+  rotate axis, and a node whose translation, rotation, scale or shear a
+  connection gives, are refused. Without `relative` under parents that move
+  nothing, the node moves as with it.
+- `select` of a pattern, which Maya also finds the hidden nodes for, and
+  of an instanced node, which Maya selects by its path.
+- `sets` of components and plugs, `sets -renderable` of members, and a set
+  made with no name. A plugin shape given to a shading group.
+- `rotate` and `scale` of a node whose parents turn or scale it, but a
+  relative `rotate`. `move -objectSpace` of a node that turns or scales,
+  `xform -worldSpace -scale`, and `xform` edits of pivots, shear and the
+  bounding box. `xform -query` of a set or a pattern, which Maya takes the
+  members of, and of a node whose world matrix has no scale on an axis.
+- `addAttr -query` of a path below an attribute of the node type, which
+  Maya answers for some and raises for others, and `addAttr` of a `byte`
+  or `char` whose default falls out of 0 to 255, which Maya gives and then
+  reads back as zero.
+- `setAttr` of `renderLayerManager.currentRenderLayer`, which takes the
+  number of a render layer only.
+- `xform`, `move`, `rotate` and `scale` of a node whose translation,
+  rotation, scale or shear an animation curve gives, which Maya sets until
+  it reads the curve again, as `setAttr`. `addAttr -edit -hasMinValue
+  true` and `-hasMaxValue true`, of `-category` on an attribute that has
+  some, and of `-indexMatters`. `parent` of a node named alone under
+  itself as the node selected last.
+
+`getAttr` of a plug that takes any data, as a shading group's
+`surfaceShader`, gives `None` once it is disconnected. Maya keeps what it
+was passed until the file is read again, the plug is not stored.
+- `connectAttr` of a number to a compound of numbers in another unit,
+  which Maya connects through a conversion node.
 
 Some node types refuse connections by rules of their own, as Alembic's
 cache node refuses its own `nodeState`. `connectAttr` makes those
@@ -259,4 +293,4 @@ Maya 2018 to 2025 (`FOR8` files).
 
 ## Not available yet
 
-- `sets` that adds or removes members
+- `sets` that adds or removes components

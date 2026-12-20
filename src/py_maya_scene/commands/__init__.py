@@ -4,9 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..resolvers.type_details import creation
-from . import attributes, connections, edits, node_edits, nodes, references, scenes
-from .flags import long_flags
+from . import (
+    attributes,
+    connections,
+    edits,
+    node_edits,
+    nodes,
+    references,
+    scenes,
+    selection,
+    set_edits,
+    transforms,
+)
+from .flags import long_flags, numbers_and_names, strings
 from .names import Names
 
 if TYPE_CHECKING:
@@ -32,6 +42,7 @@ class Commands:
         self._resets = -1
         # Compounds `addAttr` holds until their children are added
         self._compounds: dict[tuple[int, str], edits.Compound] = {}
+        self._selection = selection.Selection(scene)
 
     def _node_names(self) -> Names:
         if self._names is None:
@@ -46,11 +57,36 @@ class Commands:
             self._resets = self._scene._resets
         return self._wiring
 
+    def _or_selected(
+        self, args: tuple[Any, ...], moving: bool = False
+    ) -> tuple[Any, ...]:
+        """The arguments, or what is selected when there are none. `moving`
+        is for `move`, `rotate` and `scale`, which take it after their
+        numbers, also for an empty list. Measured in Maya 2025."""
+        given = numbers_and_names(args)[1] if moving else args
+        if given:
+            return args
+        return (*args, *self._selection.texts(self._node_names()))
+
+    def select(self, *args: Any, **flags: Any) -> None:
+        """Select nodes, plugs or components, with `add`, `deselect`,
+        `toggle`, `clear`, `hierarchy`, `noExpand` and `allDagObjects`. A
+        set stands for its members unless `noExpand`."""
+        flags = long_flags("select", flags)
+        names = self._node_names()
+        selection.select(names, self._connections, self._selection, args, flags)
+
     def ls(self, *args: Any, **flags: Any) -> list[str]:
         """The nodes of the scene, or those the names, patterns and flags
-        pick. `materials` and `textures` are the nodes of Maya's default
-        shader and texture lists."""
+        pick, or what is selected with `selection`. `materials` and
+        `textures` are the nodes of Maya's default shader and texture lists."""
         flags = long_flags("ls", flags)
+        if flags.pop("selection", False):
+            if args:
+                raise NotImplementedError("ls of names and the selection")
+            args = self._or_selected(())
+            if not args:
+                return []
         wiring = None
         if flags.get("materials") or flags.get("textures"):
             wiring = self._connections()
@@ -61,8 +97,18 @@ class Commands:
         return nodes.obj_exists(self._node_names(), args)
 
     def nodeType(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
-        """The type of a node, with `inherited` the types it inherits too."""
-        return nodes.node_type(self._node_names(), args, long_flags("nodeType", flags))
+        """The type of a node, with `inherited` the types it inherits too.
+        `None` with no node, as in Maya, which does not take the selection."""
+        flags = long_flags("nodeType", flags)
+        if not args:
+            return None
+        return nodes.node_type(self._node_names(), args, flags)
+
+    def objectType(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """The type of a node, or with `isType` and `isAType` whether it is
+        of a type, or of a type or one it inherits."""
+        flags = long_flags("objectType", flags)
+        return nodes.object_type(self._node_names(), args, flags)
 
     def setAttr(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Set the value of a plug, given in the scene's units, and with
@@ -76,25 +122,35 @@ class Commands:
         `RuntimeError` for a destination that is locked or connected, unless
         `force` is asked, and for kinds of value that do not go together.
         `nextAvailable` takes the next free element of a multi. A connection
-        Maya would put a `unitConversion` node on raises `NotImplementedError`."""
+        Maya would put a conversion node on gets one, as in Maya."""
         flags = long_flags("connectAttr", flags)
         return edits.connect_attr(self._scene, self._connections(), args, flags)
 
     def disconnectAttr(self, *args: Any, **flags: Any) -> str:  # noqa: N802
         """Remove the connection from a plug to another and return what Maya
         prints. The destination keeps the value its source gave, and raises
-        `NotImplementedError` when that value is one Maya computes."""
+        `NotImplementedError` when that value is one Maya computes. A
+        conversion node the connection went through is deleted."""
         flags = long_flags("disconnectAttr", flags)
-        return edits.disconnect_attr(self._scene, self._connections(), args, flags)
+        return node_edits.disconnect(self._scene, self._connections(), args, flags)
 
-    def addAttr(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+    def addAttr(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Add an attribute to nodes, with the flags of Maya's command. A
         compound is made once its children are all added, as in Maya.
         Numbers given for a default or a limit are in centimetres, radians
-        and seconds, as Maya takes them."""
+        and seconds, as Maya takes them. With `query` or `edit`, what the
+        file's `addAttr` holds of a plug, or its limits, default, nice name
+        and enum names changed."""
         flags = long_flags("addAttr", flags)
         names = self._node_names()
+        if flags.pop("query", False):
+            return edits.query_attr(names, args, flags)
+        if flags.pop("edit", False):
+            edits.edit_attr(self._scene, names, args, flags)
+            return None
+        args = self._or_selected(args)
         edits.add_attr(self._scene, names, self._compounds, args, flags)
+        return None
 
     def deleteAttr(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Remove an attribute the file added to a node, with its children,
@@ -106,23 +162,32 @@ class Commands:
         """Add a node of a type, named and parented as `createNode` does. A
         shape made with no parent gets a transform of its own. The node
         starts with the values Maya gives a new node of its type."""
-        names = self._node_names()
         flags = long_flags("createNode", flags)
-        node = node_edits.create_node(self._scene, names, args, flags)
+        names = self._node_names()
+        node = node_edits.create_node(
+            self._scene, names, self._connections, args, flags
+        )
         if node is None:
             return None
-        made = creation(node.type, self._scene.version)
-        assert made is not None  # a type `create_node` knows
-        for source, attribute in made.connections:
-            plugs = (source, f"{node.path}.{attribute}")
-            edits.connect_attr(self._scene, self._connections(), plugs, {})
-        return names.name(node)
+        if not flags.get("skipSelect"):
+            self._selection.take(node)
+        return self._node_names().name(node)
+
+    def shadingNode(self, *args: Any, **flags: Any) -> str:  # noqa: N802
+        """Add a node as `createNode` does, put in Maya's list of shaders,
+        textures or utilities with `asShader`, `asTexture` or `asUtility`,
+        or a light in the default light set with `asLight`, and select it."""
+        flags = long_flags("shadingNode", flags)
+        node, selected = set_edits.shading_node(self._connections(), args, flags)
+        self._selection.take(selected)
+        return self._node_names().name(node)
 
     def delete(self, *args: Any, **flags: Any) -> None:
         """Remove nodes, with what is under them, their connections and the
         nodes Maya deletes along, such as the animation curves of a deleted
         node. The plugs they drove keep the values they gave."""
         flags = long_flags("delete", flags)
+        args = self._or_selected(args)
         # The connections left keep the elements they had, as in Maya
         node_edits.delete(self._scene, self._connections(), args, flags)
 
@@ -133,10 +198,53 @@ class Commands:
         no parent moves it."""
         names = self._node_names()
         flags = long_flags("parent", flags)
-        moved = node_edits.parent(self._scene, names, args, flags)
+        # Maya counts a name given twice once
+        words = list(dict.fromkeys(strings(args)))
+        args = tuple(words)
+        if not words:
+            args = self._or_selected(())
+        elif len(words) == 1 and not flags.get("world"):
+            last = self._selection.text(names, -1)
+            if last is not None:
+                if names.one(last)[0] is names.one(words[0])[0]:
+                    raise NotImplementedError(f"parent of {last} under itself")
+                # One node goes under the node selected last
+                args = (words[0], last)
+        moved = node_edits.parent(self._scene, names, args, flags, self._connections)
         if moved is None:
             return None
+        # Maya selects the nodes it moved
+        self._selection.take(*moved)
         return [names.name(node) for node in moved]
+
+    def xform(self, *args: Any, **flags: Any) -> Any:
+        """With `query`, where a transform is in its parent, or in the world
+        with `worldSpace`, its translation, rotation, scale, shear, pivots,
+        rotate order or matrix. Else set its translation, rotation, scale,
+        matrix or rotate order, in the world with `worldSpace`. Matrices are
+        in centimetres, as Maya gives them."""
+        flags = long_flags("xform", flags)
+        return transforms.xform(self._connections(), args, flags)
+
+    def move(self, *args: Any, **flags: Any) -> None:
+        """Move transforms to a place in the world, or by an offset with
+        `relative`, one axis with `moveX`, `moveY` or `moveZ`."""
+        flags = long_flags("move", flags)
+        transforms.move(self._connections(), self._or_selected(args, True), flags)
+
+    def rotate(self, *args: Any, **flags: Any) -> None:
+        """Set the rotation of transforms with no turned parent, or add to
+        it with `relative`."""
+        flags = long_flags("rotate", flags)
+        args = self._or_selected(args, True)
+        transforms.turn_or_scale("rotate", self._connections(), args, flags)
+
+    def scale(self, *args: Any, **flags: Any) -> None:
+        """Set the scale of transforms with no turned or scaled parent, or
+        multiply it with `relative`."""
+        flags = long_flags("scale", flags)
+        args = self._or_selected(args, True)
+        transforms.turn_or_scale("scale", self._connections(), args, flags)
 
     def rename(self, *args: Any, **flags: Any) -> str:
         """Rename a node and return its new name. As in Maya, a name a
@@ -145,6 +253,11 @@ class Commands:
         `ignoreShape` is asked."""
         flags = long_flags("rename", flags)
         names = self._node_names()
+        words = strings(args)
+        first = self._selection.text(names, 0) if len(words) == 1 else None
+        if first is not None:
+            # The new name of the node selected first
+            args = (first, words[0])
         node = edits.rename(self._scene, names, args, flags)
         return names.name(node, node.path if node.is_dag else node.name)
 
@@ -153,6 +266,7 @@ class Commands:
         whether they are locked."""
         flags = long_flags("lockNode", flags)
         names = self._node_names()
+        args = self._or_selected(args)
         if flags.pop("query", False):
             return nodes.lock_node(names, args, flags)
         edits.lock_node(names, args, flags)
@@ -163,6 +277,7 @@ class Commands:
         `None` when there is none, as in Maya."""
         flags = long_flags("listRelatives", flags)
         names = self._node_names()
+        args = self._or_selected(args)
         return nodes.list_relatives(names, args, flags, self._connections)
 
     def listConnections(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
@@ -170,6 +285,7 @@ class Commands:
         A shape goes by its transform unless `shapes` is set. `None` when
         nothing is connected, as in Maya."""
         flags = long_flags("listConnections", flags)
+        args = self._or_selected(args)
         return connections.list_connections(self._connections(), args, flags)
 
     def connectionInfo(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
@@ -196,6 +312,7 @@ class Commands:
         """The attributes of nodes by long name, or those `userDefined`,
         `keyable`, `locked` or `channelBox` pick. `None` when there is none."""
         flags = long_flags("listAttr", flags)
+        args = self._or_selected(args)
         return attributes.list_attr(self._node_names(), args, flags)
 
     def attributeQuery(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
@@ -211,10 +328,15 @@ class Commands:
         flags = long_flags("referenceQuery", flags)
         return references.reference_query(self._node_names(), args, flags)
 
-    def sets(self, *args: Any, **flags: Any) -> list[str] | None:
-        """With `query`, the members of a set. `None` when it has none."""
+    def sets(self, *args: Any, **flags: Any) -> Any:
+        """Make a set named `name` of the nodes given, or of what is
+        selected, a shading group with `renderable`. With `addElement`,
+        `remove` or `forceElement` change the members of a set, with
+        `query` list them, `None` when there is none. Whole nodes only."""
         flags = long_flags("sets", flags)
-        return connections.sets(self._connections(), args, flags)
+        if not flags.get("query"):
+            args = self._or_selected(args)
+        return set_edits.sets(self._connections(), args, flags)
 
     def file(self, *args: Any, **flags: Any) -> Any:
         """With `query`, the path of the scene (`sceneName`), its file type
@@ -231,12 +353,18 @@ class Commands:
         edits.file_info(self._scene, args, flags)
         return None
 
+    def currentTime(self, *args: Any, **flags: Any) -> float:  # noqa: N802
+        """With `query`, the time of the scene in its time unit."""
+        flags = long_flags("currentTime", flags)
+        return scenes.current_time(self._connections(), args, flags)
+
     def currentUnit(self, *args: Any, **flags: Any) -> str:  # noqa: N802
         """With `query`, the linear, angle or time unit of the scene."""
         flags = long_flags("currentUnit", flags)
         return scenes.current_unit(self._scene, args, flags)
 
-    def namespaceInfo(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
-        """Every namespace of the scene, with `listOnlyNamespaces` and `recurse`."""
+    def namespaceInfo(self, *args: Any, **flags: Any) -> str | list[str]:  # noqa: N802
+        """Every namespace of the scene, with `listOnlyNamespaces` and
+        `recurse`, or with `currentNamespace` the root one."""
         flags = long_flags("namespaceInfo", flags)
         return scenes.namespace_info(self._node_names(), args, flags)

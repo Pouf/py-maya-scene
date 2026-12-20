@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -28,6 +29,9 @@ SESSION_PLUG = re.compile(r"defaultShaderList1\.shaders\[[0-9]+\]")
 # Maya lists the connections of a plug, and so the members of a set, in an
 # order files do not give
 UNORDERED = ("listConnections", "connectionInfo", "sets")
+# Maya gives the data type of an added compound twice in a `.mb` file, once
+# in a `.ma` one
+DOUBLED = '"TdataCompound", "TdataCompound"'
 # An attribute the gpuCache plugin adds to its node and shows in the channel
 # box, which the `addAttr` of the file does not tell
 PLUGIN_STATE = re.compile(r'"cacheStartFrame".*"channelBox"')
@@ -53,7 +57,7 @@ def test_every_scene_has_answers() -> None:
     scenes = []
     for version in ("maya2022", "maya2025"):
         scenes += sorted(p.with_suffix("") for p in (SAMPLES / version).glob("*.mb"))
-    assert len(scenes) == 46
+    assert len(scenes) == 48
     answered = [
         p.with_name(p.name.replace(".commands.json", "")) for p in COMMAND_FILES
     ]
@@ -108,6 +112,13 @@ def _groups(values: list[Any], size: int) -> list[str]:
     return sorted(json.dumps(group) for group in groups)
 
 
+def _is_set(scene: py_maya_scene.Scene, name: str) -> bool:
+    try:
+        return bool(scene.cmds.ls(name, type="objectSet"))
+    except (NotImplementedError, TypeError, RuntimeError, ValueError):
+        return False
+
+
 def _of_set(scene: py_maya_scene.Scene, call: dict[str, Any]) -> bool:
     """Whether the call lists the relatives of a set, which Maya takes for
     its members, in an order files do not give."""
@@ -120,8 +131,37 @@ def _of_set(scene: py_maya_scene.Scene, call: dict[str, Any]) -> bool:
         return False
 
 
+# Numbers Maya computes from several others, which may differ from ours in
+# their last bits: matrices, places in the world, and what moving a node sets
+COMPUTED = re.compile(r"atrix\b|atrix\[")
+MOVING = ("move", "rotate", "scale", "xform", "parent")
+
+
+def _close(want: Any, got: Any) -> bool:
+    if isinstance(got, tuple):
+        got = list(got)
+    if isinstance(want, list) and isinstance(got, list):
+        return len(want) == len(got) and all(_close(a, b) for a, b in zip(want, got))
+    if isinstance(want, float) and isinstance(got, float):
+        return math.isclose(want, got, rel_tol=1e-9, abs_tol=1e-9)
+    return json.dumps(want) == json.dumps(got)
+
+
+def _computed(call: dict[str, Any]) -> bool:
+    if call["command"] in ("xform", "exactWorldBoundingBox"):
+        return True
+    return call["command"] == "getAttr" and bool(
+        COMPUTED.search(json.dumps(call["args"]))
+    )
+
+
 def _agrees(
-    call: dict[str, Any], kind: str, got: Any, folder: str, unordered: bool = False
+    call: dict[str, Any],
+    kind: str,
+    got: Any,
+    folder: str,
+    unordered: bool = False,
+    close: bool = False,
 ) -> bool:
     if "error" in call:
         return kind == "error" and got == call["error"][0]
@@ -138,6 +178,8 @@ def _agrees(
     ):
         size = 2 if call["flags"].get("connections") else 1
         return _groups(got, size) == _groups(want, size)
+    if close or _computed(call):
+        return _close(want, got)
     # As text, so that a whole number does not pass for a decimal one
     return json.dumps(got) == json.dumps(want)
 
@@ -184,7 +226,7 @@ def _replay_calls(
         if PLUGIN_NODES.search(text) or SESSION_PLUG.search(json.dumps(call["args"])):
             counts["left out"] += 1
             continue
-        if PLUGIN_STATE.search(text):
+        if PLUGIN_STATE.search(text) or DOUBLED in text:
             counts["left out"] += 1
             continue
         call = json.loads(text.replace("$PY_MAYA_SAMPLES", folder))
@@ -216,8 +258,8 @@ def test_commands_are_answered() -> None:
     for path in COMMAND_FILES:
         for extension in FORMATS:
             counts.update(_replay(path, extension)[0])
-    assert counts["same"] > 81000
-    assert counts["left out"] < 2500
+    assert counts["same"] > 110000
+    assert counts["left out"] < 3300
 
 
 # Numbers a file stores for `setAttr` edits, and what `referenceQuery
@@ -371,8 +413,6 @@ REFUSED = {
     "instances": [],
     "names": [
         "connect a name of two",
-        "connect an angle to a number in degrees",
-        "connect a length to an angle in centimetres",
         "disconnect a constraint",
         "create an unknown type",
         "create under a shape",
@@ -385,24 +425,26 @@ REFUSED = {
         "parent under a dg node",
         "parent keeping the place under a moved group",
         "parent an instance",
+        "move a driven node",
     ],
     "queries": [
         "keyed",
         "connect in a loop",
-        "connect an angle to a length",
-        "connect a length to a number",
-        "connect an angle to a number",
         "connect a compound to a number",
-        "connect lengths to numbers",
         "connect a message to a number",
         "connect to an output",
-        "connect the time",
         "connect a matrix",
         "connect an output",
-        "disconnect through a conversion",
         "add to a default node",
-        "edit an added attribute",
-        "delete a conversion",
+        "select a pattern",
+        "remove a component",
+        "add a component",
+        "force faces",
+        "parent keeping the place under a rotated group",
+        "parent to the world keeping the place",
+    ],
+    "transforms": [
+        "parent a joint keeping the place",
     ],
     "units": [
         "animated",
@@ -455,13 +497,23 @@ def _differing(
     not handle one of them yet. `again` is for a file read again after nodes
     were deleted or parented."""
     different = []
+    close = any(call["command"] in MOVING for call in calls)
+    # Selecting a set selects its members, in an order files do not give
+    members = False
+    for call in calls:
+        if call["command"] == "select" and not call["flags"].get("noExpand"):
+            members = members or any(
+                _is_set(scene, name) for name in call["args"] if isinstance(name, str)
+            )
     for call in calls:
         kind, got = _answer(scene, call)
         if kind == "todo":
             return None
         if again and kind == "result":
             call, got = _read_again(call, got)
-        if not _agrees(call, kind, got, folder, _of_set(scene, call)):
+        selected = members and call["flags"].get("selection")
+        unordered = _of_set(scene, call) or bool(selected)
+        if not _agrees(call, kind, got, folder, unordered, close):
             text = json.dumps(call)[:300]
             different.append(f"{stage}: {text} gave {kind} {json.dumps(got)[:300]}")
     return different
@@ -483,6 +535,17 @@ def _statements(text: str, nodes: list[str]) -> dict[str, list[str]]:
         elif words[:1] == ["addAttr"] and current is not None:
             found[current].append(" ".join(words))
     return found
+
+
+# Queries that take the selection when given no node
+SELECTING = ("listRelatives", "listConnections", "listAttr", "lockNode")
+
+
+def _of_session(call: dict[str, Any]) -> bool:
+    """Whether a query reads the selection, which Maya does not save."""
+    if call["command"] == "ls" and call["flags"].get("selection"):
+        return True
+    return call["command"] in SELECTING and not call["args"]
 
 
 def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
@@ -514,7 +577,7 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
                     scene.save_as(saved)
                     again = py_maya_scene.parse(saved)
                     stage = f"{case['name']}, saved as {target}"
-                    queries = case["queries"]
+                    queries = [q for q in case["queries"] if not _of_session(q)]
                     found += _differing(again, queries, folder, stage, moved) or []
                     wanted = case.get("statements")
                     if target == "ma" and wanted is not None:
@@ -653,6 +716,168 @@ def test_moved_nodes_keep_their_paths_listed(tmp_path: Path) -> None:
     assert again._storage.metadata() == scene._storage.metadata()
 
 
+def test_parent_and_rename_take_lists_before_the_selection() -> None:
+    """A list of several names stands for them all, the selection does not
+    come in. Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "queries.ma").cmds
+    group = cmds.createNode("transform", name="grp")
+    assert cmds.ls(selection=True) == [group]
+    assert cmds.parent(["mixed", group]) == ["mixed"]
+    assert cmds.listRelatives("mixed", parent=True) == [group]
+    cmds.select("source1")
+    assert cmds.rename(["mixed", "renamed"]) == "renamed"
+    assert cmds.objExists("source1")
+
+
+def test_select_add_keeps_a_name_once() -> None:
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "queries.ma").cmds
+    cmds.select("mixed", "mixed", add=True)
+    assert cmds.ls(selection=True) == ["mixed"]
+
+
+def test_refused_delete_leaves_conversions_alone() -> None:
+    """A `delete` refused for one of its nodes changes nothing, the source
+    of a conversion node it would delete is not connected around it."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "refedits.ma").cmds
+    cmds.createNode("transform", name="spin")
+    cmds.createNode("transform", name="grown")
+    cmds.connectAttr("spin.rx", "grown.sx")
+    (conversion,) = cmds.ls(type="unitConversion")
+    with pytest.raises(NotImplementedError):
+        # A reference edit names `localLoc`
+        cmds.delete(conversion, "localLoc")
+    assert cmds.ls(type="unitConversion") == [conversion]
+    assert cmds.listConnections("grown.sx", source=True) == [conversion]
+
+
+def test_disconnect_through_a_shared_conversion_is_refused() -> None:
+    """Maya leaves a conversion node that feeds other plugs in an odd state
+    once a connection through it goes."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "queries.ma").cmds
+    cmds.connectAttr("source1.rx", "mixed.sx")
+    (conversion,) = cmds.listConnections("mixed.sx", source=True)
+    cmds.connectAttr(f"{conversion}.output", "shown.driven", force=True)
+    with pytest.raises(NotImplementedError):
+        cmds.disconnectAttr("source1.rx", "mixed.sx")
+    assert cmds.listConnections("mixed.sx", source=True) == [conversion]
+
+
+def test_deep_hierarchies_give_their_world_matrix() -> None:
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    parent = None
+    for number in range(800):
+        flags = {"name": f"level{number}"}
+        if parent is not None:
+            flags["parent"] = parent
+        parent = cmds.createNode("transform", **flags)
+        cmds.setAttr(f"{parent}.translateX", 1)
+    assert cmds.xform(parent, query=True, worldSpace=True, translation=True)[0] == 800
+
+
+def test_parent_keeps_locked_values() -> None:
+    """`parent` leaves a locked translation as it is and still turns the
+    node to keep its place. Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    cmds.createNode("transform", name="turned")
+    cmds.setAttr("turned.rotateY", 90)
+    cmds.setAttr("turned.translateX", 3)
+    cmds.createNode("transform", name="held")
+    cmds.setAttr("held.translate", 1, 2, 3)
+    cmds.setAttr("held.translate", lock=True)
+    assert cmds.parent("held", "turned") == ["held"]
+    assert cmds.getAttr("held.translate") == [(1.0, 2.0, 3.0)]
+    rotation = cmds.getAttr("held.rotate")[0]
+    assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(rotation, (0, -90, 0)))
+
+
+@pytest.mark.parametrize(
+    ("kind", "child", "expected"),
+    [
+        ("long3", "long", ["long3", "short3", "float3", "double3"]),
+        (
+            "reflectance",
+            "float",
+            ["reflectanceRGB", "float3", "double3", "short3", "long3"],
+        ),
+        ("spectrum", "float", ["spectrumRGB", "float3", "double3", "short3", "long3"]),
+        ("double4", "double", ["double4"]),
+    ],
+)
+def test_add_attr_data_types_follow_the_stored_order(
+    kind: str, child: str, expected: list[str]
+) -> None:
+    """Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    node = cmds.createNode("transform")
+    cmds.addAttr(node, longName="top", attributeType=kind)
+    for axis in "XYZW"[: 4 if kind == "double4" else 3]:
+        cmds.addAttr(node, longName=f"top{axis}", attributeType=child, parent="top")
+    assert cmds.addAttr(f"{node}.top", query=True, dataType=True) == expected
+
+
+def test_an_empty_list_stands_for_the_selection_after_numbers() -> None:
+    """`move`, `rotate` and `scale` take the selection for an empty list,
+    other commands take it for no argument only. Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    node = cmds.createNode("transform", name="picked")
+    holder = cmds.sets(name="holder", empty=True)
+    cmds.select(node)
+    cmds.move(1, 2, 3, [])
+    cmds.rotate(10, 0, 0, [])
+    cmds.scale(2, 2, 2, [])
+    assert cmds.getAttr(f"{node}.translate") == [(1.0, 2.0, 3.0)]
+    assert cmds.getAttr(f"{node}.rotate") == [(10.0, 0.0, 0.0)]
+    assert cmds.getAttr(f"{node}.scale") == [(2.0, 2.0, 2.0)]
+    cmds.sets([], addElement=holder)
+    assert cmds.sets(holder, query=True) is None
+    cmds.delete([])
+    assert cmds.objExists(node)
+    cmds.delete()
+    assert not cmds.objExists(node)
+
+
+def test_moves_leave_locked_and_connected_numbers() -> None:
+    """`xform`, `move`, `rotate` and `scale` set the numbers that are free and
+    leave the others, with no error. Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    node = cmds.createNode("transform", name="held")
+    driver = cmds.createNode("transform", name="driver")
+    cmds.setAttr(f"{driver}.translate", 7, 8, 9)
+    cmds.connectAttr(f"{driver}.translateY", f"{node}.translateY")
+    cmds.setAttr(f"{node}.translateX", lock=True)
+    cmds.setAttr(f"{node}.rotateX", lock=True)
+    cmds.xform(node, translation=(1, 2, 3))
+    assert cmds.getAttr(f"{node}.translate") == [(0.0, 8.0, 3.0)]
+    cmds.rotate(10, 20, 30, node)
+    assert cmds.getAttr(f"{node}.rotate")[0][:2] == (0.0, 20.0)
+    cmds.select(clear=True)
+    cmds.move(1, 2, 3)
+
+
+def test_xform_object_space_translation_follows_the_axes() -> None:
+    """Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    node = cmds.createNode("transform", name="turned")
+    cmds.setAttr(f"{node}.rotateY", 90)
+    cmds.xform(node, objectSpace=True, translation=(1, 2, 3))
+    found = cmds.getAttr(f"{node}.translate")[0]
+    assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(found, (3, 2, -1)))
+    found = cmds.xform(node, query=True, objectSpace=True, translation=True)
+    assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(found, (1, 2, 3)))
+    assert cmds.xform(node, query=True, translation=True) == list(
+        cmds.getAttr(f"{node}.translate")[0]
+    )
+
+
+def test_light_shading_node_selects_the_light() -> None:
+    """Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    made = cmds.shadingNode("spotLight", asLight=True)
+    (shape,) = cmds.listRelatives(made, shapes=True, fullPath=True)
+    assert cmds.ls(selection=True, long=True) == [shape]
+    assert cmds.listConnections(shape, plugs=True) == ["lightList1.lights[0]"]
+
+
 def test_byte_attributes_keep_their_limits() -> None:
     """Maya writes `-min 0 -max 255`, the default put within the limits
     given. Measured in Maya 2022 and 2025."""
@@ -662,6 +887,101 @@ def test_byte_attributes_keep_their_limits() -> None:
     assert cmds.attributeQuery("flagA", node=node, minimum=True) == [0.0]
     assert cmds.attributeQuery("flagA", node=node, maximum=True) == [255.0]
     assert cmds.attributeQuery("flagA", node=node, listDefault=True) == [1.0]
+
+
+def test_select_hierarchy_order() -> None:
+    """A named node then what is under it, intermediate shapes left out. A
+    name given again goes last, what came along stays. Measured in Maya 2022."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    top = cmds.createNode("transform", name="top1")
+    mid = cmds.createNode("transform", name="mid", parent=top)
+    cmds.createNode("mesh", name="midShape", parent=mid)
+    original = cmds.createNode("mesh", name="midShapeOrig", parent=mid)
+    cmds.setAttr(f"{original}.intermediateObject", 1)
+    cmds.createNode("transform", name="leaf", parent=mid)
+    cmds.select(top, hierarchy=True)
+    whole = ["|top1", "|top1|mid", "|top1|mid|midShape", "|top1|mid|leaf"]
+    assert cmds.ls(selection=True, long=True) == whole
+    cmds.select(mid, top, hierarchy=True)
+    assert cmds.ls(selection=True, long=True) == [*whole[1:], "|top1"]
+
+
+def test_add_attr_edit_leaves_out_flags_it_does_not_edit() -> None:
+    """Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    node = cmds.createNode("transform", name="edited")
+    cmds.addAttr(
+        node, longName="amount", attributeType="double", minValue=0, maxValue=10
+    )
+    plug = f"{node}.amount"
+    with pytest.raises(RuntimeError, match="does not support editing"):
+        cmds.addAttr(plug, edit=True, keyable=True)
+    cmds.addAttr(plug, edit=True, defaultValue=3, keyable=True)
+    assert cmds.addAttr(plug, query=True, defaultValue=True) == 3.0
+    assert cmds.addAttr(plug, query=True, keyable=True) is False
+    cmds.addAttr(plug, edit=True, hasMaxValue=False)
+    assert cmds.addAttr(plug, query=True, maxValue=True) is None
+    cmds.addAttr(plug, edit=True, category="foo")
+    assert cmds.addAttr(plug, query=True, category=True) == ["foo"]
+
+
+def test_sets_add_members_last_named_first() -> None:
+    """`addElement` and `forceElement` add the last named first, a new set
+    keeps the order given. Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    for name in ("cc", "aa", "bb"):
+        cmds.createNode("transform", name=name)
+    holder = cmds.sets(name="later", empty=True)
+    cmds.sets("cc", "aa", "bb", addElement=holder)
+    found = cmds.listConnections(
+        f"{holder}.dagSetMembers", connections=True, plugs=True
+    )
+    assert found[1::2] == ["bb.instObjGroups", "aa.instObjGroups", "cc.instObjGroups"]
+    made = cmds.sets("cc", "aa", "bb", name="made")
+    found = cmds.listConnections(f"{made}.dagSetMembers", connections=True, plugs=True)
+    assert found[1::2] == ["cc.instObjGroups", "aa.instObjGroups", "bb.instObjGroups"]
+
+
+def test_shading_groups_take_surfaces_under_a_transform() -> None:
+    """Grandchildren included, cameras and empty transforms left out.
+    Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    group = cmds.createNode("transform", name="outer")
+    inner = cmds.createNode("transform", name="inner", parent=group)
+    cmds.createNode("mesh", name="innerShape", parent=inner)
+    holder = cmds.createNode("transform", name="holder")
+    cmds.createNode("mesh", name="holderShape", parent=holder)
+    cmds.createNode("camera", name="camShape", parent=holder)
+    empty = cmds.createNode("transform", name="empty")
+    shading = cmds.sets(
+        name="shading", empty=True, renderable=True, noSurfaceShader=True
+    )
+    for target in (group, empty, holder):
+        cmds.sets(target, forceElement=shading)
+    assert sorted(cmds.sets(shading, query=True)) == ["holderShape", "innerShape"]
+
+
+def test_new_shading_group_takes_a_freed_light_link() -> None:
+    """Measured in Maya 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    first = cmds.sets(name="first", empty=True, renderable=True, noSurfaceShader=True)
+    second = cmds.sets(name="second", empty=True, renderable=True, noSurfaceShader=True)
+    taken = cmds.listConnections(second, connections=True, plugs=True)[1]
+    cmds.delete(first)
+    third = cmds.sets(name="third", empty=True, renderable=True, noSurfaceShader=True)
+    found = cmds.listConnections(third, connections=True, plugs=True)
+    index = int(taken.split("[")[1].split("]")[0]) - 1
+    assert found[1] == f"lightLinker1.link[{index}].object"
+    assert found[3].startswith("materialInfo")
+
+
+def test_relative_rotate_follows_the_rotate_order() -> None:
+    """Measured in Maya 2025 on a node of rotate order zxy."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "units.ma").cmds
+    cmds.rotate(7.41, -15.2, -13.66, "values", relative=True)
+    found = cmds.xform("values", query=True, worldSpace=True, rotation=True)
+    wanted = (21.441865139277024, 2.713189674401091, 19.103353930331206)
+    assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(found, wanted))
 
 
 def test_shape_in_a_namespace_keeps_its_name() -> None:

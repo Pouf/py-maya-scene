@@ -319,7 +319,7 @@ def xform_numbers(xform: Xform) -> list[float]:
 def xform_from_numbers(numbers: Sequence[float]) -> Xform:
     """An `xform` from the 37 numbers `.ma` writes after `"xform"`."""
     n = [float(v) for v in numbers]
-    if n[6] not in range(len(_ROTATE_ORDERS)):
+    if n[6] not in range(len(ROTATE_ORDERS)):
         raise ValueError(f"xform rotate order {n[6]}")
     return Xform(
         tuple(n[0:3]),
@@ -340,14 +340,14 @@ def xform_from_numbers(numbers: Sequence[float]) -> Xform:
 
 DataValue = Union[List[float], List[Tuple[float, ...]], Xform]
 # Axes of each rotate order, the first one applied first
-_ROTATE_ORDERS = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
+ROTATE_ORDERS = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
 
 
 def rotation_quaternion(xform: Xform) -> tuple[float, float, float, float]:
     """The rotation of an `xform` as a quaternion (x, y, z, w), which `.mb`
     stores after the inverse scale and `.ma` leaves out."""
     x, y, z, w = 0.0, 0.0, 0.0, 1.0
-    for axis in _ROTATE_ORDERS[xform.rotate_order]:
+    for axis in ROTATE_ORDERS[xform.rotate_order]:
         angle = xform.rotate["xyz".index(axis)] / 2
         s, c = math.sin(angle), math.cos(angle)
         a = (

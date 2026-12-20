@@ -10,11 +10,11 @@ from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.type_details import attribute_details
 from .flags import check_flags, strings
-from .nodes import has_attribute, is_a, is_member, long_name, owner
+from .nodes import has_attribute, is_a, long_name, makes_member, owner
 
 if TYPE_CHECKING:
     from ..models.node import Node
-    from ..storage.base import ConnectionRecord
+    from ..storage.base import ConnectionRecord, RelationshipRecord
     from .names import Named, Names
 
 
@@ -85,6 +85,8 @@ _LINKS = {
     "shadowIgnore": ("sign", "slig", "soig"),
 }
 
+_LINK_MULTIS = frozenset(multi for multi, _, _ in _LINKS.values())
+
 
 class Wiring:
     """The connections of a scene, each end bound to its node. Maya's own
@@ -123,21 +125,27 @@ class Wiring:
                 position = self._add(source, destination, record.next_available)
                 self._records[position] = record
         for relationship in scene._storage.relationships():
-            attributes = _LINKS.get(relationship.kind)
-            linker = self._plug(relationship.node, named)
-            if attributes is None or linker is None or len(relationship.plugs) != 2:
+            self.relate(relationship, named)
+
+    def relate(
+        self, relationship: RelationshipRecord, named: dict[str, Named | None]
+    ) -> None:
+        """Take in a light link as the connections Maya shows for it."""
+        attributes = _LINKS.get(relationship.kind)
+        linker = self._plug(relationship.node, named)
+        if attributes is None or linker is None or len(relationship.plugs) != 2:
+            return
+        multi, light, linked = attributes
+        index = self._next(linker.node, multi)
+        # `relationship` names the object then the light
+        for name, attribute in zip(relationship.plugs, (linked, light)):
+            try:
+                source = self.plug(name)
+            except ValueError:
+                # A node outside the file
                 continue
-            multi, light, linked = attributes
-            index = self._next(linker.node, multi)
-            # `relationship` names the object then the light
-            for name, attribute in zip(relationship.plugs, (linked, light)):
-                try:
-                    source = self.plug(name)
-                except ValueError:
-                    # A node outside the file
-                    continue
-                end = linker._replace(attribute=f"{multi}[{index}].{attribute}")
-                self._add(source, end, False)
+            end = linker._replace(attribute=f"{multi}[{index}].{attribute}")
+            self._add(source, end, False)
 
     def _next(self, node: Node, attribute: str) -> int:
         """Take the first free element of a multi."""
@@ -182,8 +190,12 @@ class Wiring:
         if destination.node is not source.node:
             self._by_node[id(destination.node)].remove(position)
         self._records.pop(position, None)
-        base, _, index = destination.attribute[:-1].rpartition("[")
-        if destination.attribute.endswith("]") and index.isdigit():
+        element = destination.attribute
+        if element.partition("[")[0] in _LINK_MULTIS:
+            # A light link goes with its element, which a new one takes again
+            element = element.partition(".")[0]
+        base, _, index = element[:-1].rpartition("[")
+        if element.endswith("]") and index.isdigit():
             self._used.get((id(destination.node), base), set()).discard(int(index))
 
     def entries(self, node: Node) -> list[tuple[int, Plug, Plug]]:
@@ -193,6 +205,17 @@ class Wiring:
             source, destination = self.links[position]
             found.append((position, source, destination))
         return found
+
+    def ends(self, node: Node) -> tuple[list[Plug], list[Plug]]:
+        """The plugs of other nodes that drive `node`, and those it drives."""
+        sources = []
+        destinations = []
+        for _, source, destination in self.entries(node):
+            if destination.node is node and source.node is not node:
+                sources.append(source)
+            elif source.node is node and destination.node is not node:
+                destinations.append(destination)
+        return sources, destinations
 
     def record(self, position: int) -> ConnectionRecord | None:
         """The record of the connection at `position`, None for one Maya
@@ -247,6 +270,10 @@ def _within(plug: Plug, asked: Plug) -> bool:
     return held == wanted or held.startswith(f"{wanted}[")
 
 
+# The node types Maya puts between plugs of different units
+CONVERSIONS = frozenset(
+    ("unitConversion", "timeToUnitConversion", "unitToTimeConversion")
+)
 _CONNECTIONS_FLAGS = (
     "source",
     "destination",
@@ -255,6 +282,7 @@ _CONNECTIONS_FLAGS = (
     "shapes",
     "type",
     "exactType",
+    "skipConversionNodes",
 )
 
 
@@ -263,7 +291,8 @@ def list_connections(
 ) -> list[str] | None:
     check_flags("listConnections", flags, _CONNECTIONS_FLAGS)
     names = wiring.names
-    pairs: list[tuple[Plug, Plug]] = []
+    # Each asked plug, the plug at the other end, and whether it is the source
+    pairs: list[tuple[Plug, Plug, bool]] = []
     asked_plugs = []
     for name in strings(args):
         node_name, dot, attribute = name.partition(".")
@@ -276,24 +305,30 @@ def list_connections(
     for asked in asked_plugs:
         # Maya lists the connections plug by plug, in the order the plugs
         # were first connected
-        by_plug: dict[str, list[tuple[Plug, Plug]]] = {}
+        by_plug: dict[str, list[tuple[Plug, Plug, bool]]] = {}
         for _, source, destination in wiring.entries(asked.node):
             ours = destination.node is asked.node and _within(destination, asked)
             if ours and flags.get("source", True):
                 key = _indexed(destination)
-                by_plug.setdefault(key, []).append((destination, source))
+                by_plug.setdefault(key, []).append((destination, source, True))
             ours = source.node is asked.node and _within(source, asked)
             if ours and flags.get("destination", True):
                 key = _indexed(source)
-                by_plug.setdefault(key, []).append((source, destination))
+                by_plug.setdefault(key, []).append((source, destination, False))
         for plug_pairs in by_plug.values():
             pairs += plug_pairs
     types = []
     for flag in ("type", "exactType"):
         if flag in flags:
             types += strings((flags[flag],))
+    if flags.get("skipConversionNodes"):
+        skipped = []
+        for plug, other, is_source in pairs:
+            for beyond in _beyond(wiring, other, is_source):
+                skipped.append((plug, beyond, is_source))
+        pairs = skipped
     listed = []
-    for plug, other in pairs:
+    for plug, other, _ in pairs:
         node = other.node
         if "exactType" in flags and node.type not in types:
             continue
@@ -310,6 +345,18 @@ def list_connections(
         else:
             listed.append(names.name(node, other.path))
     return listed or None
+
+
+def _beyond(wiring: Wiring, plug: Plug, is_source: bool) -> list[Plug]:
+    """The plugs a conversion node passes the connection of `plug` on to,
+    from its input when `plug` is a source, else to its outputs."""
+    if plug.node.type not in CONVERSIONS:
+        return [plug]
+    if plug.attribute not in (("o", "output") if is_source else ("i", "input")):
+        # Maya lists none of the other connections of a conversion node
+        return []
+    sources, destinations = wiring.ends(plug.node)
+    return sources if is_source else destinations
 
 
 _INFO_FLAGS = (
@@ -379,13 +426,14 @@ def sets(
         raise NotImplementedError("sets without query")
     (name,) = strings(args)
     names = wiring.names
-    node, _ = names.one(name)
+    if "*" in name or "?" in name:
+        raise NotImplementedError(f"sets query of the pattern {name}")
+    node, _ = names.picked(name)[0]
     members = []
     for _, source, destination in wiring.entries(node):
         if destination.node is not node:
             continue
-        kind = destination.attribute.partition("[")[0]
-        if kind not in ("dsm", "dnsm") or (kind == "dsm" and not is_member(source)):
+        if not makes_member(source, destination):
             continue
         member = source.node
         if member.type == "reference":

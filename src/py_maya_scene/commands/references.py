@@ -162,8 +162,24 @@ def _shown(
     return f'connectAttr "{source}" "{destination}"{flags}', nodes, attributes
 
 
-def _edits(names: Names, reference: Reference) -> list[Shown]:
-    """The edits the file holds for a reference, in file order."""
+# Reference edit kind > the command `referenceQuery -editCommand` names it by
+_EDIT_COMMANDS = {
+    0: "parent",
+    1: "addAttr",
+    2: "setAttr",
+    3: "disconnectAttr",
+    4: "deleteAttr",
+    5: "connectAttr",
+    8: "lock",
+    9: "unlock",
+}
+
+
+def _edits(
+    names: Names, reference: Reference, command: str | None
+) -> list[tuple[str, Shown]]:
+    """The edits the file holds for a reference, in file order, each with
+    the command it is an edit of, those of `command` only when given."""
     placeholders = _placeholders(names, reference.node)
     found = []
     for node, record in names.scene._edit_records():
@@ -177,9 +193,11 @@ def _edits(names: Names, reference: Reference) -> list[Shown]:
                     # those of reference nodes Maya has once it is loaded
                     continue
                 for edit in group:
+                    if command is not None and _EDIT_COMMANDS.get(edit.kind) != command:
+                        continue
                     shown = _shown(edit, placeholders)
                     if shown is not None:
-                        found.append(shown)
+                        found.append((_EDIT_COMMANDS[edit.kind], shown))
     return found
 
 
@@ -199,6 +217,11 @@ _QUERY_FLAGS = (
     "showDagPath",
     "editNodes",
     "editAttrs",
+    "editCommand",
+    "failedEdits",
+    "successfulEdits",
+    "topReference",
+    "dagPath",
 )
 
 
@@ -209,6 +232,10 @@ def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) 
         names.one(name)
         # A file holds its own nodes, those of a reference are in its file
         return False
+    if flags.get("dagPath") and not flags.get("nodes"):
+        raise RuntimeError(
+            "The 'dp/dagPath' flag cannot be used without the 'n/nodes' flag."
+        )
     reference, path = find_reference(names.scene, name)
     if flags.get("filename"):
         if flags.get("withoutCopyNumber"):
@@ -223,6 +250,7 @@ def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) 
             # The file makes the reference, and Maya knows the references of
             # a referenced file once it is loaded
             return None
+        # Also the top reference, which the file makes
         return reference.node
     if flags.get("namespace"):
         if not reference.prefixed:
@@ -234,7 +262,10 @@ def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) 
     if flags.get("nodes"):
         return None
     listed: list[str] = []
-    for command, nodes, attributes in _edits(names, reference):
+    # While the reference is not loaded Maya gives every edit as failed and
+    # as successful, so `failedEdits` and `successfulEdits` keep them all
+    asked = flags.get("editCommand")
+    for _, (command, nodes, attributes) in _edits(names, reference, asked):
         if flags.get("editStrings"):
             listed.append(command)
         elif flags.get("editNodes"):

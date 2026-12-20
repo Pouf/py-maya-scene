@@ -887,6 +887,38 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
 - A lambert inherits `shadingDependNode` in Maya 2019 and 2022 and
   `paintableShadingDependNode` in Maya 2024 and 2025. `standardSurface`,
   `blendShape` and `polyRetopo` changed parent between versions too.
+- `ls` takes plugs and components and gives them back as given, the node
+  first by its shortest name, or its path with `-long`. `-objectsOnly`
+  gives the node of a plug and the shape of a component, `block.f[0:2]`
+  gives `blockShape`, and Maya 2025 gives a node it finds twice once where
+  Maya 2022 gives it each time. `-flatten` splits a range of components,
+  `block.f[0:2]` into `block.f[0]`, `block.f[1]` and `block.f[2]`.
+- `ls -uuid` gives the UUIDs the file stores, and a UUID given to `ls`
+  names its node. A UUID no node has is read as a name Maya cannot parse,
+  a `RuntimeError`. Maya draws the UUID of a node the file does not create,
+  as a default node or the foster parent of a reference, each session.
+- `ls -recursive` also finds a name in every namespace, the nodes of the
+  root namespace first, then those of each namespace. `ls -references`
+  lists the reference nodes, as `ls -type reference` does. `ls
+  -shortNames` gives what `ls` gives.
+- `objectType` gives the type of a node, `-isType` whether it is of that
+  very type, `-isAType` whether it is of that type or inherits it. An
+  unknown type gives false, a missing node a `RuntimeError`.
+- The selection is empty once a file is open, Maya does not save it.
+  `select` keeps the order names come in. `-add` puts a selected name
+  last, `-deselect`, `-toggle`, `-clear` and `-replace` do what they say,
+  and `select` with no name changes nothing. A plug or a component stays
+  as given. A set stands for its members unless `-noExpand`,
+  `-hierarchy` adds what is under a node and `-allDagObjects` gives the
+  file's top DAG nodes but the startup cameras. A pattern also finds the
+  nodes Maya hides from `ls`.
+- `createNode`, `shadingNode` and `parent` select what they make or move,
+  `createNode -skipSelect` does not. A deleted node leaves the selection,
+  a renamed one stays. Given no node, `delete`, `parent`, `lockNode`,
+  `addAttr`, `sets`, `listRelatives`, `listConnections`, `listAttr` and
+  `lockNode -query` take the selection, `rename` given one name renames
+  the node selected first and `parent` given one node puts it under the
+  node selected last. `nodeType` given no node gives `None`.
 
 ### What commands answer about attributes
 
@@ -992,6 +1024,28 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   `createNode` does not, so a `lambert` made with `createNode` is no
   material for `ls`, and a `multiplyDivide` connected to the shader list is
   one. `ls -readOnly` lists nothing while references are not loaded.
+- `getAttr -multiIndices` gives the indices of the elements of a multi, as
+  many as `getAttr -size` counts, and `None` and 1 for a plug that is no
+  multi.
+- `listAttr -scalar` keeps the attributes of one number, an address
+  included, `-hasData` leaves out messages, `-unlocked` locked plugs,
+  `-string` takes patterns of the attribute's own long name and
+  `-shortNames` gives the short names of the multis and of the attribute.
+  `-multi` lists the elements Maya made, which depends on what was asked
+  before, and `-settable` keeps outputs Maya computes and leaves out some
+  plugs that take values.
+- `addAttr -query` answers in centimetres, radians and seconds. A nice name
+  the file does not give is `""`, enum names and categories that are not
+  set are `None`, a top attribute is its own `-parent`. `-dataType` of a
+  number is `TdataNumeric`, of a time `time` and `TdataNumeric`, of a
+  compound `TdataCompound`, which a `.mb` gives twice, and of two or three
+  numbers the types that take them, its own first. The limits and their
+  `-has` flags of what holds no number are `None`. Every flag gives `None`
+  for an attribute of the node type.
+- `listConnections -skipConversionNodes` gives the plug beyond a
+  conversion node. `namespaceInfo -currentNamespace` is the root one, `:`,
+  and `-absoluteName` puts `:` before each name. `currentTime -query` is
+  `time1.outTime` in the scene's time unit.
 
 ### What edit commands do
 
@@ -1209,6 +1263,127 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   is. A new key goes after the others, a key set again keeps its place.
   On save Maya writes its own keys again (`application`, `product`,
   `version`, `cutIdentifier`, `osv`, `UUID`).
+- `setAttr -size` is a hint that changes nothing, `setAttr -edit` changes
+  nothing either.
+- `addAttr -edit` takes the limits, `-defaultValue`, `-hasMinValue`,
+  `-hasMaxValue`, `-category`, `-niceName` and `-enumName`, numbers in
+  centimetres, radians and seconds. Other flags raise "The 'addAttr'
+  command does not support editing this flag.", `-hasSoftMaxValue` among
+  them, when they come alone, and are left out next to one it takes.
+  `-hasMaxValue false` drops the maximum. A default past the
+  limits is ignored, a hard limit past the default takes the default along
+  and the plug keeps its value. New enum names keep the old limits, and
+  Maya drops a value that follows the one before, `off=0:on=5` is stored
+  as `off:on=5`. A locked node takes the edit, an attribute of the node
+  type raises "is not a dynamic attribute".
+- `connectAttr` from a length or an angle to a number of another unit, or
+  the other way, puts a `unitConversion` node between them, with the next
+  free number. Its `conversionFactor` takes the source from internal units
+  to the scene's and then to the internal units of the destination, 0.01
+  for a length into a number in metres, 57.2957795 for an angle in
+  degrees. A compound gets one node. A time into a number gets a
+  `timeToUnitConversion` node, a number into a time a
+  `unitToTimeConversion` one. In centimetres and radians a length or an
+  angle goes into a number with no node.
+- `disconnectAttr` given the two ends of a conversion deletes the node and
+  the destination keeps its value. `delete` of a conversion node connects
+  its source to its destination again, through a new node. `connectAttr
+  -force` over a conversion leaves the old node with its input.
+- `sets -name` makes a set of the nodes given, of the selection with none,
+  an empty one with `-empty`. A DAG node is a member by its
+  `instObjGroups`, another node by its `message`. A shading group,
+  `-renderable`, goes into `renderPartition.sets`, gets a `materialInfo`
+  node and its links on `lightLinker1`, and without `-noSurfaceShader`
+  the surface shader of a new scene, `lambert1` in Maya 2022 and
+  `standardSurface1` in Maya 2025. Its link takes the first free element
+  of `lightLinker1.link`, one a deleted shading group left included, and
+  `listConnections` lists its link, its `materialInfo`, its shadow link,
+  then its partition. A shading group takes the surfaces and particles
+  under a transform given as a member, grandchildren included, and leaves
+  out other shapes, a camera or a light, and nodes outside the DAG, with
+  no error. `sets -name` leaves out a namespace the scene lacks, where
+  `createNode` keeps it.
+- `sets -addElement`, with `-edit` or not, adds members, the last named
+  first, a member there already stays once, and components merge with
+  those of the set. A set is not added to itself. An object that is a
+  member by some of its components only is added whole. `-remove` takes
+  whole objects out and leaves their components. `-forceElement` takes an object out of the
+  other shading groups of its partition, `-addElement` raises "Cannot add
+  the following items to the set since they would break the exclusivity
+  constraint". Components forced into a shading group get `groupId`
+  nodes.
+- `shadingNode -asShader`, `-asTexture` and `-asUtility` connect the new
+  node to `defaultShaderList1`, `defaultTextureList1` or
+  `defaultRenderUtilityList1`. `-asLight` makes a transform and a shape,
+  puts the transform into `defaultLightSet` and the shape's `lightData`
+  into the next free `lightList1.lights`, gives the transform and selects
+  the shape. A type that is no shader is made all the same.
+- `addAttr -query -dataType` of an attribute of two, three or four numbers
+  gives the types it also takes in the order the `ATTR` stores them,
+  `long3`, `short3`, `float3`, `double3` for a `long3`, and
+  `reflectanceRGB` then the float, double, short and long triples for a
+  `reflectance`. An element stands for its multi.
+- `select -hierarchy` takes each node named, then what is under it parents
+  first, but intermediate shapes and what is under a shape. A node named
+  that is selected already goes last, also with `-add`, and what comes
+  along with a name, under it or in the set it names, stays where it is.
+- `parent` counts a name given twice once, and one node goes under the
+  node selected last.
+- `move`, `rotate` and `scale` take the selection when no name follows
+  their numbers, an empty list included. Other commands take it for no
+  argument only, `delete([])` deletes nothing. With nothing given and
+  nothing selected they do nothing and raise nothing.
+- `listConnections -skipConversionNodes` lists a conversion node's
+  input and output connections as the plugs beyond it, and none of its
+  other connections.
+
+### Where transforms are
+
+Measured in Maya 2022 and 2025 on the fixture `transforms`.
+
+- A transform's `matrix` is the scale pivot taken away, the scale, the
+  shear, the scale pivot and its translation, the rotate pivot taken away,
+  the rotate axis, the rotation in its rotate order, the rotate pivot and
+  its translation, then the translation, for points as rows. A joint's is
+  its scale, rotate axis, rotation, joint orient, the inverse of its
+  `inverseScale` when it compensates its parent's scale, then its
+  translation. `xformMatrix` is the same.
+- `parentMatrix` is the offset parent matrix times the world matrix of
+  the parent, and the offset parent matrix alone for a node that does not
+  inherit its parent's transform. `worldMatrix` is `matrix` times
+  `parentMatrix`. Matrices are in centimetres whatever the scene's unit.
+- `xform -query` gives the node's own translation, rotation, scale,
+  shear, pivots and matrix in its parent. With `-worldSpace` the
+  translation is that point in the world, the rotate pivot is the pivot
+  with its translation and the node's translation, the scale pivot the
+  pivot through the world matrix. The scale is what the world matrix
+  splits into, scale then shear then rotation. The rotation is the node's
+  own, its joint orient for a joint, then the rotation of what is above
+  it, with no rotate axis, near the node's own angles. The shear stays the
+  node's own. Lengths and angles are in the scene's units, the matrix in
+  centimetres.
+- `xform -query -objectSpace -translation` gives what the node's matrix
+  moves by, its pivots included, along the node's own axes, its scale,
+  shear and rotation undone. Without a space it gives the translation.
+  `xform -objectSpace -translation` sets the translation back that way.
+  `xform -query` of a node that is no transform raises "No valid objects
+  supplied to 'xform' command.".
+- The `worldMatrix` and `parentMatrix` of a shape are the world matrix of
+  its transform.
+- `xform`, `move`, `rotate` and `scale` leave a locked or connected
+  number as it is and set the others, with no error. A node named twice
+  moves once.
+- `xform -rotateOrder` keeps the orientation, with `-preserve` or not.
+  `xform -worldSpace -translation` and `-rotation` set what the node gets
+  in its parent to land there.
+- `move` puts the node's translation at a place in the world, `-relative`
+  moves it by an offset in the world, one axis with `-moveX`, `-moveY` or
+  `-moveZ`. A relative `rotate` turns about the axes of the parent, its
+  angles in the node's rotate order. A
+  `rotate` or `scale` of a node with no parent sets the values, or adds
+  and multiplies with `-relative`.
+- `parent` without `-relative` keeps the node's place in the world. Maya
+  splits the matrix it needs into translation, rotation, scale and shear.
 
 ### What commands answer about references
 
@@ -1262,6 +1437,14 @@ Maya 2022 agree):
 Maya shows a whole number beyond 32 bits as another number (`1.5e15` gives
 `-148258816`), and writes `123456789012` as `-1097262572` in the file
 itself.
+
+`referenceQuery -editCommand` keeps the edits of one command, `parent`,
+`addAttr`, `setAttr`, `disconnectAttr`, `deleteAttr`, `connectAttr`, `lock`
+or `unlock`. A lock edit shows as `setAttr` with `-lock` but is a `lock` or
+`unlock` edit. While the reference is not loaded `-failedEdits` and
+`-successfulEdits` give every edit, `-topReference` gives the reference
+node itself, and `-dagPath` goes with `-nodes` alone, with `-editNodes` it
+raises `RuntimeError`.
 
 `sets -query` lists the members of a set in an order of Maya's own, which
 differs between the `.mb` and the `.ma` of one scene. A member in a

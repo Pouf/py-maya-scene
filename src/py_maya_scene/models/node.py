@@ -13,7 +13,7 @@ from .rename import rename_node
 
 if TYPE_CHECKING:
     from ..attribute_paths import Component
-    from ..binary.scene_chunks import AddedAttribute
+    from ..binary.scene_chunks import AddedAttribute, Attr
     from ..resolvers.attribute_specs import AttributeSpec
     from ..storage.base import AttributeRecord, NodeRecord
     from .scene import Scene
@@ -276,6 +276,11 @@ class Node:
         """The `addAttr` record of an attribute the file adds to the node."""
         self._specs()
         return self._added_cache.get(short_name)
+
+    def _added_attr(self, short_name: str) -> Attr | None:
+        """The whole `ATTR` of an attribute the file adds to the node."""
+        added = self._added(short_name)
+        return None if added is None else self._record.added_attr(added.long_name)
 
     def attr(self, name: str) -> Attribute:
         """The attribute named `name`, by short or long names with indices

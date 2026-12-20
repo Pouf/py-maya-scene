@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING, Tuple
 
 from ..dag_paths import last_name, names_path, path_parts
+from ..resolvers.file_attributes import maya_year
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -32,6 +33,7 @@ class Names:
         self.nodes = scene._all_nodes()
         self.order = scene._order
         self._partial: dict[str, dict[str, str]] = {}
+        self._uuids: dict[str, Node] | None = None
         self._naming = scene._naming
 
     def _named(self, last: str) -> list[Named]:
@@ -63,12 +65,26 @@ class Names:
             return f"{self._short_name(shape)}->{own}"
         return self._partial_names(last_name(path))[path]
 
+    def _fresh(self) -> None:
+        """Forget what was read of the names once they change."""
+        if self._naming != self.scene._naming:
+            self._partial.clear()
+            self._uuids = None
+            self._naming = self.scene._naming
+
+    def with_uuid(self, uuid: str) -> Node | None:
+        """The node that has the UUID, None when none has."""
+        self._fresh()
+        if self._uuids is None:
+            self._uuids = {}
+            for node in self.nodes:
+                if node.uuid is not None:
+                    self._uuids.setdefault(node.uuid, node)
+        return self._uuids.get(uuid)
+
     def _partial_names(self, last: str) -> dict[str, str]:
         """The shortest unique end of each path whose last name is `last`."""
-        if self._naming != self.scene._naming:
-            # Names changed since they were read
-            self._partial.clear()
-            self._naming = self.scene._naming
+        self._fresh()
         names = self._partial.get(last)
         if names is not None:
             return names
@@ -100,24 +116,31 @@ class Names:
         self._partial[last] = names
         return names
 
-    def find(self, name: str) -> list[Named]:
+    def find(self, name: str, recursive: bool = False) -> list[Named]:
         """The nodes `name` names, each with the path it matched. A name
-        several nodes share gives them all, the newest first as Maya does."""
+        several nodes share gives them all, the newest first as Maya does.
+        `recursive` also finds the name in every namespace."""
         if name.startswith(":"):
             # The root namespace
             name = name[1:]
-        if "*" in name or "?" in name:
-            return self._matching(name)
+        if recursive or "*" in name or "?" in name:
+            return self._matching(name, recursive)
         found = []
         for node, path in self._named(last_name(name)):
             if names_path(name, path):
                 found.append((node, path))
         return self.sorted(found)
 
-    def _matching(self, pattern: str) -> list[Named]:
+    def _matching(self, pattern: str, recursive: bool) -> list[Named]:
         """The nodes a pattern with `*` or `?` matches. A wildcard stays
-        within one name, it crosses neither `|` nor a namespace."""
+        within one name, it crosses neither `|` nor a namespace, unless
+        `recursive` lets each name be in any namespace."""
         text = re.escape(pattern).replace(r"\*", "[^:|]*").replace(r"\?", "[^:|]")
+        if recursive:
+            parts = []
+            for part in text.split(r"\|"):
+                parts.append(f"(?:[^:|]*:)*{part}" if part else part)
+            text = r"\|".join(parts)
         last = re.compile(text.rsplit(r"\|", 1)[-1])
         whole = re.compile(text if pattern.startswith("|") else f"(?:.*[|])?{text}")
         found = []
@@ -127,12 +150,16 @@ class Names:
             for node, path in self._named(name):
                 if whole.fullmatch(path) is not None:
                     found.append((node, path))
-        return self.sorted(found, pattern.count("|") + 1 - pattern.startswith("|"))
+        levels = pattern.count("|") + 1 - pattern.startswith("|")
+        return self.sorted(found, levels, recursive)
 
-    def sorted(self, found: list[Named], levels: int = 1) -> list[Named]:
+    def sorted(
+        self, found: list[Named], levels: int = 1, by_namespace: bool = False
+    ) -> list[Named]:
         """One entry per node, by name then newest first, the order Maya
         gives the nodes a name or a type picks. A pattern of several levels
-        sorts by the names of as many levels."""
+        sorts by the names of as many levels. `by_namespace` puts the nodes
+        of the root namespace first, then those of each namespace."""
         seen = set()
         unique = []
         for node, path in found:
@@ -140,9 +167,10 @@ class Names:
                 seen.add(id(node))
                 unique.append((node, path))
 
-        def key(named: Named) -> tuple[list[str], int]:
+        def key(named: Named) -> tuple[str, list[str], int]:
             names = [part for part in path_parts(named[1])[::2] if part]
-            return names[-levels:], -self.order[id(named[0])]
+            namespace = named[0].name.rpartition(":")[0] if by_namespace else ""
+            return namespace, names[-levels:], -self.order[id(named[0])]
 
         unique.sort(key=key)
         return unique
@@ -157,6 +185,16 @@ class Names:
         if len(found) > 1 and "*" not in name and "?" not in name:
             raise ValueError(f"More than one object matches name: {name}")
         return found
+
+    def picked(self, name: str) -> list[Named]:
+        """The nodes `pick` gives, Maya 2022 taking a name it cannot read
+        for a path, as `delete`, `parent` and `sets` do."""
+        try:
+            return self.pick(name)
+        except TypeError:
+            if maya_year(self.scene.version) < 2025:
+                raise ValueError(f"Invalid path '{name}'.") from None
+            raise
 
     def one(self, name: str) -> Named:
         """The one node `name` names."""

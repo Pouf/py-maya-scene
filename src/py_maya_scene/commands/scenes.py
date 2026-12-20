@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 from ..storage.base import MAYA_FILE_TYPES
 from ..units import ANGLE_NAMES, LINEAR_NAMES
+from .attributes import get_attr
 from .flags import check_flags, strings
 from .references import file_names, find_reference
 
 if TYPE_CHECKING:
     from ..models.scene import Scene
+    from .connections import Wiring
     from .names import Names
 
 
@@ -62,6 +64,13 @@ def file_info(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> lis
     return listed
 
 
+def current_time(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> float:
+    check_flags("currentTime", flags, ("query",))
+    if args or not flags.get("query"):
+        raise NotImplementedError("currentTime without query")
+    return get_attr(wiring, ("time1.outTime",), {})
+
+
 def current_unit(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> str:
     check_flags("currentUnit", flags, ("query", "linear", "angle", "time", "fullName"))
     if not flags.get("query") or args:
@@ -77,11 +86,24 @@ def current_unit(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> 
 
 def namespace_info(
     names: Names, args: tuple[Any, ...], flags: dict[str, Any]
-) -> list[str]:
-    check_flags("namespaceInfo", flags, ("listOnlyNamespaces", "recurse"))
-    if args or not flags.get("listOnlyNamespaces") or not flags.get("recurse"):
-        raise NotImplementedError("namespaceInfo but to list every namespace")
-    return sorted(namespaces(names))
+) -> str | list[str]:
+    check_flags(
+        "namespaceInfo",
+        flags,
+        ("listOnlyNamespaces", "recurse", "currentNamespace", "absoluteName"),
+    )
+    if args:
+        raise NotImplementedError("namespaceInfo of a namespace")
+    listing = flags.get("listOnlyNamespaces") and flags.get("recurse")
+    if not listing:
+        if flags.get("listOnlyNamespaces") or flags.get("recurse"):
+            raise NotImplementedError("namespaceInfo but to list every namespace")
+        # The current namespace, the root one in a file
+        return ":"
+    found = sorted(namespaces(names))
+    if flags.get("absoluteName"):
+        return [f":{name}" for name in found]
+    return found
 
 
 def namespaces(names: Names) -> set[str]:
