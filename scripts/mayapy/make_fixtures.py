@@ -872,6 +872,225 @@ cmds.setAttr(tip + ".segmentScaleCompensate", False)
 cmds.select(clear=True)
 save("transforms")
 
+# points: the points and topology of shapes. Plain and tweaked meshes, a mesh
+# Maya computes, a skinned mesh and its original, a curve, a surface and a
+# lattice with moved points, an instance, a hidden mesh, a group of cubes, and
+# extra UV and colour sets. In millimetres so that points differ from `.mb`
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="mm", angle="deg")
+plain = cmds.polyCube(
+    name="plainCube", width=20, height=10, depth=30, constructionHistory=False
+)[0]
+cmds.setAttr(plain + ".translate", 5, 0, -5)
+cmds.setAttr(plain + ".rotate", 10, 20, 30)
+cmds.polyUVSet(plain, create=True, uvSet="second")
+cmds.polyColorSet(plain, create=True, colorSet="paint", representation="RGB")
+tweaked = cmds.polyCube(name="tweaked", subdivisionsX=2, constructionHistory=False)[0]
+cmds.setAttr(tweaked + ".translate", -20, 0, 0)
+cmds.move(3, 4, 5, tweaked + ".vtx[1]", relative=True, objectSpace=True)
+cmds.move(-1, 0, 2, tweaked + ".vtx[4]", relative=True, objectSpace=True)
+history = cmds.polyCube(name="history", width=3)[0]
+cmds.setAttr(history + ".translate", 0, 20, 0)
+skinned = cmds.polyCube(name="skinned", subdivisionsY=3, constructionHistory=False)[0]
+cmds.select(clear=True)
+skin_root = cmds.joint(name="skinRoot", position=(0, -1, 0))
+skin_tip = cmds.joint(name="skinTip", position=(0, 1, 0))
+cmds.skinCluster(skin_root, skin_tip, skinned, name="skinned_skin")
+cmds.setAttr(skin_tip + ".rotateZ", 30)
+curve = cmds.curve(
+    name="wavy", degree=3, point=[(0, 0, 0), (10, 5, 0), (20, 0, 5), (30, 10, 0)]
+)
+cmds.move(0, 3, 0, curve + ".cv[1]", relative=True)
+surface = cmds.nurbsPlane(
+    name="sheet", patchesU=2, patchesV=2, width=20, constructionHistory=False
+)[0]
+cmds.move(0, 4, 0, surface + ".cv[1][1]", relative=True)
+latticed = cmds.polyCube(name="latticed", constructionHistory=False)[0]
+cmds.setAttr(latticed + ".translate", 0, 0, 30)
+cmds.lattice(latticed, divisions=(2, 3, 2), name="cage")
+cmds.move(1, 2, 0, "cageLattice.pt[1][1][1]", relative=True)
+solo = cmds.polyCube(name="solo", constructionHistory=False)[0]
+cmds.setAttr(solo + ".translate", 0, 0, -30)
+cmds.instance(solo, name="soloInstance")
+cmds.setAttr("soloInstance.translate", 10, 0, -30)
+hidden = cmds.polyCube(name="hidden", constructionHistory=False)[0]
+cmds.setAttr(hidden + ".translate", 50, 50, 50)
+cmds.setAttr(hidden + ".visibility", False)
+inside = cmds.polyCube(name="inA", constructionHistory=False)[0]
+other = cmds.polyCube(name="inB", constructionHistory=False)[0]
+cmds.setAttr(other + ".translate", 4, 2, 0)
+cubes = cmds.group(inside, other, name="cubes")
+cmds.setAttr(cubes + ".translate", 0, -20, 0)
+cmds.select(clear=True)
+save("points")
+
+# curves: animation curves, one per tangent type, infinity type and weighting,
+# a rotation curve, a breakdown, a driven key and a curve nothing drives. Keys
+# at uneven times and values, so that spline, clamped and plateau differ
+cmds.file(new=True, force=True)
+cmds.currentUnit(time="film")
+KEYS = [(1, 0.0), (5, 4.0), (9, 3.5), (14, 8.0), (20, 8.0), (24, -2.0)]
+TANGENTS = [
+    "spline",
+    "linear",
+    "flat",
+    "step",
+    "stepnext",
+    "clamped",
+    "plateau",
+    "auto",
+]
+if int(cmds.about(apiVersion=True)) >= 20240000:
+    TANGENTS += ["autoease", "automix"]
+
+
+def keyed(name, attribute="translateX", keys=KEYS):
+    holder = cmds.createNode("transform", name=name)
+    for frame, value in keys:
+        cmds.setKeyframe(holder, attribute=attribute, time=frame, value=value)
+    curve = cmds.listConnections(holder + "." + attribute, source=True)[0]
+    return cmds.rename(curve, name + "Curve")
+
+
+for tangent in TANGENTS:
+    curve = keyed(tangent)
+    cmds.keyTangent(curve, edit=True, inTangentType=tangent, outTangentType=tangent)
+curve = keyed("mixed")
+cmds.keyTangent(
+    curve, edit=True, index=(1, 1), inTangentType="linear", outTangentType="flat"
+)
+cmds.keyTangent(
+    curve, edit=True, index=(3, 3), inTangentType="clamped", outTangentType="step"
+)
+cmds.keyTangent(
+    curve, edit=True, index=(4, 4), inTangentType="plateau", outTangentType="spline"
+)
+curve = keyed("fixed")
+cmds.keyTangent(curve, edit=True, index=(2, 2), inAngle=30, outAngle=-20)
+cmds.keyTangent(curve, edit=True, index=(3, 3), lock=False)
+cmds.keyTangent(curve, edit=True, index=(3, 3), inAngle=60, outAngle=10)
+for weighted in ("weightedSpline", "weightedFixed"):
+    curve = keyed(weighted)
+    cmds.keyTangent(curve, edit=True, weightedTangents=True)
+    if weighted == "weightedFixed":
+        cmds.keyTangent(curve, edit=True, weightLock=False)
+        cmds.keyTangent(
+            curve,
+            edit=True,
+            index=(1, 1),
+            inAngle=20,
+            inWeight=2,
+            outAngle=-10,
+            outWeight=5,
+        )
+        cmds.keyTangent(curve, edit=True, index=(4, 4), outWeight=0.5)
+# setInfinity edits plugs, not curves
+for infinity in ("constant", "linear", "cycle", "cycleRelative", "oscillate"):
+    curve = keyed(infinity + "Infinity", keys=KEYS[:4])
+    plug = infinity + "Infinity.translateX"
+    cmds.setInfinity(plug, preInfinite=infinity, postInfinite=infinity)
+curve = keyed("linearEnds", keys=KEYS[:4])
+cmds.keyTangent(curve, edit=True, inTangentType="linear", outTangentType="linear")
+cmds.setInfinity("linearEnds.translateX", preInfinite="linear", postInfinite="linear")
+keyed(
+    "turned", attribute="rotateY", keys=[(1, 0.0), (6, 90.0), (12, 45.0), (18, 400.0)]
+)
+keyed("scaled", attribute="scaleZ", keys=[(1, 1.0), (10, 3.0), (16, 0.5)])
+curve = keyed("broken", keys=KEYS[:5])
+cmds.keyframe(curve, edit=True, index=(2, 2), breakdown=True)
+keyed("single", keys=[(7, 3.0)])
+driver = cmds.createNode("transform", name="driver")
+cmds.setAttr(driver + ".translateY", 2.5)
+drivenNode = cmds.createNode("transform", name="driven")
+for value, result in ((0.0, 0.0), (1.0, 10.0), (4.0, -5.0)):
+    cmds.setDrivenKeyframe(
+        drivenNode + ".translateX",
+        currentDriver=driver + ".translateY",
+        driverValue=value,
+        value=result,
+    )
+cmds.currentTime(11)
+save("curves")
+
+# rig: a joint chain with an IK handle, constraints of each kind, limits, a
+# skinned mesh with painted weights, a blend shape and a camera with a film
+# back. Maya's own rig nodes, for the queries scripts make of rigs
+cmds.file(new=True, force=True)
+cmds.select(clear=True)
+hip = cmds.joint(name="hip", position=(0, 10, 0))
+knee = cmds.joint(name="knee", position=(0, 5, 1))
+ankle = cmds.joint(name="ankle", position=(0, 0, 0))
+cmds.joint(hip, edit=True, orientJoint="xyz", secondaryAxisOrient="yup", children=True)
+handle = cmds.ikHandle(
+    name="legIk", startJoint=hip, endEffector=ankle, solver="ikRPsolver"
+)
+cmds.select(clear=True)
+leader = cmds.createNode("transform", name="leader")
+cmds.setAttr(leader + ".translate", 1, 2, 3)
+other = cmds.createNode("transform", name="other")
+cmds.setAttr(other + ".translate", -2, 0, 1)
+follower = cmds.createNode("transform", name="follower")
+cmds.parentConstraint(leader, other, follower, maintainOffset=True, name="followParent")
+pointed = cmds.createNode("transform", name="pointed")
+cmds.pointConstraint(leader, pointed, name="pointAt")
+oriented = cmds.createNode("transform", name="oriented")
+cmds.orientConstraint(leader, other, oriented, name="orientTo")
+aimed = cmds.createNode("transform", name="aimed")
+cmds.aimConstraint(leader, aimed, name="aimAt", aimVector=(0, 1, 0))
+scaled = cmds.createNode("transform", name="scaled")
+cmds.scaleConstraint(other, scaled, name="scaleTo")
+limited = cmds.createNode("transform", name="limited")
+cmds.transformLimits(
+    limited,
+    translationX=(-1, 2),
+    enableTranslationX=(True, True),
+    rotationY=(-45, 30),
+    enableRotationY=(False, True),
+)
+cmds.select(clear=True)
+body = cmds.polyCylinder(
+    name="body", height=10, subdivisionsHeight=4, constructionHistory=False
+)[0]
+cmds.setAttr(body + ".translateY", 5)
+cmds.skinCluster(
+    hip, knee, ankle, body, name="bodySkin", toSelectedBones=True, maximumInfluences=2
+)
+cmds.skinPercent(
+    "bodySkin", body + ".vtx[0]", transformValue=[(hip, 0.25), (knee, 0.75)]
+)
+blob = cmds.polySphere(name="blob", constructionHistory=False)[0]
+bump = cmds.polySphere(name="bump", constructionHistory=False)[0]
+cmds.move(0, 1, 0, bump + ".vtx[0:10]", relative=True)
+cmds.blendShape(bump, blob, name="blobShapes")
+cmds.setAttr("blobShapes.w[0]", 0.4)
+camera = cmds.camera(
+    name="shotCam",
+    focalLength=50,
+    horizontalFilmAperture=1.417,
+    verticalFilmAperture=0.945,
+)
+cmds.setAttr(camera[1] + ".lensSqueezeRatio", 1.2)
+cmds.select(clear=True)
+save("rig")
+
+
+# layers: a keyed cube in a base layer and two animation layers, one under
+# the other, weighted, muted and locked, for the queries of layers
+cmds.file(new=True, force=True)
+box = cmds.polyCube(name="box", constructionHistory=False)[0]
+cmds.setKeyframe(box + ".tx", time=1, value=0)
+cmds.setKeyframe(box + ".tx", time=10, value=5)
+upper = cmds.animLayer("layerA")
+cmds.animLayer(upper, edit=True, attribute=[box + ".tx", box + ".ty"])
+cmds.setKeyframe(box + ".tx", time=1, value=1, animLayer=upper)
+cmds.setKeyframe(box + ".ty", time=1, value=2, animLayer=upper)
+lower = cmds.animLayer("layerB", parent=upper)
+cmds.animLayer(lower, edit=True, attribute=[box + ".tz"])
+cmds.setKeyframe(box + ".tz", time=5, value=3, animLayer=lower)
+cmds.animLayer(upper, edit=True, weight=0.5)
+cmds.animLayer(lower, edit=True, mute=True, lock=True)
+save("layers")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):

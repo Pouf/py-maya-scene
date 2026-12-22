@@ -2906,6 +2906,5332 @@ CASES = {
 }
 
 
+def pivots(*names):
+    """The pivots of transforms, with where they are."""
+    calls = []
+    for name in names:
+        for attribute in (
+            "rotatePivot",
+            "scalePivot",
+            "rotatePivotTranslate",
+            "scalePivotTranslate",
+            "translate",
+            "shear",
+        ):
+            calls.append(("getAttr", [name + "." + attribute], {}))
+        calls.append(("xform", [name], {"query": True, "pivots": True}))
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "pivots": True})
+        )
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "matrix": True})
+        )
+    return calls
+
+
+def grouped(*names):
+    """Where nodes are once grouped, and what is selected."""
+    calls = [
+        ("ls", list(names), {"long": True}),
+        ("ls", [], {"selection": True, "long": True}),
+    ]
+    return calls + pivots(*names)
+
+
+def layered(*layers):
+    calls = [("ls", [], {"type": "displayLayer"})]
+    for layer in layers:
+        calls.append(("listConnections", [layer], {"connections": True, "plugs": True}))
+        calls.append(("getAttr", [layer + ".identification"], {}))
+        calls.append(("editDisplayLayerMembers", [layer], {"query": True}))
+    calls.append(
+        ("listConnections", ["layerManager"], {"connections": True, "plugs": True})
+    )
+    calls.append(("ls", [], {"selection": True}))
+    return calls
+
+
+def visible(*names):
+    return [("getAttr", [name + ".visibility"], {}) for name in names]
+
+
+TOPS = ["persp", "top", "front", "side", "pivoted", "order0", "root", "offset", "loose"]
+CASES["transforms"] += [
+    (
+        "xform query absolute",
+        [],
+        [
+            (
+                "xform",
+                ["pivoted"],
+                {"query": True, "absolute": True, "translation": True},
+            ),
+            (
+                "xform",
+                ["pivoted"],
+                {"query": True, "absolute": True, "worldSpace": True, "rotation": True},
+            ),
+            ("xform", ["kid"], {"query": True, "relative": True, "translation": True}),
+        ],
+    ),
+    (
+        "xform absolute translation",
+        [("xform", ["pivoted"], {"absolute": True, "translation": [1, 2, 3]})],
+        placed("pivoted"),
+    ),
+    (
+        "xform relative translation",
+        [("xform", ["pivoted"], {"relative": True, "translation": [1, 2, 3]})],
+        placed("pivoted"),
+    ),
+    (
+        "xform relative world translation of a child",
+        [
+            (
+                "xform",
+                ["kid"],
+                {"relative": True, "worldSpace": True, "translation": [1, 2, 3]},
+            )
+        ],
+        placed("kid"),
+    ),
+    (
+        "xform relative rotation",
+        [("xform", ["pivoted"], {"relative": True, "rotation": [0.1, 0.2, 0.3]})],
+        placed("pivoted"),
+    ),
+    (
+        "xform relative scale",
+        [("xform", ["pivoted"], {"relative": True, "scale": [2, 3, 4]})],
+        placed("pivoted"),
+    ),
+    (
+        "xform relative rotate pivot",
+        [("xform", ["pivoted"], {"relative": True, "rotatePivot": [1, 0, 0]})],
+        pivots("pivoted"),
+    ),
+    (
+        "xform pivots",
+        [("xform", ["pivoted"], {"pivots": [1, 2, 3]})],
+        pivots("pivoted"),
+    ),
+    (
+        "xform world pivots",
+        [("xform", ["kid"], {"worldSpace": True, "pivots": [1, 2, 3]})],
+        pivots("kid"),
+    ),
+    (
+        "xform rotate pivot",
+        [("xform", ["pivoted"], {"rotatePivot": [1, 2, 3]})],
+        pivots("pivoted"),
+    ),
+    (
+        "xform scale pivot",
+        [("xform", ["pivoted"], {"scalePivot": [1, 2, 3]})],
+        pivots("pivoted"),
+    ),
+    (
+        "xform world rotate pivot of a child",
+        [("xform", ["kid"], {"worldSpace": True, "rotatePivot": [1, 2, 3]})],
+        pivots("kid"),
+    ),
+    (
+        "xform zero transform pivots",
+        [("xform", ["pivoted"], {"zeroTransformPivots": True})],
+        pivots("pivoted"),
+    ),
+    (
+        "xform shear",
+        [("xform", ["pivoted"], {"shear": [0.1, 0.2, 0.3]})],
+        pivots("pivoted"),
+    ),
+    (
+        "xform center pivots of a mesh",
+        [("xform", ["box"], {"centerPivots": True})],
+        pivots("box"),
+    ),
+    (
+        "xform center pivots of a group",
+        [("xform", ["kid"], {"centerPivots": True})],
+        pivots("kid"),
+    ),
+    (
+        "xform center pivots with pivots",
+        [
+            ("xform", ["kid"], {"rotatePivot": [1, 2, 3], "scalePivot": [-1, 0, 2]}),
+            ("xform", ["kid"], {"centerPivots": True}),
+        ],
+        pivots("kid"),
+    ),
+    (
+        "xform center pivots of an empty node",
+        [("xform", ["order1"], {"centerPivots": True})],
+        pivots("order1"),
+    ),
+    (
+        "xform relative shear",
+        [("xform", ["pivoted"], {"relative": True, "shear": [0.1, 0.2, 0.3]})],
+        pivots("pivoted"),
+    ),
+    ("group empty", [("group", [], {"empty": True, "name": "grpE"})], grouped("grpE")),
+    (
+        "group empty under a parent",
+        [("group", [], {"empty": True, "name": "grpP", "parent": "kid"})],
+        grouped("grpP"),
+    ),
+    ("group empty with no name", [("group", [], {"empty": True})], grouped("group1")),
+    ("group a child", [("group", ["kid"], {"name": "grpK"})], grouped("grpK", "kid")),
+    (
+        "group two nodes",
+        [("group", ["kid", "pivoted"], {"name": "grpT"})],
+        grouped("grpT", "kid", "pivoted"),
+    ),
+    (
+        "group under the world",
+        [("group", ["kid"], {"world": True, "name": "grpW"})],
+        grouped("grpW", "kid"),
+    ),
+    (
+        "group relative",
+        [("group", ["kid"], {"relative": True, "name": "grpR"})],
+        grouped("grpR", "kid"),
+    ),
+    (
+        "group absolute",
+        [("group", ["kid"], {"absolute": True, "name": "grpA"})],
+        grouped("grpA", "kid"),
+    ),
+    (
+        "group under a parent",
+        [("group", ["kid"], {"parent": "loose", "name": "grpPa"})],
+        grouped("grpPa", "kid"),
+    ),
+    (
+        "group the selection",
+        [("select", ["loose", "offset"], {}), ("group", [], {})],
+        grouped("group1", "loose", "offset"),
+    ),
+    (
+        "group a node with no shape",
+        [("group", ["loose"], {"name": "grpL"})],
+        grouped("grpL", "loose"),
+    ),
+    (
+        "group a joint",
+        [("group", ["elbow"], {"name": "grpJ"})],
+        grouped("grpJ", "elbow"),
+    ),
+    (
+        "space locator",
+        [("spaceLocator", [], {"name": "loc"})],
+        [("ls", [], {"selection": True}), ("listRelatives", ["loc"], {"shapes": True})]
+        + pivots("loc"),
+    ),
+    (
+        "space locator at a position",
+        [("spaceLocator", [], {"name": "locp", "position": [1, 2, 3]})],
+        [("getAttr", ["locpShape.localPosition"], {})] + pivots("locp"),
+    ),
+    (
+        "space locator with no name",
+        [("spaceLocator", [], {}), ("spaceLocator", [], {})],
+        [("ls", [], {"selection": True}), ("ls", [], {"type": "locator"})],
+    ),
+    ("hide a node", [("hide", ["kid"], {})], visible("kid", "box", "boxShape")),
+    (
+        "hide the selection",
+        [("select", ["kid", "loose"], {}), ("hide", [], {})],
+        visible("kid", "loose"),
+    ),
+    ("hide a shape", [("hide", ["boxShape"], {})], visible("box", "boxShape")),
+    ("hide all", [("hide", [], {"all": True})], visible(*TOPS)),
+    (
+        "show a hidden node",
+        [("setAttr", ["kid.visibility", False], {}), ("showHidden", ["kid"], {})],
+        visible("kid"),
+    ),
+    (
+        "show hidden above",
+        [
+            ("setAttr", ["pivoted.visibility", False], {}),
+            ("setAttr", ["kid.visibility", False], {}),
+            ("showHidden", ["box"], {"above": True}),
+        ],
+        visible("pivoted", "kid", "box"),
+    ),
+    (
+        "show all hidden",
+        [
+            ("setAttr", ["kid.visibility", False], {}),
+            ("setAttr", ["boxShape.visibility", False], {}),
+            ("showHidden", [], {"all": True}),
+        ],
+        visible("kid", "boxShape"),
+    ),
+    (
+        "display layer empty",
+        [("createDisplayLayer", [], {"name": "lay", "empty": True})],
+        layered("lay"),
+    ),
+    (
+        "display layer of a node",
+        [("createDisplayLayer", ["kid"], {"name": "lay"})],
+        layered("lay"),
+    ),
+    (
+        "display layer not recursing",
+        [("createDisplayLayer", ["kid"], {"name": "lay", "noRecurse": True})],
+        layered("lay"),
+    ),
+    (
+        "display layer numbered",
+        [("createDisplayLayer", [], {"name": "lay", "empty": True, "number": 7})],
+        layered("lay"),
+    ),
+    (
+        "display layer of the selection",
+        [("select", ["loose"], {}), ("createDisplayLayer", [], {"name": "lay"})],
+        layered("lay"),
+    ),
+    (
+        "display layer with no name",
+        [
+            ("createDisplayLayer", [], {"empty": True}),
+            ("createDisplayLayer", [], {"empty": True}),
+        ],
+        layered("layer1", "layer2"),
+    ),
+    (
+        "display layer members",
+        [
+            ("createDisplayLayer", [], {"name": "lay", "empty": True}),
+            ("editDisplayLayerMembers", ["lay", "box"], {}),
+        ],
+        layered("lay"),
+    ),
+    (
+        "display layer members not recursing",
+        [
+            ("createDisplayLayer", [], {"name": "lay", "empty": True}),
+            ("editDisplayLayerMembers", ["lay", "kid"], {"noRecurse": True}),
+        ],
+        layered("lay"),
+    ),
+    (
+        "display layer members back to the default",
+        [
+            ("createDisplayLayer", ["kid"], {"name": "lay"}),
+            ("editDisplayLayerMembers", ["defaultLayer", "box"], {}),
+        ],
+        layered("lay", "defaultLayer"),
+    ),
+    (
+        "display layer members moved",
+        [
+            ("createDisplayLayer", ["kid"], {"name": "lay"}),
+            ("createDisplayLayer", [], {"name": "other", "empty": True}),
+            ("editDisplayLayerMembers", ["other", "box"], {"noRecurse": True}),
+        ],
+        layered("lay", "other"),
+    ),
+]
+CASES["transforms"] += [
+    (
+        "rotate a child in world space",
+        [("rotate", [0.1, 0.2, 0.3, "kid"], {"worldSpace": True})],
+        placed("kid"),
+    ),
+    (
+        "rotate a child relative in world space",
+        [("rotate", [0.1, 0.2, 0.3, "kid"], {"worldSpace": True, "relative": True})],
+        placed("kid"),
+    ),
+    (
+        "rotate a child in object space",
+        [("rotate", [0.1, 0.2, 0.3, "kid"], {"objectSpace": True})],
+        placed("kid"),
+    ),
+    (
+        "rotate a child relative in object space",
+        [("rotate", [0.1, 0.2, 0.3, "kid"], {"objectSpace": True, "relative": True})],
+        placed("kid"),
+    ),
+    (
+        "rotate a child absolute",
+        [("rotate", [0.1, 0.2, 0.3, "kid"], {"absolute": True})],
+        placed("kid"),
+    ),
+    (
+        "rotate relative about a pivot",
+        [("rotate", [0.1, 0.2, 0.3, "kid"], {"relative": True, "pivot": [1, 2, 3]})],
+        placed("kid"),
+    ),
+    (
+        "rotate relative in xyz order",
+        [
+            (
+                "rotate",
+                [0.1, 0.2, 0.3, "pivoted"],
+                {"relative": True, "forceOrderXYZ": True},
+            )
+        ],
+        placed("pivoted"),
+    ),
+    (
+        "rotate one axis",
+        [("rotate", [0.1, 0.2, 0.3, "pivoted"], {"rotateY": True})],
+        placed("pivoted"),
+    ),
+    (
+        "rotate keeping the children",
+        [
+            (
+                "rotate",
+                [0.1, 0.2, 0.3, "kid"],
+                {"relative": True, "preserveChildPosition": True},
+            )
+        ],
+        placed("kid", "box"),
+    ),
+    (
+        "rotate a joint",
+        [("rotate", [0.1, 0.2, 0.3, "elbow"], {"relative": True})],
+        placed("elbow", "tip"),
+    ),
+    (
+        "rotate a joint in world space",
+        [("rotate", [0.1, 0.2, 0.3, "elbow"], {"worldSpace": True})],
+        placed("elbow"),
+    ),
+    (
+        "move a child in object space",
+        [("move", [1, 2, 3, "kid"], {"objectSpace": True, "relative": True})],
+        placed("kid"),
+    ),
+    (
+        "move a child absolute in object space",
+        [("move", [1, 2, 3, "kid"], {"objectSpace": True})],
+        placed("kid"),
+    ),
+    (
+        "move a child with world distances",
+        [
+            (
+                "move",
+                [1, 2, 3, "kid"],
+                {"objectSpace": True, "relative": True, "worldSpaceDistance": True},
+            )
+        ],
+        placed("kid"),
+    ),
+    (
+        "move the rotate pivot to a point",
+        [("move", [1, 2, 3, "pivoted"], {"rotatePivotRelative": True})],
+        placed("pivoted"),
+    ),
+    (
+        "move keeping the children",
+        [("move", [1, 2, 3, "kid"], {"relative": True, "preserveChildPosition": True})],
+        placed("kid", "box"),
+    ),
+    (
+        "move a joint relative",
+        [("move", [1, 2, 3, "elbow"], {"relative": True})],
+        placed("elbow"),
+    ),
+    ("scale a child", [("scale", [2, 3, 4, "kid"], {})], placed("kid")),
+    (
+        "scale a child relative",
+        [("scale", [2, 3, 4, "kid"], {"relative": True})],
+        placed("kid"),
+    ),
+    (
+        "scale a child in world space",
+        [("scale", [2, 3, 4, "kid"], {"worldSpace": True})],
+        placed("kid"),
+    ),
+    (
+        "scale a child in object space",
+        [("scale", [2, 3, 4, "kid"], {"objectSpace": True, "relative": True})],
+        placed("kid"),
+    ),
+    (
+        "scale about a pivot",
+        [("scale", [2, 3, 4, "pivoted"], {"relative": True, "pivot": [1, 2, 3]})],
+        placed("pivoted"),
+    ),
+    (
+        "scale keeping the children",
+        [
+            (
+                "scale",
+                [2, 3, 4, "kid"],
+                {"relative": True, "preserveChildPosition": True},
+            )
+        ],
+        placed("kid", "box"),
+    ),
+    (
+        "scale a joint",
+        [("scale", [2, 3, 4, "elbow"], {"relative": True})],
+        placed("elbow", "tip"),
+    ),
+]
+
+
+def keys(*names):
+    """The keys, tangents and values of curves, and how they are wired. A
+    name is a curve or a plug a curve drives."""
+    calls = [("ls", [], {"type": "animCurve"})]
+    for name in names:
+        for flag in ("timeChange", "floatChange", "valueChange", "breakdown"):
+            calls.append(("keyframe", [name], {"query": True, flag: True}))
+        calls.append(("keyframe", [name], {"query": True, "name": True}))
+        for flag in (
+            "inTangentType",
+            "outTangentType",
+            "ix",
+            "iy",
+            "ox",
+            "oy",
+            "lock",
+            "weightLock",
+            "weightedTangents",
+        ):
+            calls.append(("keyTangent", [name], {"query": True, flag: True}))
+        for time in (0.0, 3.0, 6.5, 11.0, 17.25, 30.0):
+            calls.append(
+                (
+                    "keyframe",
+                    [name],
+                    {"query": True, "eval": True, "time": (time, time)},
+                )
+            )
+    return calls
+
+
+def driven(*plugs):
+    """What drives plugs and their values at a few times."""
+    calls = []
+    for name in plugs:
+        calls.append(("listConnections", [name], {"source": True, "plugs": True}))
+        calls.append(("getAttr", [name], {}))
+        for time in (2.0, 9.5, 21.0):
+            calls.append(("getAttr", [name], {"time": time}))
+    return calls
+
+
+CASES["curves"] = [
+    (
+        "key a new plug",
+        [
+            (
+                "setKeyframe",
+                ["spline"],
+                {"attribute": "translateY", "time": 3, "value": 2.0},
+            )
+        ],
+        keys("spline.translateY") + driven("spline.translateY"),
+    ),
+    (
+        "key between keys",
+        [("setKeyframe", ["spline.translateX"], {"time": 7, "value": 10.0})],
+        keys("splineCurve"),
+    ),
+    (
+        "key over a key",
+        [("setKeyframe", ["spline.translateX"], {"time": 5, "value": -1.0})],
+        keys("splineCurve"),
+    ),
+    (
+        "key at the current time",
+        [("setKeyframe", ["spline.translateX"], {})],
+        keys("splineCurve"),
+    ),
+    (
+        "key with tangent types",
+        [
+            (
+                "setKeyframe",
+                ["spline"],
+                {
+                    "attribute": "translateZ",
+                    "time": 8,
+                    "value": 4.0,
+                    "inTangentType": "linear",
+                    "outTangentType": "step",
+                },
+            ),
+            (
+                "setKeyframe",
+                ["spline"],
+                {"attribute": "translateZ", "time": 2, "value": 1.0},
+            ),
+        ],
+        keys("spline.translateZ"),
+    ),
+    (
+        "insert a key",
+        [("setKeyframe", ["spline.translateX"], {"time": 7, "insert": True})],
+        keys("splineCurve"),
+    ),
+    (
+        "key a rotation",
+        [
+            (
+                "setKeyframe",
+                ["spline"],
+                {"attribute": "rotateX", "time": 2, "value": 30.0},
+            )
+        ],
+        keys("spline.rotateX") + driven("spline.rotateX"),
+    ),
+    (
+        "key a visibility",
+        [
+            (
+                "setKeyframe",
+                ["spline"],
+                {"attribute": "visibility", "time": 11, "value": 0},
+            ),
+            (
+                "setKeyframe",
+                ["spline"],
+                {"attribute": "visibility", "time": 15, "value": 1},
+            ),
+        ],
+        keys("spline.visibility") + driven("spline.visibility"),
+    ),
+    (
+        "key a scale",
+        [("setKeyframe", ["spline"], {"attribute": "scaleY", "time": 4, "value": 2.0})],
+        keys("spline.scaleY"),
+    ),
+    (
+        "key a locked plug",
+        [
+            ("setAttr", ["spline.translateY"], {"lock": True}),
+            (
+                "setKeyframe",
+                ["spline"],
+                {"attribute": "translateY", "time": 3, "value": 2.0},
+            ),
+        ],
+        keys("spline.translateY"),
+    ),
+    (
+        "cut a key",
+        [("cutKey", ["splineCurve"], {"time": (5, 5), "clear": True})],
+        keys("splineCurve"),
+    ),
+    (
+        "cut a range",
+        [("cutKey", ["spline.translateX"], {"time": (4, 15), "clear": True})],
+        keys("splineCurve"),
+    ),
+    (
+        "cut by index",
+        [("cutKey", ["splineCurve"], {"index": (1, 2), "clear": True})],
+        keys("splineCurve"),
+    ),
+    (
+        "cut every key",
+        [("cutKey", ["single.translateX"], {"clear": True})],
+        [("objExists", ["singleCurve"], {})] + driven("single.translateX"),
+    ),
+    (
+        "move a key",
+        [
+            (
+                "keyframe",
+                ["splineCurve"],
+                {"edit": True, "time": (9, 9), "timeChange": 2, "relative": True},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "move a key to a time",
+        [
+            (
+                "keyframe",
+                ["splineCurve"],
+                {"edit": True, "index": (2, 2), "timeChange": 12, "absolute": True},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "change values",
+        [
+            (
+                "keyframe",
+                ["splineCurve"],
+                {"edit": True, "index": (1, 2), "valueChange": 1.5, "relative": True},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "set values",
+        [
+            (
+                "keyframe",
+                ["splineCurve"],
+                {"edit": True, "time": (14, 20), "valueChange": 3.0, "absolute": True},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "change tangent types",
+        [
+            (
+                "keyTangent",
+                ["splineCurve"],
+                {
+                    "edit": True,
+                    "time": (5, 5),
+                    "inTangentType": "linear",
+                    "outTangentType": "flat",
+                },
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "change every tangent type",
+        [
+            (
+                "keyTangent",
+                ["spline.translateX"],
+                {"edit": True, "outTangentType": "step"},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "set a tangent angle",
+        [
+            (
+                "keyTangent",
+                ["splineCurve"],
+                {"edit": True, "index": (2, 2), "inAngle": 15.0},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "unlock a tangent",
+        [
+            (
+                "keyTangent",
+                ["splineCurve"],
+                {"edit": True, "index": (3, 3), "lock": False},
+            ),
+            (
+                "keyTangent",
+                ["splineCurve"],
+                {"edit": True, "index": (3, 3), "outAngle": -30.0},
+            ),
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "weight a curve",
+        [("keyTangent", ["splineCurve"], {"edit": True, "weightedTangents": True})],
+        keys("splineCurve"),
+    ),
+    (
+        "unweight a curve",
+        [
+            (
+                "keyTangent",
+                ["weightedFixedCurve"],
+                {"edit": True, "weightedTangents": False},
+            )
+        ],
+        keys("weightedFixedCurve"),
+    ),
+    (
+        "set a weight",
+        [
+            ("keyTangent", ["weightedFixedCurve"], {"edit": True, "weightLock": False}),
+            (
+                "keyTangent",
+                ["weightedFixedCurve"],
+                {"edit": True, "index": (2, 2), "outWeight": 3.0},
+            ),
+        ],
+        keys("weightedFixedCurve"),
+    ),
+    (
+        "set a driven key",
+        [
+            (
+                "setDrivenKeyframe",
+                ["driven.translateY"],
+                {
+                    "currentDriver": "driver.translateZ",
+                    "driverValue": 0.0,
+                    "value": 1.0,
+                },
+            ),
+            (
+                "setDrivenKeyframe",
+                ["driven.translateY"],
+                {
+                    "currentDriver": "driver.translateZ",
+                    "driverValue": 2.0,
+                    "value": 5.0,
+                },
+            ),
+        ],
+        keys("driven.translateY") + driven("driven.translateY"),
+    ),
+    (
+        "set a driven key from a rotation",
+        [
+            (
+                "setDrivenKeyframe",
+                ["driven.translateZ"],
+                {"currentDriver": "driver.rotateX", "driverValue": 0.0, "value": 0.0},
+            ),
+            (
+                "setDrivenKeyframe",
+                ["driven.translateZ"],
+                {"currentDriver": "driver.rotateX", "driverValue": 90.0, "value": 3.0},
+            ),
+        ],
+        keys("driven.translateZ")
+        + [
+            (
+                "listConnections",
+                ["driver.rotateX"],
+                {"destination": True, "plugs": True},
+            )
+        ],
+    ),
+    (
+        "set infinity",
+        [
+            (
+                "setInfinity",
+                ["spline.translateX"],
+                {"preInfinite": "cycle", "postInfinite": "linear"},
+            )
+        ],
+        keys("splineCurve")
+        + [
+            ("setInfinity", ["spline.translateX"], {"query": True, "preInfinite": True})
+        ],
+    ),
+    (
+        "change the time",
+        [("currentTime", [15], {})],
+        [("currentTime", [], {"query": True})]
+        + driven("spline.translateX", "driven.translateX"),
+    ),
+    (
+        "change the time without update",
+        [("currentTime", [16], {"update": False})],
+        [("currentTime", [], {"query": True})] + driven("spline.translateX"),
+    ),
+    (
+        "playback range",
+        [
+            (
+                "playbackOptions",
+                [],
+                {
+                    "minTime": 5,
+                    "maxTime": 50,
+                    "animationStartTime": 0,
+                    "animationEndTime": 60,
+                },
+            )
+        ],
+        [
+            ("playbackOptions", [], {"query": True, flag: True})
+            for flag in (
+                "minTime",
+                "maxTime",
+                "animationStartTime",
+                "animationEndTime",
+                "by",
+                "playbackSpeed",
+            )
+        ],
+    ),
+]
+SPACES = [
+    ("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True}),
+    ("namespaceInfo", [], {"currentNamespace": True}),
+    ("ls", [], {"long": True}),
+]
+
+
+def space(name, **flags):
+    return ("namespace", [name] if name is not None else [], flags)
+
+
+CASES["names"] += [
+    (
+        "add a namespace",
+        [space(None, add="extra")],
+        SPACES + [space(None, exists="extra"), space(None, exists=":extra")],
+    ),
+    (
+        "add a namespace under one",
+        [space(None, add="inner", parent="ns")],
+        SPACES + [space(None, exists="ns:inner")],
+    ),
+    ("add a namespace twice", [space(None, add="ns")], SPACES),
+    ("set the namespace", [space(None, add="work"), space(None, set="work")], SPACES),
+    (
+        "create in the current namespace",
+        [
+            space(None, add="work"),
+            space(None, set="work"),
+            create("transform", name="made"),
+            create("transform"),
+            ("spaceLocator", [], {"name": "marker"}),
+            ("group", [], {"empty": True, "name": "holder"}),
+            ("sets", [], {"empty": True, "name": "chosen"}),
+        ],
+        SPACES,
+    ),
+    (
+        "rename in the current namespace",
+        [space(None, set="ns"), ("rename", ["grpB", "renamed"], {})],
+        SPACES,
+    ),
+    ("set an unknown namespace", [space(None, set="missing")], SPACES),
+    ("set the root namespace", [space(None, set="ns"), space(None, set=":")], SPACES),
+    ("rename a namespace", [space(None, rename=["ns", "spot"])], SPACES),
+    ("remove a full namespace", [space(None, removeNamespace="ns")], SPACES),
+    (
+        "remove a namespace into the root",
+        [space(None, removeNamespace="ns", mergeNamespaceWithRoot=True)],
+        SPACES,
+    ),
+    (
+        "remove a namespace into its parent",
+        [
+            space(None, add="inner", parent="ns"),
+            space(None, moveNamespace=["ns", "ns:inner"]),
+            space(None, removeNamespace="ns:inner", mergeNamespaceWithParent=True),
+        ],
+        SPACES,
+    ),
+    (
+        "remove a namespace and its nodes",
+        [space(None, removeNamespace="ns", deleteNamespaceContent=True)],
+        SPACES,
+    ),
+    (
+        "remove an empty namespace",
+        [space(None, add="extra"), space(None, removeNamespace="extra")],
+        SPACES,
+    ),
+    (
+        "move a namespace's nodes",
+        [space(None, add="other"), space(None, moveNamespace=["ns", "other"])],
+        SPACES,
+    ),
+    (
+        "move nodes into the root",
+        [space(None, moveNamespace=["ns", ":"], force=True)],
+        SPACES,
+    ),
+]
+COPIES = [
+    ("ls", [], {"dagObjects": True, "long": True}),
+    ("ls", [], {"long": True}),
+    ("ls", [], {"selection": True, "long": True}),
+    ("sets", ["initialShadingGroup"], {"query": True}),
+]
+
+
+def copied(*names):
+    """What a copy holds: its connections, values and children."""
+    calls = list(COPIES)
+    for name in names:
+        calls.append(("listConnections", [name], {"connections": True, "plugs": True}))
+        calls.append(("getAttr", [name + ".translate"], {}))
+        calls.append(
+            ("listRelatives", [name], {"allDescendents": True, "fullPath": True})
+        )
+        calls.append(("lockNode", [name], {"query": True, "lock": True}))
+    return calls
+
+
+ORDER = [
+    ("ls", [], {"assemblies": True}),
+    ("ls", [], {"dagObjects": True, "long": True}),
+    ("ls", [], {}),
+    ("listRelatives", ["grpA"], {"children": True}),
+]
+CASES["names"] += [
+    ("reorder to the front", [("reorder", ["grpB"], {"front": True})], ORDER),
+    ("reorder to the back", [("reorder", ["grpA"], {"back": True})], ORDER),
+    (
+        "reorder a child",
+        [("reorder", ["grpA_parentConstraint1"], {"front": True})],
+        ORDER,
+    ),
+    ("reorder forward", [("reorder", ["grpA"], {"relative": 1})], ORDER),
+    ("reorder backward", [("reorder", ["ns:target"], {"relative": (-2)})], ORDER),
+    ("reorder past the end", [("reorder", ["grpA"], {"relative": 10})], ORDER),
+    ("reorder two nodes", [("reorder", ["grpB", "ns:target"], {"front": True})], ORDER),
+]
+CASES["points"] = [
+    (
+        "duplicate a group",
+        [("duplicate", ["cubes"], {})],
+        copied("cubes1", "|cubes1|inA", "|cubes1|inA|inAShape")
+        + [("pointPosition", ["|cubes1|inA|inAShape.vtx[3]"], {})],
+    ),
+    (
+        "duplicate with a name",
+        [("duplicate", ["cubes"], {"name": "copied"})],
+        copied("copied"),
+    ),
+    (
+        "duplicate the roots only",
+        [("duplicate", ["cubes"], {"returnRootsOnly": True})],
+        copied("cubes1"),
+    ),
+    (
+        "duplicate renaming children",
+        [("duplicate", ["cubes"], {"renameChildren": True})],
+        copied("cubes1"),
+    ),
+    (
+        "duplicate the parent only",
+        [("duplicate", ["cubes"], {"parentOnly": True})],
+        copied("cubes1"),
+    ),
+    ("duplicate a child", [("duplicate", ["|cubes|inA"], {})], copied("|cubes|inA1")),
+    (
+        "duplicate a tweaked mesh",
+        [("duplicate", ["tweaked"], {})],
+        copied("tweaked1") + [("pointPosition", ["tweaked1.vtx[1]"], {})],
+    ),
+    (
+        "duplicate a curve",
+        [("duplicate", ["wavy"], {})],
+        copied("wavy1") + [("pointPosition", ["wavy1.cv[1]"], {})],
+    ),
+    (
+        "duplicate two nodes",
+        [("duplicate", ["solo", "hidden"], {})],
+        copied("solo1", "hidden1"),
+    ),
+    (
+        "duplicate a locked node",
+        [("lockNode", ["plainCube"], {"lock": True}), ("duplicate", ["plainCube"], {})],
+        copied("plainCube1"),
+    ),
+    (
+        "duplicate a shape",
+        [("duplicate", ["|plainCube|plainCubeShape"], {})],
+        copied("plainCube1"),
+    ),
+    (
+        "duplicate a mesh with history",
+        [("duplicate", ["history"], {})],
+        copied("history1"),
+    ),
+    (
+        "duplicate with input connections",
+        [("duplicate", ["skinRoot"], {"inputConnections": True})],
+        copied("skinRoot1"),
+    ),
+]
+CASES["points"] += [
+    (
+        "delete the history of a mesh with none",
+        [("delete", ["plainCube"], {"constructionHistory": True})],
+        COPIES + [("listHistory", ["plainCube"], {})],
+    ),
+    (
+        "delete the history of a mesh",
+        [("delete", ["history"], {"constructionHistory": True})],
+        COPIES + [("listHistory", ["history"], {})],
+    ),
+]
+
+
+def frozen(*names):
+    """The values and points of transforms and the curves under them."""
+    calls = list(COPIES)
+    for name in names:
+        for attribute in (
+            "translate",
+            "rotate",
+            "scale",
+            "shear",
+            "rotatePivot",
+            "scalePivot",
+            "rotatePivotTranslate",
+            "scalePivotTranslate",
+        ):
+            calls.append(("getAttr", [name + "." + attribute], {}))
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "pivots": True})
+        )
+    return calls
+
+
+CURVE_POINTS = [("pointPosition", ["wavy.cv[%d]" % index], {}) for index in range(4)]
+CASES["points"] += [
+    (
+        "make a curve",
+        [
+            (
+                "curve",
+                [],
+                {"degree": 3, "point": [(0, 0, 0), (1, 2, 0), (3, 2, 1), (4, 0, 0)]},
+            )
+        ],
+        COPIES
+        + [("pointPosition", ["curve1.cv[2]"], {}), ("ls", [], {"selection": True})],
+    ),
+    (
+        "make a named linear curve",
+        [
+            (
+                "curve",
+                [],
+                {
+                    "degree": 1,
+                    "point": [(0, 0, 0), (1, 1, 0), (2, 0, 0)],
+                    "name": "line",
+                },
+            )
+        ],
+        COPIES
+        + [
+            ("pointPosition", ["line.cv[1]"], {}),
+            ("listRelatives", ["line"], {"shapes": True}),
+        ],
+    ),
+    (
+        "make a curve with knots",
+        [
+            (
+                "curve",
+                [],
+                {
+                    "degree": 2,
+                    "point": [(0, 0, 0), (1, 1, 0), (2, 0, 0), (3, 1, 0)],
+                    "knot": [0, 0, 1, 2, 2],
+                },
+            )
+        ],
+        COPIES
+        + [("getAttr", ["curve1.spans"], {}), ("pointPosition", ["curve1.cv[3]"], {})],
+    ),
+    (
+        "freeze a curve",
+        [
+            ("setAttr", ["wavy.translate", 1, 2, 3], {}),
+            ("setAttr", ["wavy.rotate", 10, 20, 30], {}),
+            ("setAttr", ["wavy.scale", 2, 1, 0.5], {}),
+            (
+                "makeIdentity",
+                ["wavy"],
+                {"apply": True, "translate": True, "rotate": True, "scale": True},
+            ),
+        ],
+        frozen("wavy") + CURVE_POINTS,
+    ),
+    (
+        "freeze the translation of a curve",
+        [
+            ("setAttr", ["wavy.translate", 1, 2, 3], {}),
+            ("setAttr", ["wavy.rotate", 10, 20, 30], {}),
+            ("makeIdentity", ["wavy"], {"apply": True, "translate": True}),
+        ],
+        frozen("wavy") + CURVE_POINTS,
+    ),
+    (
+        "freeze a curve with pivots",
+        [
+            ("setAttr", ["wavy.rotatePivot", 1, 1, 0], {}),
+            ("setAttr", ["wavy.rotate", 0, 0, 45], {}),
+            ("makeIdentity", ["wavy"], {"apply": True, "rotate": True}),
+        ],
+        frozen("wavy") + CURVE_POINTS,
+    ),
+    (
+        "reset a curve",
+        [("setAttr", ["wavy.translate", 1, 2, 3], {}), ("makeIdentity", ["wavy"], {})],
+        frozen("wavy") + CURVE_POINTS,
+    ),
+    (
+        "freeze a group",
+        [
+            ("setAttr", ["cubes.translate", 1, 0, 0], {}),
+            ("makeIdentity", ["cubes"], {"apply": True, "translate": True}),
+        ],
+        frozen("cubes", "|cubes|inA") + [("pointPosition", ["inAShape.vtx[0]"], {})],
+    ),
+]
+
+
+def jointed(*names):
+    calls = [
+        ("ls", [], {"type": "joint", "long": True}),
+        ("ls", [], {"selection": True}),
+    ]
+    for name in names:
+        for attribute in ("translate", "jointOrient", "radius", "rotate"):
+            calls.append(("getAttr", [name + "." + attribute], {}))
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "translation": True})
+        )
+        calls.append(("listConnections", [name], {"connections": True, "plugs": True}))
+    return calls
+
+
+CASES["rig"] = [
+    (
+        "make a joint",
+        [("select", [], {"clear": True}), ("joint", [], {"position": (1, 2, 3)})],
+        jointed("joint1"),
+    ),
+    (
+        "make a chain",
+        [
+            ("select", [], {"clear": True}),
+            ("joint", [], {"name": "root", "position": (0, 0, 0)}),
+            ("joint", [], {"name": "middle", "position": (0, 5, 0)}),
+            ("joint", [], {"name": "end", "position": (2, 8, 0), "radius": 0.5}),
+        ],
+        jointed("root", "middle", "end"),
+    ),
+    (
+        "make a joint under the selection",
+        [
+            ("select", ["knee"], {}),
+            ("joint", [], {"name": "toe", "position": (0, -1, 2)}),
+        ],
+        jointed("toe"),
+    ),
+    (
+        "make a joint relative",
+        [
+            ("select", ["knee"], {}),
+            ("joint", [], {"name": "toe", "position": (1, 0, 0), "relative": True}),
+        ],
+        jointed("toe"),
+    ),
+    (
+        "make a joint with an orientation",
+        [
+            ("select", [], {"clear": True}),
+            (
+                "joint",
+                [],
+                {"name": "turned", "position": (1, 0, 0), "orientation": (10, 20, 30)},
+            ),
+        ],
+        jointed("turned"),
+    ),
+    (
+        "edit a joint radius",
+        [("joint", ["knee"], {"edit": True, "radius": 2.5})],
+        jointed("knee"),
+    ),
+]
+
+
+def skinned(skin, mesh, *vertices):
+    """What a skin weights, by vertex, and its influences."""
+    calls = [
+        ("skinCluster", [skin], {"query": True, "influence": True}),
+        ("skinCluster", [skin], {"query": True, "weightedInfluence": True}),
+        ("getAttr", [skin + ".weightList"], {"multiIndices": True}),
+    ]
+    for vertex in vertices:
+        component = "%s.vtx[%d]" % (mesh, vertex)
+        calls.append(("skinPercent", [skin, component], {"query": True, "value": True}))
+        calls.append(("getAttr", ["%s.weightList[%d].weights" % (skin, vertex)], {}))
+        calls.append(
+            (
+                "getAttr",
+                ["%s.weightList[%d].weights" % (skin, vertex)],
+                {"multiIndices": True},
+            )
+        )
+    return calls
+
+
+BODY = skinned("bodySkin", "body", 0, 1, 2, 25, 50, 99)
+INFLUENCES = [
+    ("getAttr", ["bindPose1.members"], {"multiIndices": True}),
+    ("listConnections", ["bindPose1"], {"connections": True, "plugs": True}),
+]
+for _multi in (
+    "matrix",
+    "bindPreMatrix",
+    "dropoff",
+    "lockWeights",
+    "influenceColor",
+    "paintTrans",
+    "smoothness",
+    "nurbsSamples",
+):
+    INFLUENCES.append(("getAttr", ["bodySkin." + _multi], {"multiIndices": True}))
+
+for _index in range(4):
+    INFLUENCES.append(("getAttr", ["bodySkin.bindPreMatrix[%d]" % _index], {}))
+    INFLUENCES.append(("getAttr", ["bodySkin.dropoff[%d]" % _index], {}))
+    INFLUENCES.append(("getAttr", ["bindPose1.xformMatrix[%d]" % _index], {}))
+    INFLUENCES.append(("getAttr", ["bindPose1.worldMatrix[%d]" % _index], {}))
+
+
+def wired(node, *more):
+    """The connections of nodes, and what is under the first."""
+    calls = [("listRelatives", [node], {"children": True, "fullPath": True})]
+    for name in (node,) + more:
+        calls.append(("listConnections", [name], {"connections": True, "plugs": True}))
+    return calls
+
+
+def constrained(node, constraint, kind):
+    calls = wired(node, constraint)
+    for attribute in ("translate", "rotate", "scale"):
+        calls.append(("getAttr", [node + "." + attribute], {}))
+    calls.append(("xform", [node], {"query": True, "worldSpace": True, "matrix": True}))
+    calls.append((kind, [constraint], {"query": True, "targetList": True}))
+    calls.append((kind, [constraint], {"query": True, "weightAliasList": True}))
+    calls.append(("listAttr", [constraint], {"userDefined": True}))
+    for attribute in (
+        "target",
+        "restTranslate",
+        "restRotate",
+        "offset",
+        "aimVector",
+        "upVector",
+        "worldUpType",
+        "interpType",
+    ):
+        calls.append(("getAttr", [constraint + "." + attribute], {}))
+    calls.append(("getAttr", [constraint + ".target"], {"multiIndices": True}))
+    return calls
+
+
+def driven(name, translate=(4, 0, 0), rotate=(0, 0, 0)):
+    return [
+        ("select", [], {"clear": True}),
+        ("createNode", ["transform"], {"name": name}),
+        ("setAttr", [name + ".translate"] + list(translate), {}),
+        ("setAttr", [name + ".rotate"] + list(rotate), {}),
+    ]
+
+
+def shaped(base, deformer):
+    calls = [
+        ("blendShape", [deformer], {"query": True, "target": True}),
+        ("blendShape", [deformer], {"query": True, "weight": True}),
+        ("blendShape", [deformer], {"query": True, "geometry": True}),
+        ("aliasAttr", [deformer], {"query": True}),
+        ("listHistory", [base], {}),
+        ("ls", [], {"intermediateObjects": True}),
+        ("listRelatives", [base], {"shapes": True}),
+        ("getAttr", [deformer + ".weight"], {"multiIndices": True}),
+        ("getAttr", [deformer + ".origin"], {}),
+        ("getAttr", [deformer + ".topologyCheck"], {}),
+    ]
+    return calls + wired(base, deformer)
+
+
+def chained(*names):
+    calls = jointed(*names)
+    calls.append(("ls", [], {"type": ["ikHandle", "ikEffector"]}))
+    return calls
+
+
+CAMERA_FLAGS = (
+    "focalLength",
+    "filmFit",
+    "overscan",
+    "horizontalFilmOffset",
+    "verticalFilmOffset",
+    "lockTransform",
+    "cameraScale",
+    "horizontalFilmAperture",
+    "verticalFilmAperture",
+    "nearClipPlane",
+    "farClipPlane",
+    "orthographic",
+)
+
+
+def filmed(camera):
+    calls = [
+        ("ls", [], {"cameras": True}),
+        ("listRelatives", [camera], {"shapes": True}),
+    ]
+    for flag in CAMERA_FLAGS:
+        calls.append(("camera", [camera], {"query": True, flag: True}))
+    return calls
+
+
+LIMITED = []
+for _flag in (
+    "translationX",
+    "translationZ",
+    "rotationX",
+    "scaleY",
+    "enableTranslationX",
+    "enableTranslationZ",
+    "enableRotationX",
+    "enableScaleY",
+):
+    LIMITED.append(("transformLimits", ["limited"], {"query": True, _flag: True}))
+
+LIMITED += [("getAttr", ["limited.translate"], {}), ("getAttr", ["limited.scale"], {})]
+BAG = [
+    ("sets", ["bag"], {"query": True}),
+    ("sets", ["bag"], {"query": True, "size": True}),
+    ("sets", ["leader"], {"isMember": "bag"}),
+    ("sets", ["pointed"], {"isMember": "bag"}),
+    ("sets", ["initialShadingGroup"], {"query": True, "nodesOnly": True}),
+]
+CASES["rig"] += [
+    (
+        "set a skin weight",
+        [
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[1]"],
+                {"transformValue": [("hip", 0.5)]},
+            )
+        ],
+        BODY,
+    ),
+    (
+        "set two skin weights",
+        [
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[50]"],
+                {"transformValue": [("hip", 0.2), ("ankle", 0.3)]},
+            )
+        ],
+        BODY,
+    ),
+    (
+        "set a skin weight with a locked one",
+        [
+            ("setAttr", ["knee.lockInfluenceWeights", 1], {}),
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[25]"],
+                {"transformValue": [("hip", 0.9)]},
+            ),
+        ],
+        BODY,
+    ),
+    (
+        "set a skin weight zeroing the rest",
+        [
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[50]"],
+                {"transformValue": [("ankle", 0.6)], "zeroRemainingInfluences": True},
+            )
+        ],
+        BODY,
+    ),
+    (
+        "set a skin weight relative",
+        [
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[1]"],
+                {"transformValue": [("hip", 0.1)], "relative": True},
+            )
+        ],
+        BODY,
+    ),
+    (
+        "set skin weights on several vertices",
+        [
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[0:2]"],
+                {"transformValue": [("knee", 1.0)]},
+            )
+        ],
+        BODY,
+    ),
+    (
+        "normalize skin weights",
+        [
+            ("setAttr", ["bodySkin.normalizeWeights", 0], {}),
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[1]"],
+                {"transformValue": [("hip", 0.9)]},
+            ),
+            ("setAttr", ["bodySkin.normalizeWeights", 1], {}),
+            ("skinPercent", ["bodySkin", "body.vtx[1]"], {"normalize": True}),
+        ],
+        BODY,
+    ),
+    (
+        "prune skin weights",
+        [("skinPercent", ["bodySkin", "body"], {"pruneWeights": 0.3})],
+        BODY,
+    ),
+    (
+        "add a skin influence",
+        [
+            ("select", [], {"clear": True}),
+            ("joint", [], {"name": "extra", "position": (2, 5, 0)}),
+            (
+                "skinCluster",
+                ["bodySkin"],
+                {"edit": True, "addInfluence": "extra", "weight": 0},
+            ),
+            ("getAttr", ["bodySkin.bindPreMatrix[3]"], {}),
+            ("getAttr", ["bodySkin.lockWeights"], {"multiIndices": True}),
+        ],
+        INFLUENCES + BODY + wired("bodySkin", "extra"),
+    ),
+    (
+        "add a locked skin influence",
+        [
+            ("select", [], {"clear": True}),
+            ("joint", [], {"name": "extra", "position": (2, 5, 0)}),
+            (
+                "skinCluster",
+                ["bodySkin"],
+                {
+                    "edit": True,
+                    "addInfluence": "extra",
+                    "weight": 0,
+                    "lockWeights": True,
+                },
+            ),
+        ],
+        INFLUENCES
+        + BODY
+        + wired("bodySkin", "extra")
+        + [("getAttr", ["extra.liw"], {})],
+    ),
+    (
+        "remove a skin influence",
+        [("skinCluster", ["bodySkin"], {"edit": True, "removeInfluence": "ankle"})],
+        INFLUENCES[1:] + BODY + wired("bodySkin"),
+    ),
+    (
+        "force normalized skin weights",
+        [
+            ("setAttr", ["bodySkin.normalizeWeights", 0], {}),
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[1]"],
+                {"transformValue": [("hip", 0.9)]},
+            ),
+            (
+                "skinCluster",
+                ["bodySkin"],
+                {"edit": True, "forceNormalizeWeights": True},
+            ),
+        ],
+        BODY,
+    ),
+    (
+        "bind to one joint",
+        [
+            (
+                "skinCluster",
+                ["hip", "bump"],
+                {"toSelectedBones": True, "name": "bumpSkin"},
+            )
+        ],
+        skinned("bumpSkin", "bump", 0, 10, 300)
+        + wired("bump", "bumpSkin")
+        + [("listHistory", ["bump"], {}), ("ls", [], {"intermediateObjects": True})],
+    ),
+    (
+        "bind to two joints",
+        [
+            (
+                "skinCluster",
+                ["hip", "knee", "bump"],
+                {"toSelectedBones": True, "name": "bumpSkin"},
+            )
+        ],
+        skinned("bumpSkin", "bump", 0, 10, 300),
+    ),
+    (
+        "parent constrain",
+        driven("driven") + [("parentConstraint", ["leader", "driven"], {})],
+        constrained("driven", "driven_parentConstraint1", "parentConstraint"),
+    ),
+    (
+        "parent constrain with an offset",
+        driven("driven", rotate=(0, 30, 0))
+        + [
+            (
+                "parentConstraint",
+                ["leader", "driven"],
+                {"maintainOffset": True, "name": "held"},
+            )
+        ],
+        constrained("driven", "held", "parentConstraint"),
+    ),
+    (
+        "parent constrain to two targets",
+        driven("driven")
+        + [("parentConstraint", ["leader", "other", "driven"], {"weight": 0.5})],
+        constrained("driven", "driven_parentConstraint1", "parentConstraint"),
+    ),
+    (
+        "parent constrain skipping axes",
+        driven("driven")
+        + [
+            (
+                "parentConstraint",
+                ["leader", "driven"],
+                {"skipTranslate": ["y"], "skipRotate": "x"},
+            )
+        ],
+        constrained("driven", "driven_parentConstraint1", "parentConstraint"),
+    ),
+    (
+        "point constrain",
+        driven("driven") + [("pointConstraint", ["leader", "driven"], {})],
+        constrained("driven", "driven_pointConstraint1", "pointConstraint"),
+    ),
+    (
+        "point constrain with an offset",
+        driven("driven")
+        + [
+            (
+                "pointConstraint",
+                ["leader", "other", "driven"],
+                {"offset": (1, 0, 0), "skip": "y"},
+            )
+        ],
+        constrained("driven", "driven_pointConstraint1", "pointConstraint"),
+    ),
+    (
+        "orient constrain",
+        driven("driven", rotate=(0, 0, 45))
+        + [
+            ("setAttr", ["leader.rotate", 10, 20, 30], {}),
+            ("orientConstraint", ["leader", "driven"], {"maintainOffset": True}),
+        ],
+        constrained("driven", "driven_orientConstraint1", "orientConstraint"),
+    ),
+    (
+        "aim constrain",
+        driven("driven")
+        + [
+            (
+                "aimConstraint",
+                ["leader", "driven"],
+                {
+                    "aimVector": (1, 0, 0),
+                    "upVector": (0, 1, 0),
+                    "worldUpType": "vector",
+                    "worldUpVector": (0, 1, 0),
+                },
+            )
+        ],
+        constrained("driven", "driven_aimConstraint1", "aimConstraint"),
+    ),
+    (
+        "aim constrain to an object up",
+        driven("driven")
+        + [
+            (
+                "aimConstraint",
+                ["leader", "driven"],
+                {
+                    "aimVector": (0, 0, 1),
+                    "upVector": (0, 1, 0),
+                    "worldUpType": "object",
+                    "worldUpObject": "other",
+                },
+            )
+        ],
+        constrained("driven", "driven_aimConstraint1", "aimConstraint"),
+    ),
+    (
+        "scale constrain",
+        driven("driven")
+        + [
+            ("setAttr", ["other.scale", 2, 3, 4], {}),
+            ("scaleConstraint", ["other", "driven"], {}),
+        ],
+        constrained("driven", "driven_scaleConstraint1", "scaleConstraint"),
+    ),
+    (
+        "edit a constraint weight",
+        [("parentConstraint", ["leader", "follower"], {"edit": True, "weight": 0.25})],
+        constrained("follower", "followParent", "parentConstraint"),
+    ),
+    (
+        "remove a constraint target",
+        [("parentConstraint", ["other", "follower"], {"edit": True, "remove": True})],
+        constrained("follower", "followParent", "parentConstraint"),
+    ),
+    (
+        "make a blend shape",
+        [("blendShape", ["blob", "bump"], {"name": "bumpShapes"})],
+        shaped("bump", "bumpShapes"),
+    ),
+    (
+        "make a blend shape with options",
+        [
+            (
+                "blendShape",
+                ["blob", "bump"],
+                {
+                    "name": "bumpShapes",
+                    "origin": "local",
+                    "topologyCheck": False,
+                    "frontOfChain": True,
+                },
+            )
+        ],
+        shaped("bump", "bumpShapes"),
+    ),
+    (
+        "set a blend shape weight",
+        [("blendShape", ["blobShapes"], {"edit": True, "weight": [(0, 0.8)]})],
+        shaped("blob", "blobShapes"),
+    ),
+    (
+        "add a blend shape target",
+        [
+            ("duplicate", ["bump"], {"name": "bump2"}),
+            (
+                "blendShape",
+                ["blobShapes"],
+                {"edit": True, "target": ("blob", 1, "bump2", 1.0)},
+            ),
+        ],
+        shaped("blob", "blobShapes"),
+    ),
+    ("make a camera", [("camera", [], {})], filmed("camera1")),
+    (
+        "make a named camera",
+        [("camera", [], {"name": "newCam", "focalLength": 35})],
+        filmed("newCam"),
+    ),
+    (
+        "edit a camera",
+        [
+            (
+                "camera",
+                ["shotCamShape"],
+                {
+                    "edit": True,
+                    "focalLength": 85,
+                    "filmFit": "vertical",
+                    "overscan": 1.2,
+                    "horizontalFilmOffset": 0.1,
+                    "lockTransform": True,
+                    "cameraScale": 2,
+                },
+            )
+        ],
+        filmed("shotCam"),
+    ),
+    (
+        "limit a translation",
+        [
+            (
+                "transformLimits",
+                ["limited"],
+                {"translationZ": (-3, 3), "enableTranslationZ": (True, False)},
+            )
+        ],
+        LIMITED,
+    ),
+    (
+        "limit past the value",
+        [("transformLimits", ["limited"], {"translationX": (1, 5)})],
+        LIMITED,
+    ),
+    (
+        "limit a rotation and a scale",
+        [
+            (
+                "transformLimits",
+                ["limited"],
+                {
+                    "rotationX": (-10, 10),
+                    "enableRotationX": (1, 1),
+                    "scaleY": (0.5, 2),
+                    "enableScaleY": (1, 1),
+                },
+            )
+        ],
+        LIMITED,
+    ),
+    (
+        "make an IK handle",
+        [
+            ("select", [], {"clear": True}),
+            ("joint", [], {"name": "a", "position": (5, 0, 0)}),
+            ("joint", [], {"name": "b", "position": (5, 4, 1)}),
+            ("joint", [], {"name": "c", "position": (5, 8, 0)}),
+            (
+                "ikHandle",
+                [],
+                {
+                    "startJoint": "a",
+                    "endEffector": "c",
+                    "name": "newIk",
+                    "solver": "ikRPsolver",
+                },
+            ),
+        ],
+        chained("a", "b", "c")
+        + wired("newIk", "effector2")
+        + [
+            ("getAttr", ["newIk.translate"], {}),
+            ("getAttr", ["newIk.poleVector"], {}),
+            ("ikHandle", ["newIk"], {"query": True, "jointList": True}),
+        ],
+    ),
+    (
+        "make an SC IK handle",
+        [
+            ("select", [], {"clear": True}),
+            ("joint", [], {"name": "a", "position": (5, 0, 0)}),
+            ("joint", [], {"name": "b", "position": (5, 4, 1)}),
+            (
+                "ikHandle",
+                [],
+                {"startJoint": "a", "endEffector": "b", "solver": "ikSCsolver"},
+            ),
+        ],
+        chained("a", "b") + wired("ikHandle2", "effector2"),
+    ),
+    (
+        "list intermediate objects",
+        [],
+        [
+            ("ls", [], {"intermediateObjects": True}),
+            ("ls", [], {"type": "mesh", "intermediateObjects": True, "long": True}),
+            ("ls", [], {"type": "mesh", "noIntermediate": True}),
+        ],
+    ),
+    (
+        "remove a multi element",
+        [("removeMultiInstance", ["bodySkin.weightList[2]"], {})],
+        BODY,
+    ),
+    (
+        "remove a connected multi element",
+        [("removeMultiInstance", ["followParent.target[1]"], {"break": True})],
+        constrained("follower", "followParent", "parentConstraint"),
+    ),
+    (
+        "remove a connected element and keep it",
+        [("removeMultiInstance", ["followParent.target[1]"], {"break": False})],
+        constrained("follower", "followParent", "parentConstraint"),
+    ),
+    (
+        "include in a set",
+        [
+            ("sets", [], {"name": "bag", "empty": True}),
+            ("sets", ["leader", "other"], {"include": "bag"}),
+        ],
+        BAG,
+    ),
+    (
+        "clear a set",
+        [
+            ("sets", ["leader", "other"], {"name": "bag"}),
+            ("sets", [], {"clear": "bag"}),
+        ],
+        BAG,
+    ),
+]
+SETS = [
+    ("polyColorSet", ["plainCube"], {"query": True, "allColorSets": True}),
+    ("polyColorSet", ["plainCube"], {"query": True, "currentColorSet": True}),
+    ("polyUVSet", ["plainCube"], {"query": True, "allUVSets": True}),
+    ("polyUVSet", ["plainCube"], {"query": True, "currentUVSet": True}),
+    ("polyEvaluate", ["plainCube"], {"uvcoord": True}),
+    ("getAttr", ["plainCube.uvSet"], {"multiIndices": True}),
+    ("getAttr", ["plainCube.colorSet"], {"multiIndices": True}),
+]
+KEPT_SETS = [call for call in SETS if not call[2].get("multiIndices")]
+CASES["points"] += [
+    (
+        "create a colour set",
+        [("polyColorSet", ["plainCube"], {"create": True, "colorSet": "extra"})],
+        SETS,
+    ),
+    (
+        "rename a colour set",
+        [
+            (
+                "polyColorSet",
+                ["plainCube"],
+                {"rename": True, "colorSet": "paint", "newColorSet": "paint2"},
+            )
+        ],
+        SETS,
+    ),
+    (
+        "delete a colour set",
+        [("polyColorSet", ["plainCube"], {"delete": True, "colorSet": "paint"})],
+        KEPT_SETS,
+    ),
+    (
+        "set the current colour set",
+        [
+            (
+                "polyColorSet",
+                ["plainCube"],
+                {"currentColorSet": True, "colorSet": "paint"},
+            )
+        ],
+        SETS,
+    ),
+    (
+        "copy a colour set",
+        [
+            (
+                "polyColorSet",
+                ["plainCube"],
+                {"copy": True, "colorSet": "paint", "newColorSet": "copied"},
+            )
+        ],
+        SETS,
+    ),
+    (
+        "create a UV set",
+        [("polyUVSet", ["plainCube"], {"create": True, "uvSet": "third"})],
+        SETS,
+    ),
+    (
+        "rename a UV set",
+        [
+            (
+                "polyUVSet",
+                ["plainCube"],
+                {"rename": True, "uvSet": "second", "newUVSet": "renamed"},
+            )
+        ],
+        SETS,
+    ),
+    (
+        "delete a UV set",
+        [("polyUVSet", ["plainCube"], {"delete": True, "uvSet": "second"})],
+        KEPT_SETS,
+    ),
+    (
+        "delete a UV set holding UVs",
+        [
+            (
+                "polyUVSet",
+                ["plainCube"],
+                {"copy": True, "uvSet": "map1", "newUVSet": "copied"},
+            ),
+            ("polyUVSet", ["plainCube"], {"delete": True, "uvSet": "copied"}),
+        ],
+        KEPT_SETS
+        + [("polyEvaluate", ["plainCube"], {"uvcoord": True, "uvSetName": "map1"})],
+    ),
+    (
+        "delete the default UV set",
+        [("polyUVSet", ["plainCube"], {"delete": True, "uvSet": "map1"})],
+        SETS,
+    ),
+    (
+        "set the current UV set",
+        [("polyUVSet", ["plainCube"], {"currentUVSet": True, "uvSet": "second"})],
+        SETS,
+    ),
+    (
+        "copy a UV set",
+        [
+            (
+                "polyUVSet",
+                ["plainCube"],
+                {"copy": True, "uvSet": "map1", "newUVSet": "copied"},
+            )
+        ],
+        SETS,
+    ),
+    (
+        "create a colour set on a skinned mesh",
+        [("polyColorSet", ["skinned"], {"create": True, "colorSet": "extra"})],
+        [
+            ("polyColorSet", ["skinned"], {"query": True, "allColorSets": True}),
+            ("listHistory", ["skinned"], {}),
+        ],
+    ),
+]
+
+
+def staged():
+    """Targets and a driven node placed with rotations, scales, pivots and
+    turned parents, for the values constraints give."""
+    calls = [("select", [], {"clear": True})]
+    for name, parent, values in (
+        ("holder", None, {"t": (0, 1, 0), "r": (20, 0, 10), "s": (1, 2, 1)}),
+        (
+            "goal",
+            "holder",
+            {
+                "t": (1, 2, 3),
+                "r": (30, 40, 50),
+                "s": (1.5, 1, 0.5),
+                "rp": (0.2, 0.1, 0),
+                "ro": 2,
+            },
+        ),
+        ("second", None, {"t": (-3, 2, 1), "r": (0, -60, 15), "s": (2, 2, 2)}),
+        ("base", None, {"t": (2, 0, 0), "r": (0, 45, 0), "s": (2, 2, 2)}),
+        ("moved", "base", {"t": (1, 1, 1), "r": (10, 0, 0), "rp": (0, 0.5, 0)}),
+    ):
+        flags = {"name": name}
+        if parent:
+            flags["parent"] = parent
+        calls.append(("createNode", ["transform"], flags))
+        for attribute, value in sorted(values.items()):
+            if isinstance(value, tuple):
+                calls.append(("setAttr", [name + "." + attribute] + list(value), {}))
+            else:
+                calls.append(("setAttr", [name + "." + attribute, value], {}))
+    return calls
+
+
+def placed(constraint, kind):
+    calls = constrained("moved", constraint, kind) + [
+        ("xform", ["moved"], {"query": True, "worldSpace": True, "rotatePivot": True})
+    ]
+    for index in (0, 1):
+        for attribute in ("targetOffsetTranslate", "targetOffsetRotate"):
+            plug = "%s.target[%d].%s" % (constraint, index, attribute)
+            calls.append(("getAttr", [plug], {}))
+    return calls
+
+
+TURNED = [
+    ("setAttr", ["goal.translate", 2, 0, 1], {}),
+    ("setAttr", ["goal.rotate", 0, 10, 20], {}),
+    ("setAttr", ["holder.scale", 1, 1, 3], {}),
+    ("setAttr", ["second.rotate", 40, 0, 0], {}),
+]
+for _kind, _flags_list in (
+    ("parentConstraint", ({}, {"maintainOffset": True})),
+    ("pointConstraint", ({}, {"maintainOffset": True})),
+    ("orientConstraint", ({}, {"maintainOffset": True})),
+    ("scaleConstraint", ({}, {"maintainOffset": True})),
+    (
+        "aimConstraint",
+        (
+            {"worldUpType": "scene"},
+            {"maintainOffset": True},
+            {
+                "aimVector": (0, 0, 1),
+                "upVector": (1, 0, 0),
+                "worldUpType": "objectrotation",
+                "worldUpObject": "second",
+                "worldUpVector": (0, 1, 0),
+            },
+        ),
+    ),
+):
+    for _number, _flags in enumerate(_flags_list):
+        _name = "moved_%s1" % _kind
+        CASES["rig"].append(
+            (
+                "%s staged %d" % (_kind, _number),
+                staged() + [(_kind, ["goal", "moved"], dict(_flags))],
+                placed(_name, _kind),
+            )
+        )
+        CASES["rig"].append(
+            (
+                "%s staged then turned %d" % (_kind, _number),
+                staged()
+                + [(_kind, ["goal", "second", "moved"], dict(_flags))]
+                + TURNED,
+                placed(_name, _kind),
+            )
+        )
+        CASES["rig"].append(
+            (
+                "%s staged on two targets %d" % (_kind, _number),
+                staged()
+                + [
+                    (_kind, ["goal", "second", "moved"], dict(_flags)),
+                    ("setAttr", [_name + ".w1", 0.25], {}),
+                ],
+                placed(_name, _kind),
+            )
+        )
+
+CAMERA_EXTRAS = (
+    "motionBlur",
+    "shutterAngle",
+    "panZoomEnabled",
+    "horizontalPan",
+    "verticalPan",
+    "zoom",
+    "horizontalShake",
+    "startupCamera",
+)
+POLED = [
+    ("getAttr", ["legIk.poleVector"], {}),
+    ("listConnections", ["legIk"], {"connections": True, "plugs": True}),
+    ("listRelatives", ["legIk"], {"children": True}),
+    (
+        "poleVectorConstraint",
+        ["legIk_poleVectorConstraint1"],
+        {"query": True, "targetList": True},
+    ),
+    (
+        "poleVectorConstraint",
+        ["legIk_poleVectorConstraint1"],
+        {"query": True, "weightAliasList": True},
+    ),
+    (
+        "listConnections",
+        ["legIk_poleVectorConstraint1"],
+        {"connections": True, "plugs": True},
+    ),
+    ("getAttr", ["legIk_poleVectorConstraint1.target"], {"multiIndices": True}),
+    ("getAttr", ["legIk_poleVectorConstraint1.offset"], {}),
+    ("getAttr", ["legIk_poleVectorConstraint1.restTranslate"], {}),
+    ("listAttr", ["legIk_poleVectorConstraint1"], {"userDefined": True}),
+]
+MATCHED = []
+for _attribute in ("translate", "rotate", "scale", "rotatePivot", "scalePivot"):
+    MATCHED.append(("getAttr", ["limited." + _attribute], {}))
+
+MATCHED.append(
+    ("xform", ["limited"], {"query": True, "worldSpace": True, "matrix": True})
+)
+CASES["rig"] += [
+    (
+        "list cameras",
+        [],
+        [
+            ("listCameras", [], {}),
+            ("listCameras", [], {"perspective": True}),
+            ("listCameras", [], {"orthographic": True}),
+        ],
+    ),
+    (
+        "query camera extras",
+        [],
+        [
+            ("camera", [camera], {"query": True, flag: True})
+            for camera in ("shotCam1", "persp")
+            for flag in iter(CAMERA_EXTRAS)
+        ],
+    ),
+    (
+        "edit camera extras",
+        [
+            (
+                "camera",
+                ["shotCamShape1"],
+                {
+                    "edit": True,
+                    "motionBlur": True,
+                    "shutterAngle": 90,
+                    "panZoomEnabled": True,
+                    "horizontalPan": 0.1,
+                    "verticalPan": 0.2,
+                    "zoom": 0.5,
+                    "horizontalShake": 0.3,
+                },
+            )
+        ],
+        [
+            ("camera", ["shotCam1"], {"query": True, flag: True})
+            for flag in CAMERA_EXTRAS
+        ],
+    ),
+    (
+        "list sets",
+        [],
+        [
+            ("listSets", [], {"object": "body"}),
+            ("listSets", [], {"object": "bodyShape"}),
+            ("listSets", [], {"object": "body", "type": 1}),
+        ],
+    ),
+    (
+        "match a transform",
+        [
+            ("setAttr", ["leader.rotate", 10, 20, 30], {}),
+            ("setAttr", ["leader.scale", 1, 2, 3], {}),
+            ("matchTransform", ["limited", "leader"], {}),
+        ],
+        MATCHED,
+    ),
+    (
+        "match a transform with pivots",
+        [
+            ("setAttr", ["leader.rotatePivot", 0.5, 0, 0], {}),
+            ("matchTransform", ["limited", "leader"], {"pivots": True}),
+        ],
+        MATCHED,
+    ),
+    (
+        "match a transform's position",
+        [
+            ("setAttr", ["leader.rotate", 10, 20, 30], {}),
+            ("matchTransform", ["limited", "leader"], {"position": True}),
+        ],
+        MATCHED,
+    ),
+    (
+        "pole vector constrain",
+        [("poleVectorConstraint", ["other", "legIk"], {})],
+        POLED,
+    ),
+    (
+        "pole vector constrain with a weight",
+        [
+            (
+                "poleVectorConstraint",
+                ["other", "legIk"],
+                {"weight": 0.5, "name": "poled"},
+            )
+        ],
+        [
+            ("getAttr", ["legIk.poleVector"], {}),
+            ("listAttr", ["poled"], {"userDefined": True}),
+            ("getAttr", ["poled.w0"], {}),
+        ],
+    ),
+    (
+        "rename an attribute",
+        [
+            (
+                "addAttr",
+                ["leader"],
+                {"longName": "extraValue", "attributeType": "double"},
+            ),
+            ("renameAttr", ["leader.extraValue", "renamedValue"], {}),
+        ],
+        [
+            ("listAttr", ["leader"], {"userDefined": True}),
+            ("attributeQuery", ["renamedValue"], {"node": "leader", "exists": True}),
+            ("attributeQuery", ["renamedValue"], {"node": "leader", "shortName": True}),
+        ],
+    ),
+    (
+        "rename a connected attribute",
+        [("renameAttr", ["followParent.leaderW0", "lead"], {})],
+        [
+            ("listAttr", ["followParent"], {"userDefined": True}),
+            (
+                "listConnections",
+                ["followParent.lead"],
+                {"connections": True, "plugs": True},
+            ),
+            (
+                "parentConstraint",
+                ["followParent"],
+                {"query": True, "weightAliasList": True},
+            ),
+        ],
+    ),
+]
+
+
+def clustered(name, handle):
+    return [
+        ("ls", [], {"type": ["cluster", "clusterHandle"]}),
+        ("ls", [], {"selection": True}),
+        ("listRelatives", ["bump"], {"shapes": True}),
+        ("listHistory", ["bump"], {}),
+        ("getAttr", [handle + ".rotatePivot"], {}),
+        ("getAttr", [handle + ".scalePivot"], {}),
+        ("getAttr", [handle + "Shape.origin"], {}),
+        ("getAttr", [name + ".relative"], {}),
+        ("getAttr", [name + ".envelope"], {}),
+        ("listConnections", [name], {"connections": True, "plugs": True}),
+        ("listConnections", [handle + "Shape"], {"connections": True, "plugs": True}),
+        ("getAttr", ["bumpShapeOrig.gtag"], {"multiIndices": True}),
+    ]
+
+
+CASES["rig"] += [
+    (
+        "cluster a mesh",
+        [("cluster", ["bump"], {"name": "bumpCluster"})],
+        clustered("bumpCluster", "bumpClusterHandle"),
+    ),
+    (
+        "cluster vertices",
+        [("cluster", ["bump.vtx[0:5]"], {})],
+        clustered("cluster1", "cluster1Handle"),
+    ),
+    (
+        "cluster relative",
+        [("cluster", ["bump"], {"relative": True, "envelope": 0.5})],
+        clustered("cluster1", "cluster1Handle"),
+    ),
+]
+LAYER_FLAGS = (
+    "children",
+    "attribute",
+    "parent",
+    "mute",
+    "lock",
+    "solo",
+    "weight",
+    "override",
+    "blendNodes",
+    "passthrough",
+)
+LAYERS = [("animLayer", [], {"query": True, "root": True})]
+for _layer in ("BaseAnimation", "layerA", "layerB"):
+    for _flag in LAYER_FLAGS:
+        LAYERS.append(("animLayer", [_layer], {"query": True, _flag: True}))
+
+for _plug in ("box.tx", "box.ty", "box.tz", "box.rx"):
+    LAYERS.append(("animLayer", [[_plug]], {"query": True, "affectedLayers": True}))
+    for _layer in ("BaseAnimation", "layerA", "layerB"):
+        LAYERS.append(
+            ("animLayer", [_layer], {"query": True, "findCurveForPlug": _plug})
+        )
+
+CASES["layers"] = [("query layers", [], LAYERS)]
+JOINT_STATES = [
+    ("getAttr", ["j1.segmentScaleCompensate"], {}),
+    ("getAttr", ["j1.jointType"], {}),
+    ("getAttr", ["j1.preferredAngle"], {}),
+    ("getAttr", ["j1.rotate"], {}),
+    ("joint", ["j1"], {"query": True, "scaleCompensate": True}),
+    ("joint", ["j1"], {"query": True, "degreeOfFreedom": True}),
+]
+CASES["rig"] += [
+    (
+        "make a joint without scale compensation",
+        [
+            ("select", [], {"clear": True}),
+            (
+                "joint",
+                [],
+                {"name": "j1", "position": (1, 0, 0), "scaleCompensate": False},
+            ),
+        ],
+        JOINT_STATES,
+    ),
+    (
+        "make a joint with degrees of freedom",
+        [
+            ("select", [], {"clear": True}),
+            (
+                "joint",
+                [],
+                {"name": "j1", "position": (1, 0, 0), "degreeOfFreedom": "xz"},
+            ),
+        ],
+        JOINT_STATES,
+    ),
+    (
+        "set preferred angles",
+        [
+            ("select", [], {"clear": True}),
+            ("joint", [], {"name": "j1", "position": (1, 0, 0)}),
+            ("setAttr", ["j1.rotate", 10, 20, 30], {}),
+            ("joint", ["j1"], {"edit": True, "setPreferredAngles": True}),
+        ],
+        JOINT_STATES,
+    ),
+    (
+        "edit scale compensation",
+        [
+            ("select", [], {"clear": True}),
+            ("joint", [], {"name": "j1", "position": (1, 0, 0)}),
+            (
+                "joint",
+                ["j1"],
+                {"edit": True, "scaleCompensate": False, "degreeOfFreedom": "y"},
+            ),
+        ],
+        JOINT_STATES,
+    ),
+]
+ANIMATED_LEADER = [
+    ("setKeyframe", ["leader.tx"], {"time": 1, "value": 0}),
+    ("setKeyframe", ["leader.tx"], {"time": 5, "value": 8}),
+    ("setKeyframe", ["leader.ry"], {"time": 1, "value": 0}),
+    ("setKeyframe", ["leader.ry"], {"time": 5, "value": 90}),
+]
+BAKED = [
+    ("listConnections", ["follower"], {"connections": True, "plugs": True}),
+    ("ls", [], {"type": "animCurve"}),
+]
+for _plug in ("follower.tx", "follower.ry"):
+    BAKED += [
+        ("keyframe", [_plug], {"query": True, "timeChange": True, "valueChange": True}),
+        (
+            "keyTangent",
+            [_plug],
+            {"query": True, "inTangentType": True, "outTangentType": True},
+        ),
+        ("getAttr", [_plug], {"time": 3}),
+    ]
+
+CASES["rig"] += [
+    (
+        "bake a constrained node",
+        ANIMATED_LEADER
+        + [
+            (
+                "bakeResults",
+                ["follower"],
+                {"attribute": ["tx", "ry"], "time": (1, 5), "simulation": True},
+            )
+        ],
+        BAKED,
+    ),
+    (
+        "bake sampled",
+        ANIMATED_LEADER
+        + [
+            (
+                "bakeResults",
+                ["follower"],
+                {
+                    "attribute": ["tx", "ry"],
+                    "time": (1, 5),
+                    "sampleBy": 2,
+                    "simulation": True,
+                    "preserveOutsideKeys": True,
+                },
+            )
+        ],
+        BAKED,
+    ),
+    (
+        "bake sparse",
+        ANIMATED_LEADER
+        + [
+            (
+                "bakeResults",
+                ["follower"],
+                {
+                    "attribute": ["tx", "ry"],
+                    "time": (1, 5),
+                    "simulation": True,
+                    "sparseAnimCurveBake": True,
+                },
+            )
+        ],
+        BAKED,
+    ),
+]
+
+
+def mushed(name):
+    return [
+        ("ls", [], {"type": "deltaMush"}),
+        ("listHistory", ["bump"], {}),
+        ("listConnections", [name], {"connections": True, "plugs": True}),
+        ("deformer", [name], {"query": True, "geometry": True}),
+        ("getAttr", [name + ".smoothingIterations"], {}),
+        ("getAttr", [name + ".smoothingStep"], {}),
+        ("getAttr", [name + ".pinBorderVertices"], {}),
+        ("getAttr", [name + ".envelope"], {}),
+        ("ls", [], {"intermediateObjects": True, "type": "mesh"}),
+    ]
+
+
+COPIED = []
+for _vertex in (0, 10, 200, 381):
+    COPIED.append(
+        (
+            "skinPercent",
+            ["bump2Skin", "bump2.vtx[%d]" % _vertex],
+            {"query": True, "value": True},
+        )
+    )
+
+CASES["rig"] += [
+    (
+        "delta mush",
+        [
+            (
+                "deltaMush",
+                ["bump"],
+                {"smoothingIterations": 5, "smoothingStep": 0.3, "name": "bumpMush"},
+            )
+        ],
+        mushed("bumpMush"),
+    ),
+    (
+        "delta mush pinned",
+        [
+            (
+                "deltaMush",
+                ["bump"],
+                {
+                    "smoothingIterations": 2,
+                    "smoothingStep": 0.5,
+                    "pinBorderVertices": False,
+                },
+            )
+        ],
+        mushed("deltaMush1"),
+    ),
+    (
+        "generic deformer",
+        [("deformer", ["bump"], {"type": "deltaMush", "name": "bumpMush"})],
+        mushed("bumpMush"),
+    ),
+    (
+        "copy skin weights",
+        [
+            ("duplicate", ["bump"], {"name": "bump2"}),
+            (
+                "skinCluster",
+                ["hip", "knee", "bump"],
+                {"toSelectedBones": True, "name": "bumpSkin"},
+            ),
+            (
+                "skinCluster",
+                ["hip", "knee", "bump2"],
+                {"toSelectedBones": True, "name": "bump2Skin"},
+            ),
+            (
+                "skinPercent",
+                ["bumpSkin", "bump.vtx[0:20]"],
+                {"transformValue": [("hip", 0.7)]},
+            ),
+            (
+                "copySkinWeights",
+                [],
+                {
+                    "sourceSkin": "bumpSkin",
+                    "destinationSkin": "bump2Skin",
+                    "noMirror": True,
+                    "surfaceAssociation": "closestPoint",
+                    "influenceAssociation": "name",
+                },
+            ),
+        ],
+        COPIED,
+    ),
+    (
+        "copy skin weights by objects",
+        [
+            ("duplicate", ["bump"], {"name": "bump2"}),
+            (
+                "skinCluster",
+                ["hip", "knee", "bump"],
+                {"toSelectedBones": True, "name": "bumpSkin"},
+            ),
+            (
+                "skinCluster",
+                ["hip", "knee", "bump2"],
+                {"toSelectedBones": True, "name": "bump2Skin"},
+            ),
+            (
+                "skinPercent",
+                ["bumpSkin", "bump.vtx[0:20]"],
+                {"transformValue": [("hip", 0.7)]},
+            ),
+            (
+                "copySkinWeights",
+                ["bump", "bump2"],
+                {
+                    "noMirror": True,
+                    "surfaceAssociation": "closestPoint",
+                    "influenceAssociation": ["name", "closestJoint"],
+                },
+            ),
+        ],
+        COPIED,
+    ),
+]
+for _node, _time, _label in (
+    ("spline", 6, "insert a key off the middle"),
+    ("spline", 2, "insert a key after the first"),
+    ("spline", 0, "insert a key before the curve"),
+    ("spline", 30, "insert a key after the curve"),
+    ("spline", 5, "insert a key where there is one"),
+    ("linear", 3, "insert a key on a linear curve"),
+    ("clamped", 3, "insert a key on a clamped curve"),
+    ("auto", 3, "insert a key on an auto curve"),
+    ("step", 3, "insert a key on a stepped curve"),
+):
+    CASES["curves"].append(
+        (
+            _label,
+            [("setKeyframe", [_node + ".translateX"], {"time": _time, "insert": True})],
+            keys(_node + "Curve"),
+        )
+    )
+
+
+def latticed(name, mesh="bump"):
+    calls = [
+        ("ls", [], {"type": ["ffd", "lattice", "baseLattice"]}),
+        ("ls", [], {"selection": True}),
+        ("ls", [], {"intermediateObjects": True, "type": "mesh"}),
+        ("listConnections", [name], {"connections": True, "plugs": True}),
+        ("listConnections", [name], {"type": "objectSet"}),
+        ("listRelatives", [name + "Lattice", name + "Base"], {"children": True}),
+    ]
+    if mesh:
+        calls.append(("listHistory", [mesh], {}))
+    for node in (name + "Lattice", name + "Base"):
+        for attribute in ("translate", "rotate", "scale"):
+            calls.append(("getAttr", [node + "." + attribute], {}))
+    for attribute in ("sDivisions", "tDivisions", "uDivisions"):
+        calls.append(("getAttr", [name + "LatticeShape." + attribute], {}))
+    for attribute in (
+        "outsideLattice",
+        "local",
+        "localInfluenceS",
+        "localInfluenceT",
+        "localInfluenceU",
+    ):
+        calls.append(("getAttr", [name + "." + attribute], {}))
+    calls.append(
+        (
+            "xform",
+            [name + "Lattice.pt[*][*][*]"],
+            {"query": True, "translation": True, "worldSpace": True},
+        )
+    )
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "make a lattice",
+        [
+            ("select", ["bump"], {}),
+            (
+                "lattice",
+                [],
+                {
+                    "divisions": [2, 2, 2],
+                    "objectCentered": True,
+                    "ldivisions": [2, 2, 2],
+                },
+            ),
+        ],
+        latticed("ffd1"),
+    ),
+    (
+        "make a named lattice",
+        [
+            (
+                "lattice",
+                ["bump"],
+                {
+                    "divisions": [2, 3, 2],
+                    "objectCentered": True,
+                    "ldivisions": [2, 2, 2],
+                    "name": "flat_ffd",
+                    "outsideLattice": 1,
+                },
+            )
+        ],
+        latticed("flat_ffd"),
+    ),
+    (
+        "make a lattice on a turned object",
+        [
+            ("duplicate", ["bump"], {"name": "bump2"}),
+            (
+                "xform",
+                ["bump2"],
+                {"translation": [3, 1, 0], "rotation": [0, 30, 10], "scale": [1, 2, 1]},
+            ),
+            (
+                "lattice",
+                ["bump2"],
+                {
+                    "divisions": [3, 2, 2],
+                    "objectCentered": True,
+                    "ldivisions": [2, 2, 2],
+                },
+            ),
+        ],
+        latticed("ffd1", "bump2"),
+    ),
+    (
+        "make a lattice not centered",
+        [("lattice", ["bump"], {"divisions": [2, 2, 2], "ldivisions": [2, 2, 2]})],
+        latticed("ffd1"),
+    ),
+    (
+        "make a lattice on nothing",
+        [
+            ("select", [], {"clear": True}),
+            (
+                "lattice",
+                [],
+                {
+                    "name": "wheel_ffd",
+                    "divisions": [2, 9, 5],
+                    "ldivisions": [2, 2, 2],
+                    "outsideLattice": 1,
+                },
+            ),
+        ],
+        latticed("wheel_ffd", None),
+    ),
+    (
+        "make a lattice ignoring the selection",
+        [
+            ("select", ["bump"], {}),
+            (
+                "lattice",
+                [],
+                {
+                    "divisions": [5, 5, 2],
+                    "ldivisions": [2, 2, 2],
+                    "ignoreSelected": True,
+                    "scale": [2, 2, 2],
+                    "rotation": [0, 0, 11.25],
+                    "name": "eye_deform",
+                },
+            ),
+        ],
+        latticed("eye_deform", None),
+    ),
+]
+
+
+def coloured():
+    calls = [
+        ("polyColorSet", ["bump"], {"query": True, "allColorSets": True}),
+        ("polyColorSet", ["bump"], {"query": True, "currentColorSet": True}),
+        ("getAttr", ["bumpShape.clst[0].clsp"], {"size": True}),
+        ("getAttr", ["bumpShape.displayColors"], {}),
+        ("getAttr", ["bumpShape.displayColorChannel"], {}),
+    ]
+    for vertex in (0, 5, 100, 381):
+        name = "bump.vtx[%d]" % vertex
+        calls.append(("polyColorPerVertex", [name], {"query": True, "colorRGB": True}))
+        calls.append(("polyColorPerVertex", [name], {"query": True, "alpha": True}))
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "colour a mesh",
+        [("polyColorPerVertex", ["bump"], {"colorRGB": [1, 0, 0]})],
+        coloured(),
+    ),
+    (
+        "colour a mesh with alpha",
+        [("polyColorPerVertex", ["bump"], {"colorRGB": [0, 1, 0], "alpha": 0.5})],
+        coloured(),
+    ),
+    (
+        "colour all vertices",
+        [
+            (
+                "polyColorPerVertex",
+                ["bump.vtx[:]"],
+                {"colorRGB": [0.2, 0.4, 0.6], "alpha": 1},
+            )
+        ],
+        coloured(),
+    ),
+    (
+        "colour a mesh twice",
+        [
+            ("polyColorPerVertex", ["bump"], {"colorRGB": [1, 0, 0]}),
+            (
+                "polyColorPerVertex",
+                ["bump"],
+                {"colorRGB": [0, 0, 1], "alpha": 0.25, "notUndoable": True},
+            ),
+        ],
+        coloured(),
+    ),
+    (
+        "colour some vertices",
+        [("polyColorPerVertex", ["bump.vtx[0:3]"], {"colorRGB": [0, 0, 1]})],
+        coloured(),
+    ),
+    (
+        "colour a mesh then a vertex",
+        [
+            ("polyColorPerVertex", ["bump"], {"colorRGB": [1, 1, 1]}),
+            ("polyColorPerVertex", ["bump.vtx[5]"], {"colorRGB": [0.5, 0.5, 0.5]}),
+        ],
+        coloured(),
+    ),
+]
+CHAIN = [
+    ("select", [], {"clear": True}),
+    ("joint", [], {"position": [0, 0, 0], "name": "ja"}),
+    ("joint", [], {"position": [2, 1, 0], "name": "jb"}),
+    ("joint", [], {"position": [4, 3, 1], "name": "jc"}),
+]
+TURNED = CHAIN + [("setAttr", ["jb.rotate", 10, 20, 30], {})]
+
+
+def oriented():
+    calls = []
+    for name in ("ja", "jb", "jc"):
+        for attribute in (
+            "jointOrient",
+            "rotate",
+            "translate",
+            "scaleOrient",
+            "rotateAxis",
+        ):
+            calls.append(("getAttr", [name + "." + attribute], {}))
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "translation": True})
+        )
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "matrix": True})
+        )
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "orient a joint",
+        CHAIN
+        + [
+            (
+                "joint",
+                ["ja"],
+                {
+                    "edit": True,
+                    "orientJoint": "xyz",
+                    "secondaryAxisOrient": "yup",
+                    "zeroScaleOrient": True,
+                },
+            )
+        ],
+        oriented(),
+    ),
+    (
+        "orient a chain",
+        CHAIN
+        + [
+            (
+                "joint",
+                ["ja"],
+                {
+                    "edit": True,
+                    "orientJoint": "xyz",
+                    "secondaryAxisOrient": "zup",
+                    "children": True,
+                    "zeroScaleOrient": True,
+                },
+            )
+        ],
+        oriented(),
+    ),
+    (
+        "orient a turned joint",
+        TURNED
+        + [
+            (
+                "joint",
+                ["jb"],
+                {
+                    "edit": True,
+                    "orientJoint": "xyz",
+                    "secondaryAxisOrient": "yup",
+                    "zeroScaleOrient": True,
+                },
+            )
+        ],
+        oriented(),
+    ),
+    (
+        "orient a joint above a turned one",
+        TURNED
+        + [
+            (
+                "joint",
+                ["ja"],
+                {
+                    "edit": True,
+                    "orientJoint": "xyz",
+                    "secondaryAxisOrient": "yup",
+                    "zeroScaleOrient": True,
+                },
+            )
+        ],
+        oriented(),
+    ),
+    (
+        "orient an end joint",
+        CHAIN
+        + [
+            (
+                "joint",
+                ["jc"],
+                {
+                    "edit": True,
+                    "orientJoint": "xyz",
+                    "secondaryAxisOrient": "yup",
+                    "zeroScaleOrient": True,
+                },
+            )
+        ],
+        oriented(),
+    ),
+]
+
+
+def bound_extra(skin):
+    calls = skinned(skin, "bump", 0, 200, 381)
+    calls += [
+        ("getAttr", [skin + ".weightDistribution"], {}),
+        ("getAttr", [skin + ".bindPreMatrix"], {"multiIndices": True}),
+        ("getAttr", [skin + ".bindPreMatrix[0]"], {}),
+        ("getAttr", [skin + ".bindPreMatrix[1]"], {}),
+        ("listConnections", [skin], {"connections": True, "plugs": True}),
+    ]
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "bind keeping influences",
+        [
+            (
+                "skinCluster",
+                ["hip", "knee", "ankle", "bump"],
+                {"toSelectedBones": True, "maximumInfluences": 1, "name": "bumpSkin"},
+            )
+        ],
+        bound_extra("bumpSkin"),
+    ),
+    (
+        "bind keeping unused influences",
+        [
+            (
+                "skinCluster",
+                ["hip", "knee", "ankle", "bump"],
+                {
+                    "toSelectedBones": True,
+                    "maximumInfluences": 1,
+                    "removeUnusedInfluence": False,
+                    "name": "bumpSkin",
+                },
+            )
+        ],
+        bound_extra("bumpSkin"),
+    ),
+    (
+        "bind by distance",
+        [
+            (
+                "skinCluster",
+                ["hip", "knee", "bump"],
+                {
+                    "toSelectedBones": True,
+                    "dropoffRate": 2.0,
+                    "maximumInfluences": 2,
+                    "weightDistribution": 0,
+                    "bindMethod": 0,
+                    "name": "bumpSkin",
+                },
+            )
+        ],
+        bound_extra("bumpSkin"),
+    ),
+    (
+        "recache bind matrices",
+        [
+            (
+                "skinCluster",
+                ["hip", "knee", "bump"],
+                {"toSelectedBones": True, "name": "bumpSkin"},
+            ),
+            ("setAttr", ["knee.translateZ", 3], {}),
+            ("skinCluster", ["bumpSkin"], {"edit": True, "recacheBindMatrices": True}),
+        ],
+        bound_extra("bumpSkin"),
+    ),
+]
+
+
+def planed(transform, shape, creator=None):
+    calls = [
+        ("ls", [], {"selection": True}),
+        ("ls", [], {"type": ["mesh", "polyPlane"]}),
+        ("listRelatives", [transform], {"children": True}),
+        ("listConnections", [shape], {"connections": True, "plugs": True}),
+        (
+            "polyEvaluate",
+            [transform],
+            {"vertex": True, "edge": True, "face": True, "uvcoord": True},
+        ),
+        (
+            "xform",
+            [transform + ".vtx[*]"],
+            {"query": True, "translation": True, "objectSpace": True},
+        ),
+        (
+            "polyListComponentConversion",
+            [transform + ".f[0]"],
+            {"fromFace": True, "toVertex": True},
+        ),
+        (
+            "polyListComponentConversion",
+            [transform + ".f[1]"],
+            {"fromFace": True, "toEdge": True},
+        ),
+        (
+            "polyListComponentConversion",
+            [transform + ".e[3]"],
+            {"fromEdge": True, "toVertex": True},
+        ),
+        (
+            "polyListComponentConversion",
+            [transform + ".f[0]"],
+            {"fromFace": True, "toUV": True},
+        ),
+        ("polyUVSet", [transform], {"query": True, "allUVSets": True}),
+        ("getAttr", [shape + ".displayColorChannel"], {}),
+        ("getAttr", [shape + ".componentTags"], {"multiIndices": True}),
+        ("getAttr", [shape + ".componentTags[0].componentTagName"], {}),
+        ("getAttr", [shape + ".uvSet[0].uvSetPoints"], {"size": True}),
+        ("getAttr", [shape + ".uvSet[0].uvSetPoints[1]"], {}),
+    ]
+    if creator:
+        for attribute in (
+            "width",
+            "height",
+            "subdivisionsWidth",
+            "subdivisionsHeight",
+            "axis",
+            "createUVs",
+        ):
+            calls.append(("getAttr", [creator + "." + attribute], {}))
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "make a plane",
+        [("polyPlane", [], {})],
+        planed("pPlane1", "pPlaneShape1", "polyPlane1"),
+    ),
+    (
+        "make a plane with no history",
+        [
+            (
+                "polyPlane",
+                [],
+                {
+                    "width": 4,
+                    "height": 2,
+                    "subdivisionsX": 3,
+                    "subdivisionsY": 2,
+                    "name": "flat",
+                    "constructionHistory": False,
+                },
+            )
+        ],
+        planed("flat", "flatShape"),
+    ),
+    (
+        "make a facing plane",
+        [
+            (
+                "polyPlane",
+                [],
+                {"name": "gate", "width": 500, "height": 500, "axis": [0, 0, 1]},
+            )
+        ],
+        planed("gate", "gateShape", "polyPlane1"),
+    ),
+    (
+        "make a plane keeping its proportions",
+        [
+            (
+                "polyPlane",
+                [],
+                {
+                    "name": "cap",
+                    "width": 1.5,
+                    "height": 1,
+                    "subdivisionsX": 6,
+                    "subdivisionsY": 4,
+                    "axis": [1, 0, 0],
+                    "createUVs": 2,
+                    "constructionHistory": False,
+                },
+            )
+        ],
+        planed("cap", "capShape"),
+    ),
+    (
+        "make a plane facing back",
+        [
+            (
+                "polyPlane",
+                [],
+                {
+                    "name": "back",
+                    "subdivisionsX": 4,
+                    "subdivisionsY": 4,
+                    "axis": [0, 0, -1],
+                    "createUVs": 1,
+                    "constructionHistory": False,
+                },
+            )
+        ],
+        planed("back", "backShape"),
+    ),
+    (
+        "make a plane with no UVs",
+        [
+            (
+                "polyPlane",
+                [],
+                {
+                    "name": "bare",
+                    "subdivisionsX": 2,
+                    "subdivisionsY": 3,
+                    "axis": [0, -1, 0],
+                    "createUVs": 0,
+                    "constructionHistory": False,
+                },
+            )
+        ],
+        planed("bare", "bareShape"),
+    ),
+    (
+        "make two planes",
+        [
+            ("polyPlane", [], {"subdivisionsX": 1, "subdivisionsY": 1}),
+            (
+                "polyPlane",
+                [],
+                {"subdivisionsX": 2, "subdivisionsY": 1, "constructionHistory": False},
+            ),
+        ],
+        planed("pPlane2", "pPlaneShape2"),
+    ),
+]
+
+
+def cubed(transform, shape, creator=None):
+    calls = planed(transform, shape)
+    calls[1] = ("ls", [], {"type": ["mesh", "polyCube"]})
+    calls.append(("getAttr", [shape + ".componentTags[5].componentTagContents"], {}))
+    if creator:
+        for attribute in ("width", "height", "depth", "subdivisionsWidth", "createUVs"):
+            calls.append(("getAttr", [creator + "." + attribute], {}))
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "make a cube",
+        [("polyCube", [], {})],
+        cubed("pCube1", "pCubeShape1", "polyCube1"),
+    ),
+    (
+        "make a sized cube",
+        [
+            (
+                "polyCube",
+                [],
+                {
+                    "name": "ref",
+                    "height": 3,
+                    "width": 0.2,
+                    "depth": 0.2,
+                    "subdivisionsX": 1,
+                    "subdivisionsY": 1,
+                    "subdivisionsZ": 1,
+                },
+            )
+        ],
+        cubed("ref", "refShape", "polyCube1"),
+    ),
+    (
+        "make a cube with no history",
+        [
+            (
+                "polyCube",
+                [],
+                {"constructionHistory": False, "name": "box", "createUVs": 4},
+            )
+        ],
+        cubed("box", "boxShape"),
+    ),
+    (
+        "make a cube with no UVs",
+        [
+            (
+                "polyCube",
+                [],
+                {"constructionHistory": False, "width": 2.5, "createUVs": 0},
+            )
+        ],
+        cubed("pCube1", "pCubeShape1"),
+    ),
+]
+
+
+def circled(transform, shape, creator=None):
+    calls = [
+        ("ls", [], {"selection": True}),
+        ("ls", [], {"type": ["nurbsCurve", "makeNurbCircle"]}),
+        ("listRelatives", [transform], {"children": True}),
+        ("listConnections", [shape], {"connections": True, "plugs": True}),
+        (
+            "xform",
+            [transform + ".cv[*]"],
+            {"query": True, "translation": True, "objectSpace": True},
+        ),
+        ("pointPosition", [transform + ".cv[0]"], {}),
+        ("getAttr", [shape + ".degree"], {}),
+        ("getAttr", [shape + ".spans"], {}),
+        ("getAttr", [shape + ".form"], {}),
+    ]
+    if creator:
+        for attribute in ("radius", "normal", "center", "sections", "degree"):
+            calls.append(("getAttr", [creator + "." + attribute], {}))
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "make a circle",
+        [("circle", [], {})],
+        circled("nurbsCircle1", "nurbsCircleShape1", "makeNurbCircle1"),
+    ),
+    (
+        "make a lying circle",
+        [
+            (
+                "circle",
+                [],
+                {"normal": [0, 1, 0], "center": [0, 0, 0], "radius": 7, "name": "ctrl"},
+            )
+        ],
+        circled("ctrl", "ctrlShape", "makeNurbCircle1"),
+    ),
+    (
+        "make a square circle",
+        [
+            (
+                "circle",
+                [],
+                {"normal": [1, 0, 0], "sections": 4, "degree": 1, "name": "ruler"},
+            )
+        ],
+        circled("ruler", "rulerShape", "makeNurbCircle1"),
+    ),
+    (
+        "make a circle with no history",
+        [
+            (
+                "circle",
+                [],
+                {
+                    "normalY": 1,
+                    "normalZ": 0,
+                    "radius": 0.75,
+                    "center": [1, 2, 3],
+                    "constructionHistory": False,
+                },
+            )
+        ],
+        circled("nurbsCircle1", "nurbsCircleShape1"),
+    ),
+]
+
+
+def sphered(transform, shape, creator=None):
+    calls = planed(transform, shape)
+    calls[1] = ("ls", [], {"type": ["mesh", "polySphere"]})
+    if creator:
+        for attribute in (
+            "radius",
+            "subdivisionsAxis",
+            "subdivisionsHeight",
+            "createUVs",
+        ):
+            calls.append(("getAttr", [creator + "." + attribute], {}))
+    return calls
+
+
+CASES["rig"] += [
+    (
+        "make a sphere",
+        [("polySphere", [], {})],
+        sphered("pSphere1", "pSphereShape1", "polySphere1"),
+    ),
+    (
+        "make a coarse sphere",
+        [
+            (
+                "polySphere",
+                [],
+                {
+                    "subdivisionsAxis": 5,
+                    "subdivisionsHeight": 5,
+                    "radius": 1.5,
+                    "constructionHistory": False,
+                },
+            )
+        ],
+        sphered("pSphere1", "pSphereShape1"),
+    ),
+    (
+        "make a named sphere",
+        [
+            (
+                "polySphere",
+                [],
+                {
+                    "name": "ball",
+                    "radius": 3,
+                    "subdivisionsX": 8,
+                    "subdivisionsY": 6,
+                    "createUVs": 1,
+                },
+            )
+        ],
+        sphered("ball", "ballShape", "polySphere1"),
+    ),
+]
+FILTERED = [
+    ("filterExpand", [], {"selectionMask": 31}),
+    ("filterExpand", [], {"selectionMask": 32}),
+    ("filterExpand", [], {"selectionMask": 34}),
+    ("filterExpand", [], {"selectionMask": 12}),
+    ("filterExpand", [], {"selectionMask": 31, "expand": False}),
+    ("filterExpand", [], {"selectionMask": 34, "fullPath": True}),
+    ("filterExpand", ["bump.f[3:5]"], {"selectionMask": 34}),
+    ("filterExpand", ["bump.f[3:5]", "bump"], {"selectionMask": 12}),
+    ("filterExpand", ["bump.vtx[7]"], {"selectionMask": 34}),
+    ("filterExpand", ["bump.e[1:2]"], {"selectionMask": 32, "expand": True}),
+]
+CASES["rig"] += [
+    (
+        "filter vertices",
+        [("select", ["bump.vtx[0:3]", "bump.f[2]", "blob"], {})],
+        FILTERED,
+    ),
+    (
+        "filter faces and edges",
+        [("select", ["bump.f[10:12]", "bump.e[4]", "bump"], {})],
+        FILTERED,
+    ),
+    ("filter nothing", [("select", [], {"clear": True})], FILTERED),
+]
+
+
+def stacked(*deformers):
+    calls = [
+        ("listHistory", ["bump"], {}),
+        ("listConnections", ["bumpShape"], {"connections": True, "plugs": True}),
+        ("listConnections", ["bumpShapeOrig"], {"connections": True, "plugs": True}),
+        ("ls", [], {"intermediateObjects": True, "type": "mesh"}),
+    ]
+    for deformer in deformers:
+        calls.append(
+            ("listConnections", [deformer], {"connections": True, "plugs": True})
+        )
+        calls.append(("deformer", [deformer], {"query": True, "geometry": True}))
+    return calls
+
+
+SKIN = (
+    "skinCluster",
+    ["hip", "knee", "bump"],
+    {"toSelectedBones": True, "name": "bumpSkin"},
+)
+CASES["rig"] += [
+    (
+        "cluster a skinned mesh",
+        [SKIN, ("cluster", ["bump"], {})],
+        stacked("bumpSkin", "cluster1")
+        + [("getAttr", ["cluster1Handle.rotatePivot"], {})],
+    ),
+    (
+        "mush a skinned mesh",
+        [SKIN, ("deltaMush", ["bump"], {"smoothingIterations": 4})],
+        stacked("bumpSkin", "deltaMush1"),
+    ),
+    (
+        "blend in front of a skin",
+        [
+            ("duplicate", ["bump"], {"name": "target"}),
+            SKIN,
+            (
+                "blendShape",
+                ["target", "bump"],
+                {"frontOfChain": True, "name": "bumpBlend"},
+            ),
+        ],
+        stacked("bumpSkin", "bumpBlend"),
+    ),
+    (
+        "cluster a clustered mesh",
+        [("cluster", ["bump"], {}), ("cluster", ["bump.vtx[0:5]"], {})],
+        stacked("cluster1", "cluster2")
+        + [("getAttr", ["cluster2Handle.rotatePivot"], {})],
+    ),
+    (
+        "lattice a skinned mesh",
+        [SKIN, ("lattice", ["bump"], {"divisions": [2, 2, 2], "objectCentered": True})],
+        stacked("bumpSkin", "ffd1") + [("getAttr", ["ffd1Lattice.translate"], {})],
+    ),
+]
+CASES["rig"] += [
+    (
+        "reorder two deformers",
+        [
+            SKIN,
+            ("cluster", ["bump"], {}),
+            ("reorderDeformers", ["cluster1", "bumpSkin", "bump"], {}),
+        ],
+        stacked("bumpSkin", "cluster1"),
+    ),
+    (
+        "reorder three deformers",
+        [
+            SKIN,
+            ("cluster", ["bump"], {}),
+            ("deltaMush", ["bump"], {}),
+            ("reorderDeformers", ["bumpSkin", "deltaMush1", "bump"], {}),
+        ],
+        stacked("bumpSkin", "cluster1", "deltaMush1"),
+    ),
+    (
+        "reorder to the top",
+        [
+            SKIN,
+            ("cluster", ["bump"], {}),
+            ("deltaMush", ["bump"], {}),
+            ("reorderDeformers", ["bumpSkin", "deltaMush1", "bump"], {}),
+            ("reorderDeformers", ["deltaMush1", "bumpSkin", "bump"], {}),
+        ],
+        stacked("bumpSkin", "cluster1", "deltaMush1"),
+    ),
+]
+
+
+for _order in (3, 5):
+    CASES["rig"].append(
+        (
+            "aim a node turned in order %d" % _order,
+            staged()
+            + [("setAttr", ["moved.rotateOrder", _order], {})]
+            + [
+                (
+                    "aimConstraint",
+                    ["goal", "second", "moved"],
+                    {"maintainOffset": True, "aimVector": (0, 1, 0)},
+                )
+            ]
+            + TURNED,
+            placed("moved_aimConstraint1", "aimConstraint"),
+        )
+    )
+
+
+def instanced(*names):
+    """What instancing changes: the DAG, the parents and children of each
+    node, its connections and the members of the default shading group."""
+    calls = [
+        ("ls", [], {"dagObjects": True, "long": True}),
+        ("ls", [], {"long": True}),
+        ("ls", [], {"selection": True, "long": True}),
+        ("sets", ["initialShadingGroup"], {"query": True}),
+    ]
+    for name in names:
+        calls.append(("nodeType", [name], {}))
+        calls.append(("listRelatives", [name], {"allParents": True, "fullPath": True}))
+        calls.append(
+            ("listRelatives", [name], {"allDescendents": True, "fullPath": True})
+        )
+        calls.append(("listConnections", [name], {"connections": True, "plugs": True}))
+    return calls
+
+
+def held(name):
+    """The values a new instance takes from the original."""
+    return [("getAttr", [name + "." + attribute], {}) for attribute in ("t", "r", "s")]
+
+
+def instance(*names, **flags):
+    return ("instance", list(names), flags)
+
+
+PAINT = [
+    shading("lambert", asShader=True, name="paint"),
+    sets(renderable=True, noSurfaceShader=True, empty=True, name="paintSG"),
+    connect("paint.outColor", "paintSG.surfaceShader"),
+]
+CASES["points"] += [
+    (
+        "instance a mesh",
+        [instance("plainCube")],
+        instanced("plainCube1", "plainCubeShape") + held("plainCube1"),
+    ),
+    (
+        "instance named twice",
+        [instance("plainCube", name="copyA"), instance("plainCube", name="copyA")],
+        instanced("copyA", "copyA1"),
+    ),
+    ("instance a group", [instance("cubes")], instanced("cubes1", "inA", "inAShape")),
+    ("instance a child", [instance("inA")], instanced("inA1", "cubes")),
+    ("instance a shape", [instance("plainCubeShape")], instanced("plainCube1")),
+    (
+        "instance two nodes",
+        [instance("plainCube", "wavy")],
+        instanced("plainCube1", "wavy1"),
+    ),
+    (
+        "instance an instance of the file",
+        [instance("soloInstance")],
+        instanced("soloInstance1", "soloShape"),
+    ),
+    (
+        "instance an instance made",
+        [instance("plainCube"), instance("plainCube1")],
+        instanced("plainCube2", "plainCubeShape"),
+    ),
+    (
+        "instance then parent to the world",
+        [
+            instance("inA"),
+            parent("inA1", world=True),
+            ("rename", ["inA1", "inCopy"], {}),
+        ],
+        instanced("inCopy", "inAShape", "cubes"),
+    ),
+    (
+        "instance then parent under a node",
+        [
+            instance("cubes", name="cubes"),
+            set_attr("cubes.visibility", 0),
+            parent("cubes1", "hidden"),
+        ],
+        instanced("cubes1", "hidden", "inA"),
+    ),
+    (
+        "instance then parent the original",
+        [instance("inA"), parent("cubes", "hidden")],
+        instanced("inA1", "inA", "cubes"),
+    ),
+    (
+        "instance then rename",
+        [instance("plainCube"), ("rename", ["plainCube1", "crate"], {})],
+        instanced("crate", "plainCube"),
+    ),
+    ("instance a joint", [instance("skinRoot")], instanced("skinRoot1", "skinTip")),
+    (
+        "instance the selection",
+        [select("plainCube"), instance()],
+        instanced("plainCube1"),
+    ),
+    (
+        "instance a member of sets",
+        [
+            sets("plainCube", name="plainSet"),
+            sets("plainCubeShape", name="shapeSet"),
+            instance("plainCube"),
+        ],
+        instanced("plainCube1") + members("plainSet", "shapeSet"),
+    ),
+    (
+        "instance a shaded mesh",
+        PAINT + [sets("plainCube", forceElement="paintSG"), instance("plainCube")],
+        instanced("plainCube1", "plainCubeShape") + members("paintSG"),
+    ),
+    (
+        "instance a mesh with shaded faces",
+        PAINT + [sets("plainCube.f[0]", forceElement="paintSG"), instance("plainCube")],
+        instanced("plainCube1", "plainCubeShape") + members("paintSG"),
+    ),
+    (
+        "instance a node with added attributes",
+        [
+            add("plainCube", longName="extra", attributeType="double"),
+            set_attr("plainCube.extra", 3),
+            connect("hidden.translateX", "plainCube.translateY"),
+            set_attr("plainCube.translateZ", lock=True),
+            instance("plainCube"),
+        ],
+        instanced("plainCube1")
+        + held("plainCube1")
+        + [
+            ("getAttr", ["plainCube1.extra"], {}),
+            ("getAttr", ["plainCube1.translateZ"], {"lock": True}),
+            ("listAttr", ["plainCube1"], {"userDefined": True}),
+        ],
+    ),
+    (
+        "instance a locked node",
+        [lock("plainCube"), instance("plainCube")],
+        instanced("plainCube1") + [("lockNode", ["plainCube1"], {"query": True})],
+    ),
+    ("instance a missing node", [instance("nope")], instanced()),
+    ("instance nothing", [instance()], instanced()),
+]
+
+
+def exprs(name, *plugs):
+    """What an expression made: its node, connections and conversions."""
+    calls = [
+        ("ls", [], {"type": "expression"}),
+        ("ls", [], {"type": "unitConversion"}),
+        ("ls", [], {"selection": True}),
+    ]
+    if name:
+        calls += [
+            ("listConnections", [name], {"connections": True, "plugs": True}),
+            ("getAttr", [name + ".internalExpression"], {}),
+            ("getAttr", [name + ".unitOption"], {}),
+            ("expression", [name], {"query": True, "string": True}),
+        ]
+    for plug_name in plugs:
+        calls.append(
+            ("listConnections", [plug_name], {"connections": True, "plugs": True})
+        )
+        calls.append(("connectionInfo", [plug_name], {"sourceFromDestination": True}))
+    return calls
+
+
+def expression(text=None, **flags):
+    if text is not None:
+        flags["string"] = text
+    return ("expression", [], flags)
+
+
+CASES["queries"] += [
+    (
+        "expression with time",
+        [
+            expression(
+                "direct.translateX = time * 2;\nwhole.translateY = direct.translateX;"
+            )
+        ],
+        exprs("expression1", "direct.translateX", "whole.translateY"),
+    ),
+    (
+        "expression on an object",
+        [expression("rotateX = whole.translateZ * 10.0", object="direct", name="ex")],
+        exprs("ex", "direct.rotateX", "whole.translateZ")
+        + [("expression", ["ex"], {"query": True, "object": True})],
+    ),
+    (
+        "expression of angles",
+        [expression("direct.rotateY = whole.rotateX + whole.translateZ;", name="ex")],
+        exprs("ex", "direct.rotateY", "whole.rotateX"),
+    ),
+    (
+        "expression without conversions",
+        [
+            expression(
+                "direct.rotateY = whole.rotateX + whole.tz;",
+                name="ex",
+                unitConversion="none",
+            )
+        ],
+        exprs("ex", "direct.rotateY"),
+    ),
+    (
+        "expression converting angles only",
+        [
+            expression(
+                "direct.rotateY = whole.rotateX + whole.tz;",
+                name="ex",
+                unitConversion="angularOnly",
+            )
+        ],
+        exprs("ex", "direct.rotateY", "whole.tz"),
+    ),
+    (
+        "expression read and written",
+        [
+            expression(
+                "direct.translateX += 1;\nwhole.sx = direct.translateX;\nfloat $a = whole.sx;",
+                name="ex",
+            )
+        ],
+        exprs("ex", "direct.translateX", "whole.sx"),
+    ),
+    (
+        "expression outputs in order",
+        [
+            expression(
+                "direct.sx = direct.sz;\ndirect.sy = 1;\ndirect.sz = 2;", name="ex"
+            )
+        ],
+        exprs("ex"),
+    ),
+    (
+        "expression with vectors and frame",
+        [
+            expression(
+                "vector $p = <<direct.sx, direct.sy, whole.sx>>;\nif (frame == 1) {\n"
+                "    direct.sy = $p.x; // direct.sz = 3\n} else {\n"
+                '    string $s = "whole.sz";\n    direct.sz = mag($p) % 360;\n}',
+                name="ex",
+            )
+        ],
+        exprs("ex"),
+    ),
+    (
+        "expression with functions",
+        [
+            expression(
+                "direct.sx = sin(whole.sx) + abs(-1) + clamp(0, 1, whole.sy);\n"
+                "direct.sy = dot(<<1, 0, 0>>, unit(<<1, 1, 0>>)) + linstep(0, 1, 0.5);",
+                name="ex",
+            )
+        ],
+        exprs("ex"),
+    ),
+    (
+        "expression with a random number",
+        [expression("direct.sx = rand(1);", name="ex")],
+        exprs("ex"),
+    ),
+    (
+        "expression of a missing node",
+        [expression("nope.tx = 1;", name="ex")],
+        exprs(None),
+    ),
+    (
+        "expression of a missing attribute",
+        [expression("direct.nope = 1;", name="ex")],
+        exprs(None),
+    ),
+    ("expression of a bare name", [expression("tx = 1;", name="ex")], exprs(None)),
+    (
+        "expression of a missing bare name",
+        [expression("nope = 1;", object="direct", name="ex")],
+        exprs(None),
+    ),
+    (
+        "expression on a connected plug",
+        [connect("whole.sx", "direct.sx"), expression("direct.sx = 1;", name="ex")],
+        exprs(None, "direct.sx"),
+    ),
+    (
+        "expression on a locked plug",
+        [set_attr("direct.sx", lock=True), expression("direct.sx = 1;", name="ex")],
+        exprs(None, "direct.sx"),
+    ),
+    (
+        "expression on a compound",
+        [expression("direct.translate = whole.translate;", name="ex")],
+        exprs(None),
+    ),
+    (
+        "two expressions on a plug",
+        [
+            expression("direct.sx = 1;", name="ex"),
+            expression("direct.sx = 2;", name="ex"),
+        ],
+        exprs("ex"),
+    ),
+    (
+        "expression names",
+        [
+            expression("direct.sx = 1;", name="direct"),
+            expression("direct.sy = 1;", name="direct"),
+            expression("direct.sz = 1;", name="ex#"),
+            expression("whole.sx = 1;"),
+        ],
+        exprs("direct1") + exprs("expression1"),
+    ),
+    ("expression of nothing", [expression(name="ex")], exprs("ex")),
+    ("expression of blanks", [expression("   ", name="ex")], exprs("ex")),
+    ("expression of a comment", [expression("// nothing", name="ex")], exprs("ex")),
+    (
+        "expression with a MEL command",
+        [expression("direct.sx = `currentTime -q`;", name="ex")],
+        exprs("ex"),
+    ),
+    (
+        "expression with short names flag",
+        [expression("direct.sx = whole.ry;", name="ex", shortNames=True)],
+        exprs("ex"),
+    ),
+    (
+        "expression keeps the selection",
+        [select("whole"), expression("direct.sx = 1;", name="ex")],
+        exprs("ex"),
+    ),
+    (
+        "expression of booleans and enums",
+        [
+            expression(
+                "direct.visibility = whole.visibility;\ndirect.rotateOrder = 1;",
+                name="ex",
+            )
+        ],
+        exprs("ex"),
+    ),
+    (
+        "expression of an element",
+        [
+            expression(
+                "direct.instObjGroups[0].objectGroups[0].objectGroupId = 2;", name="ex"
+            )
+        ],
+        exprs("ex"),
+    ),
+    (
+        "expression with operators",
+        [
+            expression(
+                "direct.sx++;\ndirect.sy = whole.sx == 1;\n"
+                "if (whole.sy > 0) direct.sz = 1e-3 + .5 + 2.;\n$v = whole.sz;",
+                name="ex",
+            )
+        ],
+        exprs("ex"),
+    ),
+]
+CASES["names"] += [
+    (
+        "expression with paths",
+        [
+            expression(
+                "ns:target.tx = grpA|cube.ty;\n|grpB|cube.tz = ns:target.ty;", name="ex"
+            )
+        ],
+        exprs("ex", "ns:target.tx", "|grpB|cube.tz"),
+    ),
+    (
+        "expression of a shared name",
+        [expression("cube.tx = 1;", name="ex")],
+        exprs(None),
+    ),
+    (
+        "expression in a namespace",
+        [
+            expression("ns:target.tx = 1;", name="ns:ex"),
+            expression("ns:target.ty = 1;", name="zz:ex"),
+        ],
+        exprs("ns:ex") + exprs("ex"),
+    ),
+]
+
+
+def mesh_named(transform, shape):
+    return [
+        create("transform", name=transform),
+        create("mesh", name=shape, parent=transform),
+    ]
+
+
+SHAPES = [
+    ("ball1", "ballShape1", "x"),
+    ("ball1", "ballShape", "x"),
+    ("box2", "box2Shape", "crate"),
+    ("boxA", "boxShape", "crate"),
+    ("ball12", "ball1Shape", "x"),
+    ("ball1", "ballOther", "x"),
+    ("b1", "bShape2", "x"),
+    ("ball1", "ballShape", "x2"),
+    ("box", "boxShape", "crate2"),
+    ("box2", "box2Shape3", "crate"),
+    ("box2", "box2Shape", "crate5"),
+    ("box", "boxShapeOrig1", "crate"),
+]
+for transform, shape, new in SHAPES:
+    CASES["names"].append(
+        (
+            "rename %s with %s to %s" % (transform, shape, new),
+            mesh_named(transform, shape) + [("rename", [transform, new], {})],
+            [("listRelatives", [new], {"shapes": True, "fullPath": True})],
+        )
+    )
+
+CASES["points"] += [
+    (
+        "instance then parent relative",
+        [instance("cubes", name="cubes"), parent("cubes1", "hidden", relative=True)],
+        instanced("cubes1", "hidden", "inA"),
+    ),
+    (
+        "instance then parent the original relative",
+        [instance("inA"), parent("cubes", "hidden", relative=True)],
+        instanced("inA1", "inA", "cubes", "hidden"),
+    ),
+]
+CASES["points"] += [
+    (
+        "instance then parent under a later node",
+        [
+            instance("cubes", name="cubes"),
+            ("group", [], {"empty": True, "name": "mirrorPlane"}),
+            parent("cubes1", "mirrorPlane"),
+        ],
+        instanced("cubes1", "mirrorPlane", "inA"),
+    ),
+]
+WHEEL = """float $perimeter = whole.sx;
+vector $previous, $current, $velocity;
+float $roll;
+$previous = <<direct.sx, direct.sy, direct.sz>>;
+$current = <<whole.tx, whole.ty, whole.tz>>;
+if (frame == 1)
+{
+    $velocity = <<0, 0, 0>>;
+    direct.sx = $current.x;
+} else {
+    $velocity = $current - $previous;
+    direct.sy += mag($velocity) * dot(unit($velocity), <<1, 0, 0>>);
+    $roll = direct.sy / $perimeter * 360;
+}
+whole.rx = ($roll + whole.sy * time * 360) % 360;
+direct.sz = $current.z;
+"""
+CASES["queries"] += [
+    (
+        "expression with surrounding blanks",
+        [expression("\n  direct.sx = 1;\n\n", name="ex")],
+        exprs("ex"),
+    ),
+    (
+        "expression on a missing object",
+        [expression("direct.sx = 1;", object="nope", name="ex")],
+        exprs(None),
+    ),
+    (
+        "expression like a wheel",
+        [expression(WHEEL, name="ex")],
+        exprs("ex", "whole.rx"),
+    ),
+]
+CASES["names"] += [
+    (
+        "expression on an object in a namespace",
+        [expression("tx = ty;", object="ns:target", name="ex")],
+        exprs("ex") + [("expression", ["ex"], {"query": True, "object": True})],
+    ),
+]
+
+
+MULTIS = [
+    ("listAttr", ["blobShapes.w"], {"multi": True}),
+    ("listAttr", ["blobShapes.weight"], {"multi": True}),
+    ("listAttr", ["blobShapes"], {"multi": True, "string": "weight"}),
+    ("listAttr", ["blobShapes"], {"multi": True, "string": "w*"}),
+    ("listAttr", ["blobShapes.it[0].itg"], {"multi": True}),
+    ("listAttr", ["blobShapes.it"], {"multi": True, "shortNames": True}),
+    ("listAttr", ["bodySkin.ma"], {"multi": True, "shortNames": True}),
+    ("listAttr", ["bodySkin.matrix"], {"multi": True}),
+    ("listAttr", ["bodySkin.ma[*]"], {"multi": True, "shortNames": True}),
+    ("listAttr", ["bodySkin.wl[0].w"], {"multi": True, "shortNames": True}),
+    ("listAttr", ["bodySkin.wl[0].w"], {"multi": True}),
+    ("listAttr", ["bodySkin.wl[1]"], {"multi": True, "shortNames": True}),
+    ("listAttr", ["bodySkin.lockWeights"], {"multi": True}),
+    ("listAttr", ["bodySkin"], {"multi": True, "string": "matrix"}),
+    ("listAttr", ["hip.translate"], {"multi": True}),
+    ("listAttr", ["hip.translateX"], {"multi": True}),
+    ("listAttr", ["hip.nope"], {"multi": True}),
+    ("listAttr", ["legIk.poleVector"], {"multi": True, "shortNames": True}),
+]
+CASES["rig"] += [
+    ("list the elements of multis", [], MULTIS),
+    (
+        "list plugs with no multi flag",
+        [],
+        [
+            ("listAttr", ["hip.translate"], {}),
+            ("listAttr", ["hip.translateX"], {"shortNames": True}),
+            ("listAttr", ["bodySkin.matrix"], {}),
+            ("listAttr", ["bodySkin.wl[0]"], {}),
+            ("listAttr", ["bodySkin.wl[0].w"], {"shortNames": True}),
+        ],
+    ),
+    (
+        "list an aliased multi with no multi flag",
+        [],
+        [("listAttr", ["blobShapes.w"], {})],
+    ),
+    (
+        "list aliased elements by short names",
+        [],
+        [
+            ("listAttr", ["blobShapes.w"], {"multi": True, "shortNames": True}),
+            ("listAttr", ["blobShapes.w[0]"], {"multi": True}),
+            ("listAttr", ["blobShapes.w[0]"], {}),
+        ],
+    ),
+    (
+        "list the elements of multis set further",
+        [
+            set_attr("blobShapes.w[3]", 0.5),
+            ("aliasAttr", ["extra", "blobShapes.w[3]"], {}),
+        ],
+        MULTIS,
+    ),
+]
+
+TRACED = [
+    ("listHistory", ["body"], {"allConnections": True}),
+    ("listHistory", ["blob"], {"allConnections": True}),
+    ("listHistory", ["blob"], {"allConnections": True, "breadthFirst": True}),
+    ("listHistory", ["blob"], {"allConnections": True, "future": True}),
+    (
+        "listHistory",
+        ["blob"],
+        {"allConnections": True, "future": True, "breadthFirst": True},
+    ),
+    ("listHistory", ["blobShapes"], {"allConnections": True, "future": True}),
+    ("listHistory", ["shotCam"], {"allConnections": True}),
+    ("listHistory", ["follower"], {"allConnections": True}),
+    ("listHistory", ["follower"], {"allConnections": True, "breadthFirst": True}),
+    ("listHistory", ["leader"], {"allConnections": True, "future": True}),
+    ("listHistory", ["hip"], {"allConnections": True, "levels": 1}),
+    ("listHistory", ["hip"], {"allConnections": True, "future": True, "levels": 1}),
+    ("listHistory", ["body"], {"groupLevels": True}),
+    ("listHistory", ["follower"], {"groupLevels": True}),
+    ("listHistory", ["blob"], {"groupLevels": True, "pruneDagObjects": True}),
+    ("listHistory", ["body"], {"historyAttr": True, "levels": 1}),
+    ("listHistory", ["body"], {"historyAttr": True, "pruneDagObjects": True}),
+    ("listHistory", ["blob"], {"historyAttr": True}),
+    ("listHistory", ["follower"], {"historyAttr": True}),
+    (
+        "listHistory",
+        ["body", "blob"],
+        {
+            "future": False,
+            "pruneDagObjects": True,
+            "fastIteration": True,
+            "leaf": False,
+        },
+    ),
+    ("listHistory", ["body"], {"fastIteration": True}),
+    ("listHistory", ["follower"], {"fastIteration": True}),
+]
+UNDONE = []
+for _flag in ("undoName", "undoQueueEmpty", "redoName", "redoQueueEmpty", "state"):
+    UNDONE.append(("undoInfo", [], {"query": True, _flag: True}))
+LOCKED_NAMES = []
+for _node in ("hip", "leader", "pelvis"):
+    for _flag in ("lock", "lockName", "lockUnpublished"):
+        LOCKED_NAMES.append(("lockNode", [_node], {"query": True, _flag: True}))
+LOCKED_NAMES.append(("ls", ["hip", "leader", "pelvis"], {}))
+ABOUT = [
+    ("about", [], {"batch": True}),
+    ("about", [], {"version": True}),
+    ("about", [], {"majorVersion": True}),
+    ("about", [], {"query": True, "version": True}),
+    ("about", [], {"query": True, "batch": True}),
+]
+CASES["rig"] += [
+    ("list history through every connection", [], TRACED),
+    ("undo names of a new session", [], UNDONE),
+    ("undo names after an edit", [set_attr("hip.radius", 2)], UNDONE),
+    ("about the session", [], ABOUT),
+    ("about the API version", [], [("about", [], {"apiVersion": True})]),
+    (
+        "lock the name of a node then unlock it with the flag off",
+        [
+            ("lockNode", ["hip"], {"lockName": True, "lock": False}),
+            ("lockNode", ["hip"], {"lockName": False}),
+            ("rename", ["hip", "pelvis"], {}),
+        ],
+        LOCKED_NAMES,
+    ),
+    (
+        "unlock the name of a node with both flags off",
+        [
+            ("lockNode", ["hip"], {"lockName": True, "lock": False}),
+            ("lockNode", ["hip"], {"lockName": False, "lock": False}),
+            ("rename", ["hip", "pelvis"], {}),
+        ],
+        LOCKED_NAMES,
+    ),
+    (
+        "unlock the name of a node",
+        [("lockNode", ["hip"], {"lockName": True, "lock": False})],
+        LOCKED_NAMES,
+    ),
+    (
+        "lock the name of a node then rename it",
+        [
+            ("lockNode", ["hip"], {"lockName": True}),
+            ("rename", ["hip", "pelvis"], {}),
+        ],
+        LOCKED_NAMES,
+    ),
+    (
+        "lock the name of a node then unlock it",
+        [
+            ("lockNode", ["hip"], {"lockName": True, "lock": True}),
+            ("lockNode", ["hip"], {"lockName": True, "lock": False}),
+            ("rename", ["hip", "pelvis"], {}),
+        ],
+        LOCKED_NAMES,
+    ),
+    (
+        "unlock the name of a locked node",
+        [
+            ("lockNode", ["hip"], {}),
+            ("lockNode", ["hip"], {"lockName": True, "lock": False}),
+            ("rename", ["hip", "pelvis"], {}),
+        ],
+        LOCKED_NAMES,
+    ),
+    (
+        "parent a joint without the inverse scale",
+        [parent("ankle", "leader", relative=True, noInvScale=True)],
+        jointed("ankle", "knee"),
+    ),
+    (
+        "parent a joint to the world without the inverse scale",
+        [parent("knee", world=True, relative=True, noInvScale=True)],
+        jointed("knee", "ankle"),
+    ),
+    (
+        "parent a joint under a joint without the inverse scale",
+        [
+            ("createNode", ["joint"], {"name": "loose"}),
+            parent("loose", "hip", relative=True, noInvScale=True),
+        ],
+        jointed("loose", "hip"),
+    ),
+]
+
+LISTED = [
+    ("listAttr", ["shown"], {"visible": True}),
+    ("listAttr", ["shown"], {"userDefined": True, "visible": True}),
+    ("listAttr", ["shown"], {"userDefined": True, "settable": True}),
+    ("listAttr", ["shown"], {"userDefined": True, "settable": True, "visible": True}),
+    (
+        "listAttr",
+        ["shown"],
+        {"scalar": True, "settable": True, "userDefined": True, "visible": True},
+    ),
+    ("listAttr", ["shown"], {"keyable": True, "visible": True, "unlocked": True}),
+    (
+        "listAttr",
+        ["shown"],
+        {
+            "settable": True,
+            "unlocked": True,
+            "keyable": True,
+            "visible": True,
+            "userDefined": False,
+        },
+    ),
+    ("listAttr", ["direct"], {"settable": True, "keyable": True}),
+    ("listAttr", ["shown"], {"category": "nothing"}),
+    ("listAttr", ["shown"], {"userDefined": True, "category": "nothing"}),
+]
+ENUMS = [
+    ("attributeQuery", ["choice"], {"node": "shown", "enum": True}),
+    ("attributeQuery", ["ranged"], {"node": "shown", "enum": True}),
+    ("attributeQuery", ["rotateOrder"], {"node": "shown", "enum": True}),
+    ("attributeQuery", ["tint"], {"node": "shown", "numberOfChildren": True}),
+    ("attributeQuery", ["ranged"], {"node": "shown", "numberOfChildren": True}),
+    ("attributeQuery", ["translate"], {"node": "shown", "numberOfChildren": True}),
+    ("attributeQuery", ["ranged"], {"node": "shown", "range": True}),
+    ("attributeQuery", ["turn"], {"node": "shown", "range": True}),
+    ("attributeQuery", ["translateX"], {"node": "shown", "range": True}),
+    ("attributeQuery", ["choice"], {"node": "shown", "range": True}),
+    ("attributeQuery", ["ranged"], {"node": "shown", "softRange": True}),
+]
+SILENT = [
+    ("getAttr", ["shown.ranged"], {"silent": True}),
+    ("getAttr", ["shown.nope"], {"silent": True}),
+    ("getAttr", ["nope.translateX"], {"silent": True}),
+    ("getAttr", ["shown.tint"], {"silent": True}),
+    ("getAttr", ["shown.atMatrix"], {"silent": True}),
+    ("getAttr", ["blockShape.outMesh"], {"silent": True}),
+    ("getAttr", ["shown.link"], {"silent": True}),
+    ("getAttr", ["shown.ranged"], {"silent": True, "lock": True}),
+]
+ALL_SETS = [
+    ("listSets", [], {"allSets": True}),
+    ("listSets", [], {"object": "blockShape", "type": 2}),
+    ("listSets", [], {"object": "blockShape", "type": 1}),
+    ("listSets", [], {"object": "blockShape"}),
+    ("listSets", [], {"object": "block"}),
+    ("listSets", [], {"object": "source1"}),
+    ("listSets", [], {"object": "source1", "extendToShape": True}),
+    ("listSets", [], {"allSets": True, "type": 1}),
+    ("listSets", [], {"allSets": True, "type": 2}),
+]
+
+
+def proxied(*plugs):
+    """What a proxy attribute is and what it holds."""
+    calls = [
+        ("listAttr", ["direct"], {"userDefined": True}),
+        ("listConnections", ["direct"], {"connections": True, "plugs": True}),
+        ("getAttr", ["direct.mirror"], {}),
+        ("getAttr", ["direct.mirror"], {"type": True}),
+        ("getAttr", ["direct.mirror"], {"keyable": True}),
+        ("getAttr", ["direct.mirror"], {"settable": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "usedAsProxy": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "attributeType": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "hasMinValue": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "hasMaxValue": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "minValue": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "maxValue": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "defaultValue": True}),
+        ("addAttr", ["direct.mirror"], {"query": True, "enumName": True}),
+        ("attributeQuery", ["mirror"], {"node": "direct", "listChildren": True}),
+    ]
+    for name in plugs:
+        calls.append(("addAttr", [name], {"query": True, "usedAsProxy": True}))
+        calls.append(("addAttr", [name], {"query": True, "hasMaxValue": True}))
+        calls.append(("addAttr", [name], {"query": True, "hasMinValue": True}))
+        calls.append(("getAttr", [name], {}))
+        calls.append(("listConnections", [name], {"connections": True, "plugs": True}))
+    return calls
+
+
+CASES["queries"] += [
+    ("list settable and visible attributes", [], LISTED),
+    (
+        "list every settable attribute",
+        [],
+        [
+            ("listAttr", ["shown"], {"settable": True}),
+            ("listAttr", ["shown"], {"settable": True, "scalar": True}),
+            ("listAttr", ["block"], {"settable": True}),
+        ],
+    ),
+    (
+        "list settable attributes once locked and connected",
+        [
+            ("setAttr", ["shown.ranged"], {"lock": True}),
+            connect("source1.scaleY", "shown.hiddenOne"),
+            ("setAttr", ["shown.choice"], {"keyable": False, "channelBox": True}),
+            ("setAttr", ["shown.translateX"], {"lock": True}),
+            ("setAttr", ["shown.scaleX"], {"keyable": False}),
+        ],
+        LISTED,
+    ),
+    ("query enums and numbers of children", [], ENUMS),
+    ("get attributes silently", [], SILENT),
+    ("list all sets", [], ALL_SETS),
+    (
+        "add a proxy attribute",
+        [add("direct", longName="mirror", proxy="shown.ranged")],
+        proxied("shown.ranged"),
+    ),
+    (
+        "add a proxy attribute not keyable",
+        [add("direct", longName="mirror", proxy="shown.ranged", keyable=False)],
+        proxied("shown.ranged"),
+    ),
+    (
+        "add a proxy attribute with a short name",
+        [add("direct", longName="mirror", shortName="mi", proxy="shown.turn")],
+        proxied("shown.turn"),
+    ),
+    (
+        "add a proxy of an enum",
+        [add("direct", longName="mirror", proxy="shown.choice")],
+        proxied("shown.choice"),
+    ),
+    (
+        "add a proxy of a compound",
+        [add("direct", longName="mirror", proxy="shown.tint")],
+        proxied("shown.tint", "shown.tintR"),
+    ),
+    (
+        "add a proxy of a built-in attribute",
+        [add("direct", longName="mirror", proxy="source1.translateX")],
+        proxied("source1.translateX"),
+    ),
+    (
+        "add a proxy of a connected attribute",
+        [add("direct", longName="mirror", proxy="shown.driven")],
+        proxied("shown.driven"),
+    ),
+    (
+        "add a proxy of a missing attribute",
+        [add("direct", longName="mirror", proxy="shown.nope")],
+        proxied(),
+    ),
+    (
+        "add a proxy of a proxy",
+        [
+            add("direct", longName="mirror", proxy="shown.ranged"),
+            add("whole", longName="again", proxy="direct.mirror"),
+        ],
+        proxied("shown.ranged", "whole.again"),
+    ),
+    (
+        "set a proxy attribute",
+        [
+            add("direct", longName="mirror", proxy="shown.ranged"),
+            set_attr("direct.mirror", 1.5),
+        ],
+        proxied("shown.ranged"),
+    ),
+    (
+        "set the attribute a proxy mirrors",
+        [
+            add("direct", longName="mirror", proxy="shown.ranged"),
+            set_attr("shown.ranged", 1.25),
+        ],
+        proxied("shown.ranged"),
+    ),
+]
+
+SEEN = [
+    ("ls", [], {"type": "mesh", "visible": True}),
+    ("ls", ["cubes"], {"dagObjects": True, "visible": True, "type": "mesh"}),
+    (
+        "ls",
+        ["hidden", "hiddenShape", "plainCube", "plainCubeShape", "cubes", "inA"],
+        {"visible": True},
+    ),
+    ("ls", [], {"long": True, "shapes": True, "noIntermediate": True, "visible": True}),
+    ("ls", [], {"visible": True}),
+    ("ls", [], {"dependencyNodes": True}),
+    ("ls", ["plainCube"], {"showNamespace": True}),
+    ("ls", [], {"type": "joint", "showNamespace": True}),
+    ("ls", [], {"hilite": True}),
+    ("ls", [], {"hilite": True, "transforms": True}),
+    ("ls", [], {"orderedSelection": True}),
+    ("ls", [], {"orderedSelection": True, "flatten": True}),
+    ("ls", [], {"orderedSelection": True, "long": True, "type": "joint"}),
+    ("ls", [], {"orderedSelection": True, "long": True, "transforms": True}),
+    ("ls", [], {"selection": True}),
+]
+CASES["points"] += [
+    ("list visible nodes", [], SEEN),
+    (
+        "list visible nodes once hidden",
+        [
+            set_attr("cubes.visibility", False),
+            set_attr("plainCubeShape.lodVisibility", False),
+            set_attr("tweaked.template", True),
+            set_attr("solo.overrideEnabled", True),
+            set_attr("solo.overrideVisibility", False),
+            set_attr("wavyShape.intermediateObject", True),
+            ("createDisplayLayer", [], {"name": "hiddenLayer", "empty": True}),
+            ("editDisplayLayerMembers", ["hiddenLayer", "latticed"], {}),
+            set_attr("hiddenLayer.visibility", False),
+        ],
+        SEEN,
+    ),
+    (
+        "list an ordered selection",
+        [select("skinTip", "plainCube", "skinRoot")],
+        SEEN,
+    ),
+    (
+        "list an ordered selection with components",
+        [select("skinTip", "plainCube", "skinRoot", "wavy.cv[1]", "wavy.cv[0]")],
+        SEEN,
+    ),
+    (
+        "parent a shape under a second transform",
+        [parent("plainCubeShape", "cubes", shape=True, addObject=True)],
+        instanced("plainCube", "cubes", "plainCubeShape"),
+    ),
+    (
+        "parent a shape under a second transform relative",
+        [parent("plainCubeShape", "hidden", relative=True, shape=True, addObject=True)],
+        instanced("plainCube", "hidden", "plainCubeShape"),
+    ),
+    (
+        "parent a transform under a second one",
+        [parent("inA", "plainCube", addObject=True)],
+        instanced("inA", "plainCube", "cubes"),
+    ),
+    (
+        "parent a transform under a second one without the flag for shapes",
+        [parent("plainCubeShape", "cubes", addObject=True)],
+        instanced("plainCube", "cubes"),
+    ),
+    (
+        "parent the selection under a second transform",
+        [select("plainCubeShape", "cubes"), parent(addObject=True, shape=True)],
+        instanced("plainCube", "cubes"),
+    ),
+    (
+        "parent a shape twice under a transform",
+        [
+            parent("plainCubeShape", "cubes", shape=True, addObject=True),
+            parent("plainCubeShape", "cubes", shape=True, addObject=True),
+        ],
+        instanced("plainCube", "cubes"),
+    ),
+    (
+        "remove an instance of a shape",
+        [parent("soloInstance|soloShape", removeObject=True, shape=True)],
+        instanced("solo", "soloInstance"),
+    ),
+    (
+        "remove the first instance of a shape",
+        [parent("solo|soloShape", removeObject=True, shape=True)],
+        instanced("solo", "soloInstance"),
+    ),
+    (
+        "remove the only parent of a shape",
+        [parent("plainCube|plainCubeShape", removeObject=True, shape=True)],
+        instanced("plainCube"),
+    ),
+    (
+        "remove an instance made of a transform",
+        [
+            parent("inA", "plainCube", addObject=True),
+            parent("plainCube|inA", removeObject=True),
+        ],
+        instanced("inA", "plainCube", "cubes"),
+    ),
+    (
+        "parent to the world without removing",
+        [parent("inA", "inB", world=True, removeObject=False)],
+        instanced("cubes", "inA", "inB"),
+    ),
+]
+
+CASES["transforms"] += [
+    (
+        "rotate relative in object space by axes",
+        [
+            (
+                "rotate",
+                [10, 20, 30, "pivoted"],
+                {"objectSpace": True, "relative": True, "rotateXYZ": True},
+            )
+        ],
+        pivots("pivoted"),
+    ),
+    (
+        "rotate a child relative in object space by axes",
+        [
+            (
+                "rotate",
+                [10, 20, 30, "kid"],
+                {"objectSpace": True, "relative": True, "rotateXYZ": True},
+            )
+        ],
+        pivots("kid"),
+    ),
+    (
+        "rotate another order relative in object space by axes",
+        [
+            ("setAttr", ["pivoted.rotateOrder", 3], {}),
+            (
+                "rotate",
+                [10, 20, 30, "pivoted"],
+                {"objectSpace": True, "relative": True, "rotateXYZ": True},
+            ),
+        ],
+        pivots("pivoted"),
+    ),
+    (
+        "scale relative in world space about a pivot",
+        [
+            (
+                "scale",
+                [2, 3, 4, "pivoted"],
+                {"pivot": [1, 2, 3], "relative": True, "worldSpace": True},
+            )
+        ],
+        pivots("pivoted"),
+    ),
+    (
+        "scale a child relative in world space about a pivot",
+        [
+            (
+                "scale",
+                [2, 2, 2, "kid"],
+                {"pivot": [1, 2, 3], "relative": True, "worldSpace": True},
+            )
+        ],
+        pivots("kid"),
+    ),
+    (
+        "scale relative in world space",
+        [("scale", [2, 3, 4, "pivoted"], {"relative": True, "worldSpace": True})],
+        pivots("pivoted"),
+    ),
+]
+
+
+CASES["names"] += [
+    (
+        "list the namespaces of nodes",
+        [],
+        [
+            ("ls", [], {"type": "transform", "showNamespace": True}),
+            ("ls", [], {"type": "transform", "showNamespace": True, "long": True}),
+            ("ls", [], {"type": "transform", "showNamespace": True, "showType": True}),
+        ],
+    ),
+]
+
+
+def under(*names):
+    """The children of nodes, and what is selected."""
+    calls = []
+    for name in names:
+        calls.append(("listRelatives", [name], {"children": True, "fullPath": True}))
+    calls.append(("ls", [], {"selection": True}))
+    return calls
+
+
+def several_shapes(transform, *shapes):
+    calls = [("createNode", ["transform"], {"name": transform})]
+    for shape in shapes:
+        calls.append(
+            ("createNode", ["nurbsCurve"], {"name": shape, "parent": transform})
+        )
+    return calls
+
+
+CASES["names"] += [
+    (
+        "rename a transform with numbered shapes",
+        several_shapes("ctl", "ctlShape5", "ctlShape9", "ctlOther")
+        + [("rename", ["ctl", "arm"], {})],
+        under("arm"),
+    ),
+    (
+        "rename a transform with shapes to a numbered name",
+        several_shapes("ctl", "ctlShape", "ctlShape1", "ctlShape2")
+        + [("rename", ["ctl", "leg3"], {})],
+        under("leg3"),
+    ),
+    (
+        "rename a numbered transform with several shapes",
+        several_shapes("ball1", "ballShape1", "ballShape2", "ball1Other")
+        + [("rename", ["ball1", "orb"], {})],
+        under("orb"),
+    ),
+    (
+        "rename a transform onto the name of a shape of another",
+        several_shapes("ctl", "ctlShape", "armShape")
+        + [("rename", ["ctl", "arm"], {})],
+        under("arm"),
+    ),
+    (
+        "duplicate a numbered transform",
+        several_shapes("ball1", "ballShape1", "ball1Other", "unrelated")
+        + [("duplicate", ["ball1"], {}), ("duplicate", ["ball1"], {"name": "orb7"})],
+        under("ball1", "ball2", "orb7"),
+    ),
+    (
+        "duplicate a transform with numbered shapes",
+        several_shapes("arm", "armShape", "armShape1", "armOther")
+        + [("duplicate", ["arm"], {})],
+        under("arm", "arm1"),
+    ),
+    (
+        "set a namespace by a relative name",
+        [
+            space(None, addNamespace="outer"),
+            space(None, addNamespace="inner", parent="outer"),
+            space(None, setNamespace="outer"),
+            space(None, setNamespace="inner"),
+        ],
+        SPACES
+        + [
+            ("namespace", [], {"exists": "inner"}),
+            ("namespace", [], {"exists": ":outer:inner"}),
+            ("namespace", [], {"exists": "outer"}),
+            ("namespace", [], {"exists": ":ns"}),
+        ],
+    ),
+    (
+        "set a relative namespace the current one lacks",
+        [space(None, setNamespace="ns"), space(None, setNamespace="ns")],
+        SPACES,
+    ),
+    (
+        "rename a namespace onto another",
+        [space(None, addNamespace="taken"), space(None, rename=("ns", "taken"))],
+        SPACES,
+    ),
+    (
+        "rename a namespace under a parent",
+        [
+            space(None, addNamespace="outer"),
+            space(None, rename=("ns", "moved"), parent="outer"),
+        ],
+        SPACES,
+    ),
+    (
+        "rename a namespace by a relative name",
+        [
+            space(None, addNamespace="sub", parent="ns"),
+            space(None, setNamespace="ns"),
+            space(None, rename=("sub", "other")),
+        ],
+        SPACES,
+    ),
+    (
+        "merge a namespace onto taken names",
+        [
+            ("createNode", ["transform"], {"name": "target"}),
+            ("createNode", ["transform"], {"name": "ns:other"}),
+            space(None, removeNamespace="ns", mergeNamespaceWithRoot=True),
+        ],
+        SPACES,
+    ),
+    (
+        "merge a namespace with its parent onto taken names",
+        [
+            space(None, addNamespace="sub", parent="ns"),
+            ("createNode", ["transform"], {"name": "ns:sub:target"}),
+            space(None, removeNamespace="ns:sub", mergeNamespaceWithParent=True),
+        ],
+        SPACES,
+    ),
+    (
+        "remove a namespace by a relative name",
+        [
+            space(None, addNamespace="sub", parent="ns"),
+            space(None, setNamespace="ns"),
+            space(None, removeNamespace="sub"),
+        ],
+        SPACES,
+    ),
+]
+
+RENAMED = [
+    ("listAttr", ["shown"], {"userDefined": True}),
+    ("getAttr", ["shown.my_attr"], {}),
+    ("attributeQuery", ["my_attr"], {"node": "shown", "shortName": True}),
+]
+CASES["queries"] += [
+    (
+        "rename an attribute to a name with a space",
+        [("renameAttr", ["shown.ranged", "my attr"], {})],
+        RENAMED,
+    ),
+    (
+        "rename an attribute to names Maya refuses",
+        [
+            ("renameAttr", ["shown.ranged", "a.b"], {}),
+            ("renameAttr", ["shown.turn", "1x"], {}),
+        ],
+        RENAMED,
+    ),
+]
+
+FRESH = [("createNode", ["transform"], {"name": "fresh"})]
+CASES["curves"] += [
+    (
+        "key at several times",
+        FRESH
+        + [
+            (
+                "setKeyframe",
+                ["fresh"],
+                {"attribute": "translateX", "time": (1, 2), "value": 3},
+            )
+        ],
+        keys("fresh.translateX"),
+    ),
+    (
+        "key at one time in a list",
+        FRESH + [("setKeyframe", ["fresh.translateY"], {"time": [4], "value": 1})],
+        keys("fresh.translateY"),
+    ),
+    (
+        "bake a range given as text",
+        FRESH + [("bakeResults", ["fresh.translateX"], {"time": "1:4"})],
+        [("ls", [], {"type": "animCurve"})],
+    ),
+]
+
+
+def posed(skin, pose):
+    """A new skin cluster with the bind pose Maya makes for its joints."""
+    calls = bound_extra(skin)
+    calls += [
+        ("ls", [], {"type": "dagPose"}),
+        ("listConnections", [pose], {"connections": True, "plugs": True}),
+    ]
+    for multi in ("members", "parents", "worldMatrix", "xformMatrix"):
+        calls.append(("getAttr", [pose + "." + multi], {"multiIndices": True}))
+    for index in range(4):
+        calls.append(("getAttr", ["%s.xformMatrix[%d]" % (pose, index)], {}))
+    return calls
+
+
+def chain_under(parent_type):
+    return [
+        ("createNode", [parent_type], {"name": "above"}),
+        ("setAttr", ["above.translate", 1, 2, 3], {}),
+        ("createNode", ["joint"], {"name": "ja", "parent": "above"}),
+        ("createNode", ["joint"], {"name": "jb", "parent": "ja"}),
+        ("setAttr", ["jb.translateY", 2], {}),
+        (
+            "skinCluster",
+            ["ja", "jb", "bump"],
+            {"toSelectedBones": True, "name": "bumpSkin"},
+        ),
+    ]
+
+
+CASES["rig"] += [
+    (
+        "set one skin weight given as a pair",
+        [
+            (
+                "skinPercent",
+                ["bodySkin", "body.vtx[0]"],
+                {"transformValue": ("hip", 1.0)},
+            )
+        ],
+        BODY,
+    ),
+    (
+        "set one blend shape weight given as a pair",
+        [("blendShape", ["blobShapes"], {"edit": True, "weight": (0, 0.5)})],
+        [("getAttr", ["blobShapes.w[0]"], {})],
+    ),
+    (
+        "make a camera named with digits",
+        [("camera", [], {"name": "cam6"})],
+        [
+            ("ls", [], {"type": "camera"}),
+            ("ls", [], {"selection": True}),
+            ("listRelatives", ["cam1"], {"children": True}),
+        ],
+    ),
+    (
+        "bind joints under a group",
+        chain_under("transform"),
+        posed("bumpSkin", "bindPose2"),
+    ),
+    (
+        "bind joints under a joint that is no influence",
+        chain_under("joint"),
+        posed("bumpSkin", "bindPose2"),
+    ),
+]
+
+CASES["points"] += [
+    (
+        "make a layer of a missing node",
+        [("createDisplayLayer", ["nope"], {"name": "broken"})],
+        [("ls", [], {"type": "displayLayer"})],
+    ),
+    (
+        "reorder next to an instance",
+        [
+            parent("plainCubeShape", "hidden", shape=True, addObject=True),
+            ("reorder", ["hiddenShape"], {"back": True}),
+        ],
+        instanced("plainCube", "hidden"),
+    ),
+]
+
+
+NAMED_COPIES = [
+    ("createNode", ["transform"], {"name": "grp"}),
+    ("createNode", ["transform"], {"name": "box", "parent": "grp"}),
+    ("createNode", ["mesh"], {"name": "boxShape", "parent": "box"}),
+    ("createNode", ["transform"], {"name": "taken", "parent": "grp"}),
+    ("createNode", ["transform"], {"name": "elsewhere"}),
+    ("createNode", ["transform"], {"name": "other", "parent": "elsewhere"}),
+]
+GIVEN = ["a|b", "my copy", "1lead", "gone:thing", "taken", "other", "box"]
+CASES["names"] += [
+    (
+        "duplicate to names Maya changes",
+        NAMED_COPIES + [("duplicate", ["box"], {"name": name}) for name in GIVEN],
+        under("grp", "elsewhere"),
+    ),
+    (
+        "instance to names Maya changes",
+        NAMED_COPIES + [("instance", ["box"], {"name": name}) for name in GIVEN],
+        under("grp", "elsewhere"),
+    ),
+]
+
+
+MADE = [
+    ("createNode", ["transform"], {"name": "grp"}),
+    ("createNode", ["transform"], {"name": "inner", "parent": "grp"}),
+    ("createNode", ["transform"], {"name": "driver"}),
+]
+MADE_NAMES = ["gone:x", "ns:y", "inner", "driver", "a|b", "1lead", "my name"]
+
+
+def made(command, args=(), each=None, **flags):
+    """A command run once per name of `MADE_NAMES`, on a cleared selection."""
+    calls = list(MADE)
+    for position, name in enumerate(MADE_NAMES):
+        given = dict(flags, name=name)
+        words = list(args)
+        if each is not None:
+            words = each(position)
+            node = words[-1].partition(".")[0]
+            calls.append(("createNode", ["transform"], {"name": node}))
+        calls.append(("select", [], {"clear": True}))
+        calls.append((command, words, given))
+    return calls
+
+
+CASES["names"] += [
+    ("names of joints", made("joint"), under("grp")),
+    ("names of locators", made("spaceLocator"), under("grp")),
+    ("names of groups", made("group", empty=True), under("grp")),
+    ("names of cubes", made("polyCube", constructionHistory=False), under("grp")),
+    ("names of circles", made("circle", constructionHistory=False), under("grp")),
+    (
+        "names of curves",
+        made("curve", point=[(0, 0, 0), (1, 0, 0)], degree=1),
+        under("grp"),
+    ),
+    ("names of sets", made("sets", empty=True), [("ls", [], {"type": "objectSet"})]),
+    (
+        "names of display layers",
+        made("createDisplayLayer", empty=True),
+        [("ls", [], {"type": "displayLayer"})],
+    ),
+    (
+        "names of shading nodes",
+        made("shadingNode", ["lambert"], asShader=True),
+        [("ls", [], {"type": "lambert"})],
+    ),
+    (
+        "names of point constraints",
+        made("pointConstraint", each=lambda i: ["driver", "driven%d" % i]),
+        [("ls", [], {"type": "pointConstraint", "long": True})],
+    ),
+    (
+        "names of expressions",
+        made("expression", string="driver.translateX = 1")[:6],
+        [("ls", [], {"type": "expression"})],
+    ),
+    (
+        "primitive creators come first",
+        [
+            ("polyCube", [], {}),
+            ("polyPlane", [], {"name": "floor"}),
+            ("circle", [], {}),
+        ],
+        [("ls", [], {})],
+    ),
+    (
+        "parent with a name twice",
+        [
+            create("transform", name="one"),
+            create("transform", name="two"),
+            parent("one", "two", "one"),
+        ],
+        under("one", "two"),
+    ),
+    (
+        "parent a node under itself only",
+        [create("transform", name="one"), parent("one", "one")],
+        under("one"),
+    ),
+    (
+        "constrain to a target named twice",
+        [
+            create("transform", name="one"),
+            create("transform", name="two"),
+            ("pointConstraint", ["one", "one", "two"], {}),
+        ],
+        [
+            (
+                "pointConstraint",
+                ["two_pointConstraint1"],
+                {"query": True, "targetList": True},
+            )
+        ],
+    ),
+    (
+        "constrain a node to itself",
+        [
+            create("transform", name="one"),
+            create("transform", name="two"),
+            ("pointConstraint", ["one", "two", "one"], {}),
+            ("orientConstraint", ["one", "two", "two"], {}),
+        ],
+        under("one", "two"),
+    ),
+    (
+        "alias the child of a compound",
+        [
+            create("transform", name="one"),
+            create("transform", name="two"),
+            create("transform", name="three"),
+            ("aliasAttr", ["other", "one.translateZ"], {}),
+            ("aliasAttr", ["deep", "two.translate.translateY"], {}),
+            ("aliasAttr", ["whole", "three.translate"], {}),
+            ("aliasAttr", ["open", "one.renderLayerInfo.renderLayerColor"], {}),
+        ],
+        [
+            ("aliasAttr", ["one"], {"query": True}),
+            ("aliasAttr", ["two"], {"query": True}),
+            ("aliasAttr", ["three"], {"query": True}),
+            ("aliasAttr", ["two.translateY"], {"query": True}),
+            ("getAttr", ["two.deep"], {}),
+            (
+                "keyframe",
+                ["one.renderLayerInfo.renderLayerColor"],
+                {"query": True, "timeChange": True},
+            ),
+            ("keyframe", ["one.renderLayerInfo"], {"query": True, "timeChange": True}),
+            ("keyframe", ["one.nope"], {"query": True, "timeChange": True}),
+        ],
+    ),
+    (
+        "members of a layer by name",
+        [
+            (
+                "createDisplayLayer",
+                ["|grpA|cube", "|grpB|cube"],
+                {"name": "lay", "noRecurse": True},
+            ),
+        ],
+        [
+            ("editDisplayLayerMembers", ["lay"], {"query": True}),
+            ("editDisplayLayerMembers", ["lay"], {"query": True, "fullNames": True}),
+            ("editDisplayLayerMembers", ["grpA"], {"query": True}),
+            ("editDisplayLayerMembers", ["cubeSet"], {"query": True}),
+        ],
+    ),
+]
+
+
+def limited(name):
+    plugs = [name + "." + attribute for attribute in ("translate", "rotate", "scale")]
+    return [("getAttr", [plug], {}) for plug in plugs]
+
+
+LIMITS = [
+    create("transform", name="lim"),
+    (
+        "transformLimits",
+        ["lim"],
+        {
+            "translationX": (-1, 2),
+            "enableTranslationX": (True, True),
+            "rotationY": (-10, 20),
+            "enableRotationY": (False, True),
+            "scaleZ": (0.5, 3),
+            "enableScaleZ": (True, False),
+        },
+    ),
+]
+CASES["names"] += [
+    (
+        "setAttr within limits",
+        LIMITS
+        + [
+            set_attr("lim.translateX", 50),
+            set_attr("lim.rotate", -50, -50, -50),
+            set_attr("lim.scale", 0.1, 0.1, 0.1),
+        ],
+        limited("lim"),
+    ),
+    (
+        "setAttr past a limit that is off",
+        LIMITS + [set_attr("lim.rotateY", -50), set_attr("lim.scaleZ", 50)],
+        limited("lim"),
+    ),
+    (
+        "move, rotate and scale within limits",
+        LIMITS
+        + [
+            ("move", [50, 50, 50, "lim"], {"relative": True}),
+            ("rotate", [50, 50, 50, "lim"], {}),
+            ("scale", [0.1, 0.1, 0.1, "lim"], {}),
+        ],
+        limited("lim"),
+    ),
+    (
+        "xform within limits",
+        LIMITS
+        + [
+            ("xform", ["lim"], {"translation": (-50, 1, 1), "rotation": (0, 90, 0)}),
+        ],
+        limited("lim"),
+    ),
+    (
+        "xform a matrix within limits",
+        LIMITS
+        + [
+            (
+                "xform",
+                ["lim"],
+                {"matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 50, 5, 6, 1]},
+            )
+        ],
+        limited("lim"),
+    ),
+]
+
+
+# Plugs connected in the session, then baked together
+CASES["rig"] += [
+    (
+        "bake plugs connected a moment ago",
+        [
+            create("transform", name="bakedLead"),
+            create("transform", name="bakedFollow"),
+            ("setKeyframe", ["bakedLead.translateX"], {"time": 1, "value": 0}),
+            ("setKeyframe", ["bakedLead.translateX"], {"time": 3, "value": 4}),
+            connect("bakedLead.translateX", "bakedFollow.translateX"),
+            connect("bakedLead.translateX", "bakedFollow.translateY"),
+            connect("bakedLead.translateX", "bakedFollow.translateZ"),
+            (
+                "bakeResults",
+                ["bakedFollow"],
+                {"attribute": ["tx", "ty", "tz"], "time": (1, 3), "simulation": True},
+            ),
+        ],
+        [
+            ("listConnections", ["bakedFollow"], {"connections": True, "plugs": True}),
+            (
+                "keyframe",
+                ["bakedFollow.translateY"],
+                {"query": True, "valueChange": True},
+            ),
+            (
+                "keyframe",
+                ["bakedFollow.translateZ"],
+                {"query": True, "timeChange": True},
+            ),
+            (
+                "listConnections",
+                ["bakedLead.translateX"],
+                {"plugs": True, "source": False},
+            ),
+        ],
+    ),
+]
+
+
+# Parent order and rotation, then the kind, order, rotation and joint orient of the child
+WIDE = [
+    (0, (0.5, -2.9, 1.3), "transform", 0, (0.7, -6.1, 0.9), None),
+    (2, (3.3, 0.4, -1.2), "transform", 4, (1.0, 5.2, -2.6), None),
+    (5, (-2.0, 1.1, 2.7), "joint", 1, (0.8, 2.5, -5.5), None),
+    (1, (0.3, 3.0, -0.4), "joint", 3, (6.9, 4.5, -3.0), (1.0, -2.0, 0.5)),
+    (4, (-3.1, -0.2, 0.6), "transform", 2, (-0.4, 1.7, -1.6), None),
+    (3, (2.2, -1.5, 3.4), "joint", 5, (-4.4, 0.2, 2.1), (-0.3, 0.9, 2.8)),
+]
+
+
+def wide():
+    calls = []
+    for index, (above, turned, kind, order, rotate, orient) in enumerate(WIDE):
+        parent, child = "wideParent%d" % index, "wideChild%d" % index
+        calls.append(create("transform", name=parent))
+        calls.append(set_attr(parent + ".rotateOrder", above))
+        calls.append(set_attr(parent + ".rotate", *turned))
+        calls.append(create(kind, name=child, parent=parent))
+        calls.append(set_attr(child + ".rotateOrder", order))
+        calls.append(set_attr(child + ".rotate", *rotate))
+        if orient is not None:
+            calls.append(set_attr(child + ".jointOrient", *orient))
+    return calls
+
+
+CASES["transforms"] += [
+    (
+        "world rotation of wide turns",
+        wide(),
+        [
+            (
+                "xform",
+                ["wideChild%d" % index],
+                {"query": True, "rotation": True, "worldSpace": True},
+            )
+            for index in range(len(WIDE))
+        ],
+    ),
+]
+
+
+ALIASES = ["1lead", "bad name!", "my name", "a|b", "ns:x", "with.dot", "x[0]", ""]
+CASES["names"] += [
+    (
+        "alias names Maya refuses",
+        [create("transform", name="aliased")]
+        + [("aliasAttr", [alias, "aliased.translateZ"], {}) for alias in ALIASES]
+        + [("aliasAttr", ["fine", "aliased.translateZ"], {})],
+        [
+            ("aliasAttr", ["aliased"], {"query": True}),
+            ("addAttr", ["aliased.fine"], {"query": True, "minValue": True}),
+            ("getAttr", ["aliased.fine"], {}),
+            ("getAttr", ["aliased.grpB|cube"], {}),
+        ],
+    ),
+    (
+        "a namespace under a parent the scene lacks",
+        [
+            ("namespace", [], {"addNamespace": "inner", "parent": "nope"}),
+            ("namespace", [], {"addNamespace": "inner", "parent": ":"}),
+            ("namespace", [], {"addNamespace": "x:y:z"}),
+        ],
+        [("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True})],
+    ),
+    (
+        "keys with fixed tangents",
+        [
+            create("transform", name="keyed"),
+            (
+                "setKeyframe",
+                ["keyed.translateX"],
+                {"time": 1, "value": 1, "inTangentType": "fixed"},
+            ),
+            (
+                "setKeyframe",
+                ["keyed.translateX"],
+                {"time": 2, "value": 1, "outTangentType": "fixed"},
+            ),
+            ("setKeyframe", ["keyed.rotateY"], {"time": 3, "value": 1}),
+            ("setKeyframe", ["keyed.rotateY"], {"time": 5, "value": 2}),
+        ],
+        [
+            ("keyframe", ["keyed.rotate"], {"query": True, "timeChange": True}),
+            ("keyframe", ["keyed.rotate"], {"query": True, "valueChange": True}),
+            ("keyframe", ["keyed.translate"], {"query": True, "timeChange": True}),
+            ("keyTangent", ["keyed.rotate"], {"query": True, "inTangentType": True}),
+        ],
+    ),
+    (
+        "primitives named with digits",
+        [
+            ("polyCube", [], {"name": "o55", "constructionHistory": False}),
+            ("polyPlane", [], {"name": "p7", "constructionHistory": False}),
+            ("circle", [], {"name": "c12", "constructionHistory": False}),
+            ("spaceLocator", [], {"name": "l3"}),
+        ],
+        under("o55", "p7", "c12", "l3"),
+    ),
+    (
+        "limits on a connected value",
+        [
+            create("transform", name="leads"),
+            create("transform", name="follows"),
+            set_attr("leads.translateY", 5),
+            connect("leads.translateY", "follows.translateY"),
+            (
+                "transformLimits",
+                ["follows"],
+                {"translationY": (-1, 1), "enableTranslationY": (True, True)},
+            ),
+        ],
+        [
+            ("getAttr", ["follows.translateY"], {}),
+            ("transformLimits", ["follows"], {"query": True, "translationY": True}),
+        ],
+    ),
+]
+CASES["queries"] += [
+    (
+        "components of a shape with a sibling",
+        [parent("whole", "block", relative=True)],
+        [
+            ("sets", ["faceSet"], {"query": True}),
+            ("sets", ["vertexSet"], {"query": True}),
+            ("listRelatives", ["block"], {"children": True}),
+        ],
+    ),
+]
+CASES["rig"] += [
+    (
+        "deformers on an original shape",
+        [
+            ("cluster", ["bodyShapeOrig"], {"name": "fine"}),
+            ("deltaMush", ["bodyShapeOrig"], {"name": "fine"}),
+            ("lattice", ["bodyShapeOrig"], {"name": "fine"}),
+            ("cluster", ["bodyShapeOrig"], {"name": "bad name!"}),
+            ("cluster", ["bodyShapeOrig"], {"name": "1lead"}),
+        ],
+        [("ls", [], {"type": ["cluster", "deltaMush", "ffd"]})],
+    ),
+]
+
+
+# What a limit does to values that come from a curve or a connection
+CASES["names"] += [
+    (
+        "values a limit bounds as they come",
+        LIMITS
+        + [
+            ("setKeyframe", ["lim.translateX"], {"time": 1, "value": 77}),
+            create("transform", name="limLead"),
+            set_attr("limLead.scaleZ", 0.1),
+            connect("limLead.scaleZ", "lim.scaleZ"),
+        ],
+        limited("lim")
+        + [
+            ("keyframe", ["lim.translateX"], {"query": True, "valueChange": True}),
+            ("xform", ["lim"], {"query": True, "matrix": True}),
+        ],
+    ),
+    (
+        "keys named by an alias",
+        [
+            create("transform", name="aliasKeyed"),
+            ("aliasAttr", ["slide", "aliasKeyed.translateX"], {}),
+            ("setKeyframe", ["aliasKeyed.slide"], {"time": 2, "value": 3}),
+        ],
+        [
+            ("keyframe", ["aliasKeyed.slide"], {"query": True, "timeChange": True}),
+            (
+                "keyframe",
+                ["aliasKeyed.translateX"],
+                {"query": True, "valueChange": True},
+            ),
+            ("listConnections", ["aliasKeyed.slide"], {"plugs": True}),
+            ("getAttr", ["aliasKeyed.slide"], {"time": 2}),
+        ],
+    ),
+]
+
+
+# Keys of locked plugs, numbers into bools, names in a namespace
+CASES["names"] += [
+    (
+        "keys of a locked plug",
+        [
+            create("transform", name="lockKeyed"),
+            ("setKeyframe", ["lockKeyed.translateX"], {"time": 1, "value": 1}),
+            ("setKeyframe", ["lockKeyed.translateX"], {"time": 5, "value": 2}),
+            ("setKeyframe", ["lockKeyed.translateY"], {"time": 3, "value": 4}),
+            set_attr("lockKeyed.translateX", lock=True),
+        ],
+        [
+            ("keyframe", ["lockKeyed.translateX"], {"query": True, "timeChange": True}),
+            (
+                "keyframe",
+                ["lockKeyed.translateX"],
+                {"query": True, "keyframeCount": True},
+            ),
+            ("keyframe", ["lockKeyed_translateX"], {"query": True, "timeChange": True}),
+            ("keyframe", ["lockKeyed"], {"query": True, "timeChange": True}),
+            ("keyframe", ["lockKeyed"], {"query": True, "name": True}),
+            (
+                "keyTangent",
+                ["lockKeyed.translateX"],
+                {"query": True, "inTangentType": True},
+            ),
+            ("findKeyframe", ["lockKeyed.translateX"], {"which": "first"}),
+            ("getAttr", ["lockKeyed.translateX"], {"time": 5}),
+            ("getAttr", ["lockKeyed.1lead"], {}),
+            ("keyframe", ["lockKeyed.a|b"], {"query": True, "timeChange": True}),
+        ],
+    ),
+    (
+        "numbers a curve gives a bool",
+        [
+            create("transform", name="boolA"),
+            create("transform", name="boolB"),
+            create("transform", name="boolC"),
+            create("transform", name="boolD"),
+            ("setKeyframe", ["boolA.visibility"], {"time": 10, "value": -0.23}),
+            ("setKeyframe", ["boolB.visibility"], {"time": 10, "value": 0.5}),
+            ("setKeyframe", ["boolC.visibility"], {"time": 10, "value": -0.9}),
+            set_attr("boolD.translateX", 0.4),
+            connect("boolD.translateX", "boolA.template"),
+            connect("boolD.translateY", "boolB.template"),
+        ],
+        [
+            ("getAttr", ["boolA.visibility"], {}),
+            ("getAttr", ["boolB.visibility"], {}),
+            ("getAttr", ["boolC.visibility"], {}),
+            ("getAttr", ["boolA.template"], {}),
+            ("keyframe", ["boolA.visibility"], {"query": True, "valueChange": True}),
+        ],
+    ),
+    (
+        "copies and curves of a node in a namespace",
+        [
+            create("transform", name="ns:spaced"),
+            create("locator", name="ns:spacedShape", parent="ns:spaced"),
+            ("instance", ["ns:spaced"], {}),
+            ("instance", ["ns:spaced"], {}),
+            ("duplicate", ["ns:spaced"], {}),
+            ("setKeyframe", ["ns:spaced.translateX"], {"time": 1, "value": 1}),
+        ],
+        [
+            ("ls", [], {"type": "animCurve"}),
+            ("ls", ["*spaced*"], {"type": "transform"}),
+        ],
+    ),
+    (
+        "a rotate order xform cannot change",
+        [
+            create("transform", name="orderLocked"),
+            set_attr("orderLocked.rotate", 10, 20, 30),
+            set_attr("orderLocked.rotateOrder", lock=True),
+            ("xform", ["orderLocked"], {"rotateOrder": "zxy", "preserve": True}),
+            create("transform", name="orderDriven"),
+            connect("orderLocked.rotateOrder", "orderDriven.rotateOrder"),
+            ("xform", ["orderDriven"], {"rotateOrder": "zxy"}),
+            ("aliasAttr", ["world", "orderDriven.worldMatrix"], {}),
+        ],
+        [
+            ("getAttr", ["orderLocked.rotateOrder"], {}),
+            ("getAttr", ["orderLocked.rotate"], {}),
+            ("getAttr", ["orderDriven.rotateOrder"], {}),
+            ("aliasAttr", ["orderDriven"], {"query": True}),
+        ],
+    ),
+]
+
+
+# A constraint that keeps its offset under an offset parent matrix
+CASES["transforms"] += [
+    (
+        "constrain a node with an offset parent matrix",
+        [("parentConstraint", ["kid", "offset"], {"maintainOffset": True})],
+        [
+            ("getAttr", ["offset.translate"], {}),
+            ("getAttr", ["offset.rotate"], {}),
+            ("xform", ["offset"], {"query": True, "matrix": True, "worldSpace": True}),
+        ],
+    ),
+]
+CASES["names"] += [
+    (
+        "key the value a plug has now",
+        [
+            create("transform", name="keyNow"),
+            ("setKeyframe", ["keyNow.translateX"], {"time": 1, "value": 1}),
+            ("setKeyframe", ["keyNow.translateX"], {"time": 5, "value": 2}),
+            ("currentTime", [5], {}),
+            ("setKeyframe", ["keyNow.translateX"], {"time": 0}),
+            ("setKeyframe", ["keyNow.translateX"], {"time": 3, "insert": True}),
+        ],
+        [
+            ("keyframe", ["keyNow.translateX"], {"query": True, "timeChange": True}),
+            ("keyframe", ["keyNow.translateX"], {"query": True, "valueChange": True}),
+        ],
+    ),
+]
+
+
 def record(calls, command, args, flags):
     """Call the command and keep its answer."""
     call = {"command": command, "args": list(args), "flags": flags}

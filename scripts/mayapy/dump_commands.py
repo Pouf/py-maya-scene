@@ -295,6 +295,20 @@ def name_calls(calls, nodes):
         record(calls, "ls", bare, recursive=True)
 
 
+# `listHistory` flags, measured on the nodes that have connections
+HISTORY = [
+    {},
+    {"breadthFirst": True},
+    {"pruneDagObjects": True},
+    {"future": True},
+    {"allFuture": True},
+    {"levels": 1},
+    {"allConnections": True},
+    {"leaf": False},
+    {"interestLevel": 1},
+]
+
+
 def node_calls(calls, node, dag):
     record(calls, "nodeType", node)
     record(calls, "lockNode", node, query=True, lock=True)
@@ -304,6 +318,9 @@ def node_calls(calls, node, dag):
         uuid = record(calls, "ls", node, uuid=True)
         record(calls, "ls", uuid)
         record(calls, "ls", uuid, long=True)
+    if cmds.objectType(node, isAType="animCurve"):
+        curve_calls(calls, node)
+    rig_calls(calls, node)
     if dag:
         transform_calls(calls, node)
         for flags in RELATIVES:
@@ -312,7 +329,11 @@ def node_calls(calls, node, dag):
         record(calls, "ls", node, dagObjects=True)
         record(calls, "ls", node, dagObjects=True, long=True)
         record(calls, "ls", node, dagObjects=True, shapes=True)
-    if record(calls, "listConnections", node):
+    connected = record(calls, "listConnections", node)
+    if connected or dag:
+        for flags in HISTORY:
+            record(calls, "listHistory", node, **flags)
+    if connected:
         for flags in CONNECTIONS:
             record(calls, "listConnections", node, **flags)
         record(calls, "listConnections", node, shapes=True)
@@ -361,6 +382,159 @@ def node_calls(calls, node, dag):
         record(calls, "getAttr", groups + "[99].objectGrpCompList")
 
 
+# What `keyTangent -query` tells of each key
+KEY_TANGENTS = [
+    "inTangentType",
+    "outTangentType",
+    "ix",
+    "iy",
+    "ox",
+    "oy",
+    "inAngle",
+    "outAngle",
+    "inWeight",
+    "outWeight",
+    "lock",
+    "weightLock",
+    "weightedTangents",
+]
+KEYFRAMES = [
+    "timeChange",
+    "floatChange",
+    "valueChange",
+    "keyframeCount",
+    "indexValue",
+    "breakdown",
+]
+
+
+CONSTRAINTS = [
+    "parentConstraint",
+    "pointConstraint",
+    "orientConstraint",
+    "aimConstraint",
+    "scaleConstraint",
+]
+CAMERA = [
+    "aspectRatio",
+    "horizontalFilmAperture",
+    "verticalFilmAperture",
+    "horizontalFieldOfView",
+    "verticalFieldOfView",
+    "orthographic",
+    "nearClipPlane",
+    "farClipPlane",
+    "centerOfInterest",
+    "focalLength",
+    "lensSqueezeRatio",
+    "orthographicWidth",
+]
+TRANSFORM_LIMITS = [
+    "translationX",
+    "enableTranslationX",
+    "rotationY",
+    "enableRotationY",
+    "scaleZ",
+    "enableScaleZ",
+]
+
+
+def rig_calls(calls, node):
+    """What scripts ask of skin clusters, constraints, IK handles, joints,
+    cameras, blend shapes and transform limits."""
+    kind = cmds.nodeType(node)
+    if kind == "skinCluster":
+        for flag in (
+            "influence",
+            "weightedInfluence",
+            "geometry",
+            "maximumInfluences",
+            "normalizeWeights",
+            "dropoffRate",
+            "skinMethod",
+        ):
+            record(calls, "skinCluster", node, query=True, **{flag: True})
+        shapes = cmds.skinCluster(node, query=True, geometry=True) or []
+        for shape in shapes:
+            record(calls, "skinCluster", shape, query=True, influence=True)
+            for vertex in (0, 1, 5):
+                component = "%s.vtx[%d]" % (shape, vertex)
+                record(calls, "skinPercent", node, component, query=True, value=True)
+                record(
+                    calls, "skinPercent", node, component, query=True, transform=None
+                )
+                for joint in cmds.skinCluster(node, query=True, influence=True) or []:
+                    record(
+                        calls,
+                        "skinPercent",
+                        node,
+                        component,
+                        query=True,
+                        transform=joint,
+                    )
+    if kind in CONSTRAINTS:
+        for flag in ("targetList", "weightAliasList", "maintainOffset"):
+            record(calls, kind, node, query=True, **{flag: True})
+    if kind == "ikHandle":
+        for flag in ("startJoint", "endEffector", "solver", "jointList", "sticky"):
+            record(calls, "ikHandle", node, query=True, **{flag: True})
+    if kind == "joint":
+        for flag in (
+            "position",
+            "orientation",
+            "radius",
+            "absolute",
+            "relative",
+            "scaleCompensate",
+        ):
+            record(calls, "joint", node, query=True, **{flag: True})
+    if kind == "camera":
+        for flag in CAMERA:
+            record(calls, "camera", node, query=True, **{flag: True})
+    if kind == "blendShape":
+        for flag in ("target", "weight", "weightCount", "envelope"):
+            record(calls, "blendShape", node, query=True, **{flag: True})
+    if kind == "transform":
+        for flag in TRANSFORM_LIMITS:
+            record(calls, "transformLimits", node, query=True, **{flag: True})
+
+
+def curve_calls(calls, node):
+    """The keys and tangents of an animation curve, and its value at times
+    around and between its keys."""
+    for flag in KEY_TANGENTS:
+        record(calls, "keyTangent", node, query=True, **{flag: True})
+    for flag in KEYFRAMES:
+        record(calls, "keyframe", node, query=True, **{flag: True})
+    for which in ("first", "last", "next", "previous"):
+        record(calls, "findKeyframe", node, which=which)
+    # animCurveU* curves take a number for input, animCurveT* a time
+    unitless = cmds.nodeType(node)[len("animCurve")] == "U"
+    change = "floatChange" if unitless else "timeChange"
+    inputs = cmds.keyframe(node, query=True, **{change: True}) or []
+    if not inputs:
+        return
+    first, last = inputs[0], inputs[-1]
+    span = (last - first) or 1.0
+    times = set(inputs)
+    for step in range(41):
+        times.add(round(first - 1.5 * span + step * span * 4.0 / 40, 4))
+    for value in inputs:
+        times.add(value - 0.5)
+        times.add(value + 0.25)
+    for value in sorted(times):
+        if unitless:
+            record(calls, "keyframe", node, query=True, eval=True, float=(value, value))
+        else:
+            record(calls, "getAttr", node + ".output", time=value)
+            record(calls, "keyframe", node, query=True, eval=True, time=(value, value))
+    driven = cmds.listConnections(node + ".output", plugs=True, source=False) or []
+    for plug in driven[:1]:
+        for value in inputs:
+            if not unitless:
+                record(calls, "getAttr", plug, time=value + 0.5)
+
+
 def transform_calls(calls, node):
     """Where the node is, in its parent and in the world."""
     if cmds.objectType(node, isAType="transform"):
@@ -371,6 +545,89 @@ def transform_calls(calls, node):
             record(calls, "getAttr", node + "." + plug)
     if cmds.objectType(node, isAType="shape") or cmds.listRelatives(node, shapes=True):
         record(calls, "exactWorldBoundingBox", node)
+        record(calls, "exactWorldBoundingBox", node, calculateExactly=True)
+        record(calls, "exactWorldBoundingBox", node, ignoreInvisible=True)
+    if cmds.objectType(node, isAType="transform"):
+        record(calls, "xform", node, query=True, boundingBox=True)
+        record(calls, "xform", node, query=True, worldSpace=True, boundingBox=True)
+    geometry_calls(calls, node)
+
+
+# The first and last points of each kind of shape, by component name
+POINTS = {
+    "mesh": ("vtx[0]", "vtx[%d]", "vertex"),
+    "nurbsCurve": ("cv[0]", "cv[%d]", None),
+    "nurbsSurface": ("cv[0][0]", "cv[1][1]", None),
+    "lattice": ("pt[0][0][0]", "pt[1][1][1]", None),
+}
+POLY_EVALUATE = [
+    "vertex",
+    "edge",
+    "face",
+    "uvcoord",
+    "triangle",
+    "shell",
+    "boundingBox",
+    "boundingBox2d",
+    "area",
+    "worldArea",
+    "uvShell",
+]
+CONVERSIONS_ASKED = [
+    ("f[0]", {"toVertex": True}),
+    ("f[0]", {"toEdge": True}),
+    ("f[0]", {"toUV": True}),
+    ("f[0]", {"toVertexFace": True}),
+    ("vtx[0]", {"toFace": True}),
+    ("vtx[0]", {"toEdge": True}),
+    ("e[0]", {"toVertex": True}),
+    ("e[0]", {"toFace": True}),
+    ("f[0:1]", {"toEdge": True, "internal": True}),
+    ("f[0:1]", {"toEdge": True, "border": True}),
+    ("f[0:1]", {"toVertex": True, "internal": True}),
+    ("vtx[0:1]", {"toEdge": True, "internal": True}),
+    ("map[0]", {"toVertex": True}),
+]
+
+
+def geometry_calls(calls, node):
+    """The points and topology of a shape."""
+    node_type = cmds.nodeType(node)
+    if node_type not in POINTS:
+        return
+    first, last, count_flag = POINTS[node_type]
+    if count_flag:
+        count = cmds.polyEvaluate(node, vertex=True)
+        last = last % max(int(count) - 1, 0) if isinstance(count, int) else first
+    elif "%d" in last:
+        spans = cmds.getAttr(node + ".spans") + cmds.getAttr(node + ".degree") - 1
+        last = last % spans
+    for component in (first, last):
+        for flags in ({}, {"world": True}, {"local": True}):
+            record(calls, "pointPosition", node + "." + component, **flags)
+    if node_type != "mesh":
+        return
+    for flag in POLY_EVALUATE:
+        record(calls, "polyEvaluate", node, **{flag: True})
+    record(calls, "polyEvaluate", node + ".f[0]", boundingBoxComponent2d=True)
+    record(calls, "polyEvaluate", node + ".f[0:1]", faceComponent=True)
+    record(calls, "polyEvaluate", node + ".vtx[0:2]", vertexComponent=True)
+    for component, flags in CONVERSIONS_ASKED:
+        record(calls, "polyListComponentConversion", node + "." + component, **flags)
+    record(calls, "polyColorSet", node, query=True, allColorSets=True)
+    record(calls, "polyColorSet", node, query=True, currentColorSet=True)
+    record(
+        calls,
+        "polyColorSet",
+        node,
+        query=True,
+        currentColorSet=True,
+        representation=True,
+    )
+    record(calls, "polyUVSet", node, query=True, allUVSets=True)
+    record(calls, "polyUVSet", node, query=True, currentUVSet=True)
+    record(calls, "polyUVSet", node, query=True, allUVSetsIndices=True)
+    record(calls, "polyEvaluate", node, uvcoord=True, uvSetName="map1")
 
 
 def connection_calls(calls, nodes):
