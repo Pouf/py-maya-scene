@@ -20,6 +20,11 @@ def leaf_name(attribute: str) -> str:
     return _INDEX.sub("", attribute).split(".")[-1]
 
 
+def root_name(attribute: str) -> str:
+    """The first attribute of a path, without its index (`uvst[0].uvsn` > `uvst`)."""
+    return attribute.partition("[")[0].partition(".")[0]
+
+
 def parse_path(name: str) -> list[Component]:
     """`uvst[0].uvsp[0:9]` > `[("uvst", (0, 0)), ("uvsp", (0, 9))]`."""
     components: list[Component] = []

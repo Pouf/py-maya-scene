@@ -8,6 +8,7 @@ import json
 from functools import lru_cache
 from typing import NamedTuple
 
+from ..data.affects import AFFECTS, AFFECTS_CHANGES
 from ..data.type_details import (
     ATTRIBUTE_DETAILS,
     ATTRIBUTE_DETAILS_CHANGES,
@@ -82,6 +83,24 @@ def attribute_order(node_type: str, version: str = "") -> tuple[str, ...]:
             text = ATTRIBUTE_ORDER.get(current, "")
         names += text.split()
     return tuple(names)
+
+
+@lru_cache(maxsize=None)
+def affected_by(node_type: str, version: str = "") -> dict[str, frozenset[str]] | None:
+    """Short name > short names of the attributes that affect it, for the
+    common node types `scripts/mayapy/dump_affects.py` measures, None for
+    the others."""
+    changes = _changes(AFFECTS_CHANGES, version)
+    text = changes.get(node_type)
+    if text is None:
+        text = AFFECTS.get(node_type)
+    if text is None:
+        return None
+    found = {}
+    for part in text.split(";"):
+        attribute, _, by = part.partition(":")
+        found[attribute] = frozenset(by.split())
+    return found
 
 
 @lru_cache(maxsize=None)

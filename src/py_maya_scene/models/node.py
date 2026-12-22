@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..attribute_paths import parse_path, path_name
+from ..attribute_paths import parse_path, path_name, root_name
 from ..dag_paths import below
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import added_attribute_specs, attribute_specs
@@ -32,6 +32,8 @@ class Node:
         self._added_name_cache: dict[str, str] = {}
         self._paths_cache: dict[str, list[tuple[AttributeRecord, list[Component]]]]
         self._paths_cache = {}
+        # The sparse lists of records by record, None for a record of none
+        self._sparse_cache: dict[int, list[list[tuple[int, float]]] | None] = {}
         self._paths_read = False
 
     @property
@@ -248,6 +250,7 @@ class Node:
     def _forget_records(self) -> None:
         """Read the records again after one was added."""
         self._paths_cache = {}
+        self._sparse_cache = {}
         self._paths_read = False
 
     def _forget_attributes(self) -> None:
@@ -291,7 +294,20 @@ class Node:
         records. Attributes of node types the schema misses go by their
         stored name only.
         """
-        return Attribute(self, short_attribute_name(self.type, name, self._added_names))
+        short = short_attribute_name(self.type, name, self._added_names)
+        head = root_name(short)
+        if head not in self._specs() and "aal" in self._added_names.values():
+            # An alias a blend shape or a constraint gives one of its plugs
+            aliases = self.aliases()
+            if head in aliases:
+                return self.attr(aliases[head] + short[len(head) :])
+        return Attribute(self, short)
+
+    def aliases(self) -> dict[str, str]:
+        """The aliases of the node's plugs, `attributeAliasList`, alias then
+        attribute by long names."""
+        pairs = self._record.aliases()
+        return dict(zip(pairs[0::2], pairs[1::2]))
 
     def __repr__(self) -> str:
         return f"Node({self.path!r}, {self.type!r})"

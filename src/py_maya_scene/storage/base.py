@@ -23,6 +23,7 @@ from typing import (
     Union,
 )
 
+from ..binary import geometry as geo
 from ..binary.scene_chunks import (
     AddedAttribute,
     Attr,
@@ -93,8 +94,23 @@ class Plugin(NamedTuple):
     requires: str
 
 
+# What a shape stores of its own geometry
+Geometry = Union[geo.Mesh, geo.NurbsCurve, geo.NurbsSurface, geo.Lattice]
+
+
 class AttributeRecord(ABC):
     """A stored attribute value."""
+
+    def sparse(self) -> list[list[tuple[int, float]]]:
+        """The sparse lists of a record over a range of elements whose child
+        multi has no index, `wl[0:99].w`: for each element, index and number
+        of the child elements it holds, in the file's units."""
+        raise NotImplementedError(f"{self.name} holds no sparse lists")
+
+    def size(self) -> int | None:
+        """The size of a multi a record gives alone (`setAttr -s 3 ".tg"`),
+        None for a record of values."""
+        return None
 
     @property
     @abstractmethod
@@ -226,14 +242,85 @@ class NodeRecord(ABC):
         """Remove the `addAttr` records of attributes the file added."""
 
     @abstractmethod
+    def set_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        """Store a mesh whose UV and colour sets changed, once the attributes
+        of the sets hold their new names: the whole `MESH` chunk of a `.mb`,
+        the faces of a `.ma`, each set by its `uvst` or `clst` index."""
+
+    @abstractmethod
+    def copy_record(self, record: AttributeRecord, name: str) -> None:
+        """Add a copy of one of the node's records for attribute `name`."""
+
+    @abstractmethod
+    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+        """Add a record of a typed value: a `matrix` (16 numbers or an
+        `xform`, in centimetres and radians in both formats), an
+        `Int32Array` or a `componentList`."""
+
+    @abstractmethod
+    def rename_records(self, names: Collection[str], new: str) -> None:
+        """Give the records of the attribute named one of `names` the name
+        `new`, the indices and children after it kept."""
+
+    @abstractmethod
+    def aliases(self) -> list[str]:
+        """The node's `attributeAliasList`, alias then attribute in turn,
+        which files hold apart from values."""
+
+    @abstractmethod
+    def set_aliases(self, pairs: list[str]) -> None:
+        """Store the `attributeAliasList`, alias then attribute in turn."""
+
+    @abstractmethod
+    def drop_mesh(self) -> None:
+        """Remove the records a mesh's geometry is made of, its points,
+        edges, faces, UVs, tweaks and component data, the names of its sets
+        kept, as Maya leaves a shape a deformer computes."""
+
+    @abstractmethod
+    def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
+        """Add a record of sparse lists over a range of elements (`wl[0:99].w`),
+        per element the index and number of each element of its child multi."""
+
+    @abstractmethod
+    def add_size(self, name: str, count: int) -> None:
+        """Add a record of the size of a multi, `setAttr -s`, which Maya needs
+        to read the elements of some multis a node keeps."""
+
+    @abstractmethod
+    def set_geometry(self, geometry: Geometry) -> None:
+        """Store the geometry of a curve, a surface with no trim or a lattice
+        shape, `cc`, in place of the one it stores. Points in centimetres."""
+
+    @abstractmethod
+    def add_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        """Store the mesh of a mesh shape that stores none, after its other
+        records: a `MESH` chunk in a `.mb`, the geometry statements in a
+        `.ma`. The indices are those of its sets in `uvst` and `clst`."""
+
+    @abstractmethod
+    def copy_records(self, source: NodeRecord) -> None:
+        """Give the node a copy of every attribute record, added attributes
+        included, of another node of the same storage."""
+
+    @abstractmethod
+    def geometry(self) -> Geometry | None:
+        """The geometry the node stores of its own, a mesh, a curve, a
+        surface or a lattice, None for none. Points in centimetres."""
+
+    @abstractmethod
     def added_attr(self, long_name: str) -> Attr | None:
         """The `ATTR` of an attribute the file adds to the node, None when
         it adds none of that long name."""
 
     @abstractmethod
-    def replace_attribute(self, attr: Attr) -> None:
+    def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
         """Write `attr` in place of the `addAttr` record of the attribute of
-        its long name the file added."""
+        its long name, or of `old_long`, the file added."""
 
     @abstractmethod
     def remove_record(self, record: AttributeRecord) -> None: ...
@@ -330,7 +417,50 @@ class UnstoredNodeRecord(NodeRecord):
     def added_attr(self, long_name: str) -> Attr | None:
         return None
 
-    def replace_attribute(self, attr: Attr) -> None:
+    def geometry(self) -> Geometry | None:
+        return None
+
+    def copy_records(self, source: NodeRecord) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def set_geometry(self, geometry: Geometry) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def add_size(self, name: str, count: int) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def drop_mesh(self) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def aliases(self) -> list[str]:
+        return []
+
+    def rename_records(self, names: Collection[str], new: str) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def set_aliases(self, pairs: list[str]) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def set_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def add_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def copy_record(self, record: AttributeRecord, name: str) -> None:
+        raise NotImplementedError(f"the file does not name {self._name}")
+
+    def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
         raise NotImplementedError(f"the file does not name {self.name}")
 
     def remove_record(self, record: AttributeRecord) -> None:
@@ -615,6 +745,16 @@ class SceneStorage(ABC):
     def instance_anchors(self) -> list[NodeRecord | None]:
         """For each record of `instances()`, the node the file creates right
         before it, None for one before every node."""
+
+    @abstractmethod
+    def add_instance(self, child: str, parent: str, after: NodeRecord) -> None:
+        """Add a `parent -add` record right after the node `after` and the
+        instance records already after it."""
+
+    @abstractmethod
+    def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
+        """Put instance records after the last node the file creates, in
+        the order given."""
 
     @abstractmethod
     def metadata(self) -> str | None:

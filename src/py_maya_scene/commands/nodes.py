@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
-from ..attribute_paths import parse_path
+from ..attribute_paths import parse_path, root_name
 from ..dag_paths import below, last_name, parent_path
 from ..data.node_types import DEFAULT_NODES
 from ..resolvers.attribute_names import long_attribute_name, short_attribute_name
 from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year, type_chain
-from ..resolvers.type_details import plugin_attributes
+from ..resolvers.type_details import attribute_details, plugin_attributes
 from .flags import check_flags, strings
 from .names import parses
 
@@ -44,6 +44,7 @@ _LS_FLAGS = (
     "defaultNodes",
     "lockedNodes",
     "noIntermediate",
+    "intermediateObjects",
     "allPaths",
     "materials",
     "textures",
@@ -53,6 +54,9 @@ _LS_FLAGS = (
     "uuid",
     "recursive",
     "shortNames",
+    "visible",
+    "dependencyNodes",
+    "showNamespace",
     *_KINDS,
 )
 _UUID = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
@@ -97,7 +101,7 @@ def _hierarchy(roots: list[Named]) -> list[Named]:
 def _descendants(node: Node, path: str) -> list[Named]:
     """What is under the node, the deepest first, as `listRelatives
     -allDescendents` lists it. The nodes under a shape are left out, but for
-    the shape asked."""
+    the shape asked, and an instanced node comes once, by its first path."""
     found = []
     stack = _children(node, path)
     while stack:
@@ -106,7 +110,13 @@ def _descendants(node: Node, path: str) -> list[Named]:
         if not child._is_shape:
             stack += _children(child, child_path)
     found.reverse()
-    return found
+    seen = set()
+    listed = []
+    for child, child_path in found:
+        if id(child) not in seen:
+            seen.add(id(child))
+            listed.append((child, child_path))
+    return listed
 
 
 def _listed(wiring: Wiring | None, name: str, attribute: str) -> set[int]:
@@ -128,9 +138,17 @@ def ls(
     args: tuple[Any, ...],
     flags: dict[str, Any],
     wiring: Wiring | None = None,
+    ordered: bool = False,
 ) -> list[str]:
-    """`wiring` is needed for the `materials` and `textures` flags only."""
+    """`wiring` is needed for the `materials`, `textures` and `visible`
+    flags only. `ordered` keeps the order of the names given, as
+    `orderedSelection` does, where types otherwise list by name."""
     check_flags("ls", flags, _LS_FLAGS)
+    if flags.get("showType") and flags.get("showNamespace"):
+        raise RuntimeError(
+            "The -st/showType and -sns/showNamespace flags are mutually exclusive "
+            "and cannot be used together."
+        )
     patterns = strings(args)
     if any("." in pattern for pattern in patterns):
         return _ls_parts(names, patterns, flags)
@@ -160,7 +178,7 @@ def ls(
     for flag, node_type in _KINDS.items():
         if flags.get(flag):
             types.append(node_type)
-    if types and flags.get("dagObjects"):
+    if types and (flags.get("dagObjects") or ordered):
         found = [(n, p) for n, p in found if _of_types(n, types, "exactType" in flags)]
     elif types:
         # Type after type as asked, the nodes of each by name
@@ -180,6 +198,8 @@ def ls(
                 found.append((node, path))
     if flags.get("assemblies"):
         found = [(n, p) for n, p in found if n.is_dag and n.parent_name is None]
+        # In the world's order, which `reorder` and `parent` change
+        found.sort(key=lambda named: names.scene._attachment(named[0]))
     if flags.get("defaultNodes"):
         defaults = set(default_node_names(names.scene.version))
         found = [(n, p) for n, p in found if n.is_default and n.name in defaults]
@@ -196,6 +216,10 @@ def ls(
         found = []
     if flags.get("noIntermediate"):
         found = [(n, p) for n, p in found if not _intermediate(n)]
+    if flags.get("intermediateObjects"):
+        found = [(n, p) for n, p in found if not n.is_dag or _intermediate(n)]
+    if flags.get("visible"):
+        found = [(n, p) for n, p in found if _visible(names, wiring, n, p)]
     listed = []
     for node, path in found:
         if flags.get("uuid"):
@@ -207,7 +231,32 @@ def ls(
             listed.append(path if flags.get("long") else names.name(node, path))
         if flags.get("showType"):
             listed.append(node.type)
+        if flags.get("showNamespace"):
+            listed.append(node.name.rpartition(":")[0] or ":")
     return listed
+
+
+def _visible(names: Names, wiring: Wiring | None, node: Node, path: str) -> bool:
+    """Whether a node shows, by its `visibility` and that of each node above
+    it on its path. Display layers, overrides and templates hide nothing
+    from `ls -visible`, and nodes outside the DAG all show."""
+    if not node.is_dag:
+        return True
+    if "->" in path:
+        raise NotImplementedError(f"ls visible of {path}, a node under a shape")
+    assert wiring is not None
+    prefix = ""
+    for name in path.strip("|").split("|"):
+        prefix += f"|{name}"
+        above = names.scene._find(prefix)
+        assert above is not None  # a path of a node of the scene
+        if wiring.driver(above, "v", "visibility") is not None:
+            raise NotImplementedError(
+                f"ls visible of {path}, whose visibility is driven"
+            )
+        if not above.attr("visibility").value:
+            return False
+    return True
 
 
 def _with_uuid(names: Names, uuid: str) -> list[Named]:
@@ -235,7 +284,7 @@ def _ls_parts(names: Names, given: list[str], flags: dict[str, Any]) -> list[str
             raise NotImplementedError(f"ls of {text}")
         node, path = names.one(node_name)
         prefix = path if flags.get("long") else names.name(node, path)
-        part = rest.partition("[")[0].partition(".")[0]
+        part = root_name(rest)
         if not dot:
             entries = [prefix]
         elif has_attribute(node, part):
@@ -324,6 +373,46 @@ def has_attribute(node: Node, attribute: str) -> bool:
     return all(name in specs and name not in absent for name, _ in path)
 
 
+def check_plug(text: str) -> None:
+    """Refuse a plug whose attribute holds a `|` or a `:` or starts with a
+    digit, as Maya does."""
+    attribute = re.sub(r"\[[^\]]*\]", "", text.partition(".")[2])
+    if "|" in attribute or ":" in attribute or attribute[:1].isdigit():
+        raise TypeError(f"Object {text} is invalid")
+
+
+def unaliased(node: Node, attribute: str) -> str:
+    """`attribute` with the plug an alias of the node names in place of the
+    alias at its start."""
+    start = attribute.partition(".")[0].partition("[")[0]
+    target = node.aliases().get(start)
+    if target is None:
+        return attribute
+    return target + attribute[len(start) :]
+
+
+def per_instance(node: Node, name: str) -> bool:
+    """Whether a multi has an element per instance of the node, as
+    `worldMatrix`. `instObjGroups` and an effector's `handlePath` have
+    one too, with no flag for it."""
+    if name == "iog" or (name == "hp" and node.type == "ikEffector"):
+        return True
+    details = attribute_details(node.type, node.scene.version)
+    return name in details and details[name].per_instance
+
+
+def indexed(node: Node, attribute: str) -> bool:
+    """Whether each multi on the way to a plug the node has is given an
+    index. Maya finds no plug through a multi with none, but one that
+    takes the index of the instance."""
+    specs = node._specs()
+    short = short_attribute_name(node.type, attribute, node._added_names)
+    for name, index in parse_path(short)[:-1]:
+        if specs[name].multi and index is None and not per_instance(node, name):
+            return False
+    return True
+
+
 def having(names: Names, node_name: str, attribute: str) -> list[Named]:
     """The nodes `node_name` names that have the attribute."""
     found = []
@@ -378,12 +467,24 @@ def node_type(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any
     return node.type
 
 
-def lock_node(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> list[bool]:
-    check_flags("lockNode", flags, ("lock",))
+def lock_node(
+    names: Names,
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+    name_locked: Sequence[Node],
+) -> list[bool]:
+    """Whether nodes are locked, or with `lockName` whether their names are."""
+    check_flags("lockNode", flags, ("lock", "lockName", "lockUnpublished"))
     found = []
     for name in strings(args):
         for node, _ in names.pick(name):
-            found.append(node.locked)
+            if flags.get("lockUnpublished"):
+                # A lock of containers, which no command here sets
+                found.append(False)
+            elif flags.get("lockName"):
+                found.append(any(node is locked for locked in name_locked))
+            else:
+                found.append(node.locked)
     return found
 
 
@@ -403,7 +504,7 @@ _RELATIVES_FLAGS = (
 def is_member(plug: Plug) -> bool:
     """Whether a plug connected to the DAG members of a set makes its node a
     member, an object group of the node."""
-    first = plug.attribute.partition("[")[0].partition(".")[0]
+    first = root_name(plug.attribute)
     node = plug.node
     return short_attribute_name(node.type, first, node._added_names) == "iog"
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from functools import partial
-from typing import TYPE_CHECKING, List, Union
+from typing import TYPE_CHECKING, Collection, List, Sequence, Union
 
 from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import ReferenceEdits
@@ -32,6 +32,7 @@ _MEL_PLUG_NODE = re.compile(
 )
 # Attributes holding MEL: expression text, script node before and after scripts
 _MEL_ATTRIBUTES = {"expression": ("ixp",), "script": ("b", "a")}
+_DIGITS = "0123456789"
 
 # Per reference edit kind, the strings that name a node and those that name a
 # plug (kind 5 by side); the others are attribute names, flags or arguments
@@ -59,6 +60,72 @@ def check_name(name: object) -> None:
         raise ValueError(f"invalid node name: {name!r}")
 
 
+def _shape_name(old: str, new: str, shape: str) -> str | None:
+    """The name a shape takes when its transform is renamed, None when it
+    keeps its own. A shape the old name starts takes the new name, a shape
+    the old name without its trailing digits starts takes the new name's
+    digits after it. The shape's own trailing digits go
+    (`ballShape1` under `ball1` renamed `x2` becomes `xShape2`)."""
+    if shape.startswith(old):
+        return new + shape[len(old) :].rstrip(_DIGITS)
+    base = old.rstrip(_DIGITS)
+    if base == old or not shape.startswith(base):
+        return None
+    new_base = new.rstrip(_DIGITS)
+    return new_base + shape[len(base) :].rstrip(_DIGITS) + new[len(new_base) :]
+
+
+def taken_elsewhere(names: dict[str, list[Node]], name: str) -> bool:
+    """Whether a node outside the DAG or one of Maya's default nodes has a
+    name, which no DAG node can then take."""
+    if name in DEFAULT_NODES and name not in names:
+        return True
+    return any(not other.is_dag for other in names.get(name, ()))
+
+
+def numbered(name: str, taken: Callable[[str], bool]) -> str:
+    """`name`, or with the next number at its end for which `taken` is false."""
+    stem = name.rstrip(_DIGITS)
+    number = int(name[len(stem) :] or 0)
+    while taken(name):
+        number += 1
+        name = f"{stem}{number}"
+    return name
+
+
+def shape_names(
+    old: str,
+    new: str,
+    children: Sequence[str],
+    shapes: Collection[str],
+    refused: Callable[[str], bool],
+) -> dict[str, str]:
+    """The names the shapes under a transform take when it is renamed or
+    copied from `old` to `new`, by the names they have. `children` are
+    the names under the transform in order, `shapes` those of its shapes.
+    Maya renames them in turn, a name a child has then takes the next
+    free number (`ctlShape5` and `ctlShape9` under `ctl` renamed `arm`
+    become `armShape` and `armShape1`). `refused` tells the names another
+    node keeps them from."""
+    taken = set(children)
+
+    def held(name: str) -> bool:
+        return name in taken or refused(name)
+
+    found = {}
+    for name in children:
+        if name not in shapes:
+            continue
+        wanted = _shape_name(old, new, name)
+        if wanted is None or wanted == name:
+            continue
+        taken.discard(name)
+        wanted = numbered(wanted, held)
+        taken.add(wanted)
+        found[name] = wanted
+    return found
+
+
 def rename_node(
     scene: Scene,
     node: Node,
@@ -75,16 +142,16 @@ def rename_node(
     old_name = node.name
     plan = [(node, new_name)]
     if shapes and node.is_transform and new_name != old_name:
-        # Like `maya.cmds.rename`: direct shape children named after the
-        # transform get the new prefix (boxShape, boxShapeOrig, boxer)
-        plan += [
-            (child, new_name + child.name[len(old_name) :])
-            for child in scene._child_nodes(node)
-            if child.is_dag
-            and not child.is_transform
-            and child.name.startswith(old_name)
-            and child.path.rsplit("|", 1)[0] == node.path
-        ]
+        # Like `maya.cmds.rename`, the shape children named after the
+        # transform, instanced ones included
+        children = scene._child_nodes(node)
+        of_shapes = {c.name for c in children if c.is_dag and not c.is_transform}
+        refused = partial(taken_elsewhere, scene._names())
+        listed = [c.name for c in children]
+        named = shape_names(old_name, new_name, listed, of_shapes, refused)
+        for child in children:
+            if child.name in named and child.name in of_shapes:
+                plan.append((child, named[child.name]))
     for target, name in plan:
         check_name(name)
         if name != target.name:

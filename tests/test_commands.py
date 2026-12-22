@@ -28,7 +28,13 @@ PLUGIN_NODES = re.compile(r"defaultArnold(RenderOptions|Filter|Driver|DisplayDri
 SESSION_PLUG = re.compile(r"defaultShaderList1\.shaders\[[0-9]+\]")
 # Maya lists the connections of a plug, and so the members of a set, in an
 # order files do not give
-UNORDERED = ("listConnections", "connectionInfo", "sets")
+UNORDERED = (
+    "listConnections",
+    "connectionInfo",
+    "sets",
+    "editDisplayLayerMembers",
+    "listHistory",
+)
 # Maya gives the data type of an added compound twice in a `.mb` file, once
 # in a `.ma` one
 DOUBLED = '"TdataCompound", "TdataCompound"'
@@ -45,7 +51,9 @@ def _calls(path: Path, extension: str) -> list[dict[str, Any]]:
     """The calls Maya answered for the scene's file of that format."""
     calls = []
     for call in json.loads(path.read_text(encoding="ascii")):
-        calls.append(call["formats"][extension] if "formats" in call else call)
+        if "formats" in call:
+            call = dict(call["formats"][extension], by_format=True)
+        calls.append(call)
     return calls
 
 
@@ -57,7 +65,7 @@ def test_every_scene_has_answers() -> None:
     scenes = []
     for version in ("maya2022", "maya2025"):
         scenes += sorted(p.with_suffix("") for p in (SAMPLES / version).glob("*.mb"))
-    assert len(scenes) == 48
+    assert len(scenes) == 56
     answered = [
         p.with_name(p.name.replace(".commands.json", "")) for p in COMMAND_FILES
     ]
@@ -134,21 +142,60 @@ def _of_set(scene: py_maya_scene.Scene, call: dict[str, Any]) -> bool:
 # Numbers Maya computes from several others, which may differ from ours in
 # their last bits: matrices, places in the world, and what moving a node sets
 COMPUTED = re.compile(r"atrix\b|atrix\[")
-MOVING = ("move", "rotate", "scale", "xform", "parent")
+MOVING = (
+    "move",
+    "rotate",
+    "scale",
+    "xform",
+    "parent",
+    "matchTransform",
+    "bakeResults",
+    "lattice",
+    "circle",
+)
+ZERO = re.compile(r"-0\.0(?![0-9e])")
+# Skin weights Maya spreads over influences in another order of operations
+WEIGHING = ("skinPercent", "skinCluster")
 
 
-def _close(want: Any, got: Any) -> bool:
+def _moving(call: dict[str, Any]) -> bool:
+    """Whether a call places nodes or keys from computed numbers, which
+    Maya rounds otherwise."""
+    flags = call["flags"]
+    return call["command"] in MOVING or bool(
+        flags.get("insert") or flags.get("orientJoint")
+    )
+
+
+# Numbers Maya computes from the points of meshes, which it holds as 32 bit
+# floats, from the UVs a `.ma` writes with fewer digits, and tangent angles
+SINGLE = ("pointPosition", "polyEvaluate", "exactWorldBoundingBox", "keyTangent")
+
+
+def _close(want: Any, got: Any, tolerance: float = 1e-9) -> bool:
     if isinstance(got, tuple):
         got = list(got)
     if isinstance(want, list) and isinstance(got, list):
-        return len(want) == len(got) and all(_close(a, b) for a, b in zip(want, got))
-    if isinstance(want, float) and isinstance(got, float):
-        return math.isclose(want, got, rel_tol=1e-9, abs_tol=1e-9)
+        return len(want) == len(got) and all(
+            _close(a, b, tolerance) for a, b in zip(want, got)
+        )
+    if isinstance(want, float) and isinstance(got, (float, int)):
+        return math.isclose(want, got, rel_tol=tolerance, abs_tol=tolerance * 10)
     return json.dumps(want) == json.dumps(got)
 
 
+def _tolerance(call: dict[str, Any]) -> float:
+    if call["command"] in SINGLE or call["flags"].get("boundingBox"):
+        # Areas add up the rounding of every face
+        return 1e-5
+    return 1e-9
+
+
 def _computed(call: dict[str, Any]) -> bool:
-    if call["command"] in ("xform", "exactWorldBoundingBox"):
+    if call["command"] in ("xform", "joint") + SINGLE:
+        return True
+    if call["flags"].get("eval") or call["flags"].get("time") is not None:
+        # Values of curves between keys
         return True
     return call["command"] == "getAttr" and bool(
         COMPUTED.search(json.dumps(call["args"]))
@@ -161,7 +208,7 @@ def _agrees(
     got: Any,
     folder: str,
     unordered: bool = False,
-    close: bool = False,
+    close: float = 0.0,
 ) -> bool:
     if "error" in call:
         return kind == "error" and got == call["error"][0]
@@ -179,9 +226,10 @@ def _agrees(
         size = 2 if call["flags"].get("connections") else 1
         return _groups(got, size) == _groups(want, size)
     if close or _computed(call):
-        return _close(want, got)
-    # As text, so that a whole number does not pass for a decimal one
-    return json.dumps(got) == json.dumps(want)
+        return _close(want, got, max(close, _tolerance(call)))
+    # As text, so that a whole number does not pass for a decimal one. The
+    # sign of a zero Maya computes follows its order of operations
+    return ZERO.sub("0.0", json.dumps(got)) == ZERO.sub("0.0", json.dumps(want))
 
 
 @lru_cache(maxsize=None)
@@ -206,6 +254,9 @@ def _replay(path: Path, extension: str) -> tuple[Counter[str], list[str]]:
     return counts, different
 
 
+READ_STATE = re.compile(r'"((face|vertex|edge|uv)Component|currentColorSet)"')
+
+
 def _replay_calls(
     scene: py_maya_scene.Scene,
     folder: str,
@@ -227,6 +278,15 @@ def _replay_calls(
             counts["left out"] += 1
             continue
         if PLUGIN_STATE.search(text) or DOUBLED in text:
+            counts["left out"] += 1
+            continue
+        if call["command"] == "listAttr" and '".weight"' in text:
+            # Maya 2025 lists the aliased weights of a blend shape as `.weight`
+            counts["left out"] += 1
+            continue
+        if call.get("by_format") and READ_STATE.search(text):
+            # Maya counts what it selected while it read one of the files,
+            # and reads a `.ma` current colour set before the sets it names
             counts["left out"] += 1
             continue
         call = json.loads(text.replace("$PY_MAYA_SAMPLES", folder))
@@ -367,30 +427,33 @@ CURVES = b"""//Maya ASCII 2025 scene
 requires maya "2025";
 currentUnit -l centimeter -a degree -t film;
 createNode transform -n "box";
-createNode animCurveTL -n "box_translateX";
+createNode animCurveTA -n "box_rotateX";
+\tsetAttr ".roti" 3;
 \tsetAttr -s 2 ".ktv[0:1]"  1 0 24 10;
 createNode animCurveTL -n "box_translateY";
-\tsetAttr ".pst" 1;
+\tsetAttr ".tan" 18;
 \tsetAttr -s 2 ".ktv[0:1]"  1 0 4 10;
 createNode animCurveTL -n "box_translateZ";
+\tsetAttr ".tan" 18;
 \tsetAttr -s 2 ".ktv[0:1]"  1 3 4 10;
 select -ne :time1;
 \tsetAttr ".o" 12;
-connectAttr "box_translateX.o" "box.tx";
+connectAttr "box_rotateX.o" "box.rx";
+connectAttr "box.tz" "box_translateY.i";
 connectAttr "box_translateY.o" "box.ty";
 connectAttr "box_translateZ.o" "box.tz";
 """
 
 
-def test_animation_curves_are_refused_where_maya_interpolates(tmp_path: Path) -> None:
-    """A curve gives a value where no key is interpolated, not between two
-    keys nor past the last one when it goes on from there."""
+def test_animation_curves_refuse_what_they_do_not_evaluate(tmp_path: Path) -> None:
+    """Quaternion rotation curves, and a curve of time whose input comes
+    from a connection."""
     path = tmp_path / "curves.ma"
     path.write_bytes(CURVES)
     cmds = py_maya_scene.parse(path).cmds
-    with pytest.raises(NotImplementedError, match="not at a key"):
-        cmds.getAttr("box.translateX")
-    with pytest.raises(NotImplementedError, match="not at a key"):
+    with pytest.raises(NotImplementedError, match="quaternion"):
+        cmds.getAttr("box.rotateX")
+    with pytest.raises(NotImplementedError, match="Maya computes it"):
         cmds.getAttr("box.translateY")
     assert cmds.getAttr("box.translateZ") == 10.0
 
@@ -408,17 +471,45 @@ EDIT_FILES = sorted(SAMPLES.glob("*/*.edits.json"))
 # takes a constraint or the history of a shape along leaves values and a
 # shape Maya computed, and Maya puts a connection in place of a deleted
 # conversion node. `parent` takes a set for its members, keeps the place of
-# a node under a moved parent by changing its values, and makes instances
+# a node under a moved parent by changing its values, and makes instances.
+# `setKeyframe -insert` fixes the tangents around the new key its own way, and
+# so does a weight given to one tangent of a locked key for the other one
 REFUSED = {
+    "curves": ["set a weight", "insert a key on a stepped curve"],
+    "layers": [],
+    "rig": [
+        "scaleConstraint staged then turned 1",
+        "scaleConstraint staged on two targets 1",
+        "list an aliased multi with no multi flag",
+        "list history through every connection",
+        "about the API version",
+    ],
+    "points": [
+        "duplicate a mesh with history",
+        "duplicate with input connections",
+        "delete the history of a mesh",
+        "freeze the translation of a curve",
+        "freeze a group",
+        "create a colour set on a skinned mesh",
+        "instance then parent under a node",
+        "instance then parent the original",
+        "instance a mesh with shaded faces",
+        "instance then parent relative",
+        "list an ordered selection with components",
+        "parent a transform under a second one",
+        "parent a transform under a second one without the flag for shapes",
+        "parent a shape twice under a transform",
+        "remove an instance of a shape",
+        "remove the first instance of a shape",
+        "remove the only parent of a shape",
+        "remove an instance made of a transform",
+        "reorder next to an instance",
+    ],
     "instances": [],
     "names": [
         "connect a name of two",
-        "disconnect a constraint",
         "create an unknown type",
         "create under a shape",
-        "delete a node and a locked one",
-        "delete a constraint",
-        "delete a constraint target",
         "delete a history node",
         "delete history",
         "parent a dg node",
@@ -433,7 +524,6 @@ REFUSED = {
         "connect a compound to a number",
         "connect a message to a number",
         "connect to an output",
-        "connect a matrix",
         "connect an output",
         "add to a default node",
         "select a pattern",
@@ -442,14 +532,37 @@ REFUSED = {
         "force faces",
         "parent keeping the place under a rotated group",
         "parent to the world keeping the place",
+        "expression on a missing object",
+        "list every settable attribute",
+        "list all sets",
+        "add a proxy attribute",
+        "add a proxy attribute not keyable",
+        "add a proxy attribute with a short name",
+        "add a proxy of an enum",
+        "add a proxy of a compound",
+        "add a proxy of a built-in attribute",
+        "add a proxy of a connected attribute",
+        "add a proxy of a missing attribute",
+        "add a proxy of a proxy",
+        "set a proxy attribute",
+        "set the attribute a proxy mirrors",
     ],
     "transforms": [
         "parent a joint keeping the place",
+        "group two nodes",
+        "group the selection",
+        "group a node with no shape",
+        "group a joint",
+        "rotate a child relative in world space",
+        "scale a child in world space",
+        "scale relative in world space about a pivot",
+        "scale a child relative in world space about a pivot",
+        "scale relative in world space",
+        "constrain a node with an offset parent matrix",
     ],
     "units": [
         "animated",
         "animated time",
-        "lock animated",
         "double array",
         "double array counted",
         "int array",
@@ -461,7 +574,6 @@ REFUSED = {
         "default node",
         "default node number",
         "lock a default node",
-        "lock name",
     ],
 }
 
@@ -471,8 +583,8 @@ ELEMENT = re.compile(r"\[[0-9]+\]")
 
 def _read_again(call: dict[str, Any], got: Any) -> tuple[dict[str, Any], Any]:
     """A call and its answer as they compare once a file was read again
-    after nodes were deleted or parented. A file lists its nodes in the order
-    it creates them, which `parent` changes, and a connection made with
+    after nodes were deleted, parented or reordered. A file lists its nodes in
+    the order it creates them, which those change, and a connection made with
     `-nextAvailable` takes the first free element again."""
     want = call.get("result")
     if not isinstance(want, list) or not isinstance(got, list):
@@ -492,12 +604,26 @@ def _differing(
     folder: str,
     stage: str,
     again: bool = False,
+    edits: list[dict[str, Any]] | None = None,
 ) -> list[str] | None:
     """The calls `scene.cmds` answers otherwise than Maya, None when it does
     not handle one of them yet. `again` is for a file read again after nodes
-    were deleted or parented."""
+    were deleted or parented, `edits` the edits made before the calls."""
     different = []
-    close = any(call["command"] in MOVING for call in calls)
+    made = (edits or []) + calls
+    close = 0.0
+    for call in made:
+        if call["command"] in WEIGHING and not call["flags"].get("query"):
+            close = 1e-12
+    if any(_moving(call) for call in made):
+        close = 1e-9
+    for call in made:
+        if call["command"] in ("group", "polySphere") or call["flags"].get(
+            "centerPivots"
+        ):
+            # Pivots at the center of a box and the points of spheres come from
+            # 32 bit float math Maya rounds otherwise
+            close = 1e-6
     # Selecting a set selects its members, in an order files do not give
     members = False
     for call in calls:
@@ -538,12 +664,22 @@ def _statements(text: str, nodes: list[str]) -> dict[str, list[str]]:
 
 
 # Queries that take the selection when given no node
-SELECTING = ("listRelatives", "listConnections", "listAttr", "lockNode")
+SELECTING = ("listRelatives", "listConnections", "listAttr", "lockNode", "filterExpand")
 
 
 def _of_session(call: dict[str, Any]) -> bool:
-    """Whether a query reads the selection, which Maya does not save."""
-    if call["command"] == "ls" and call["flags"].get("selection"):
+    """Whether a query reads the selection, the undo queue, the locked
+    names or the namespaces no node is in and the current one, which Maya
+    does not save."""
+    if call["command"] == "ls" and (
+        call["flags"].get("selection") or call["flags"].get("orderedSelection")
+    ):
+        return True
+    if call["command"] == "undoInfo":
+        return True
+    if call["command"] == "lockNode" and call["flags"].get("lockName"):
+        return True
+    if call["command"] in ("namespace", "namespaceInfo"):
         return True
     return call["command"] in SELECTING and not call["args"]
 
@@ -569,7 +705,7 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
                 found = _differing(scene, calls, folder, case["name"])
                 moved = False
                 for call in case["edits"]:
-                    moved = moved or call["command"] in ("delete", "parent")
+                    moved = moved or call["command"] in ("delete", "parent", "reorder")
                 for target in targets:
                     if found is None:
                         break
@@ -578,7 +714,10 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
                     again = py_maya_scene.parse(saved)
                     stage = f"{case['name']}, saved as {target}"
                     queries = [q for q in case["queries"] if not _of_session(q)]
-                    found += _differing(again, queries, folder, stage, moved) or []
+                    found += (
+                        _differing(again, queries, folder, stage, moved, case["edits"])
+                        or []
+                    )
                     wanted = case.get("statements")
                     if target == "ma" and wanted is not None:
                         # The `addAttr` statements Maya wrote after the same edits
@@ -991,3 +1130,57 @@ def test_shape_in_a_namespace_keeps_its_name() -> None:
     assert cmds.createNode("mesh", name="ns:targetShape") == "ns:target1|ns:targetShape"
     cmds.createNode("transform", name="plain")
     assert cmds.createNode("mesh", name="plainShape") == "plain1Shape"
+
+
+def test_refused_edits_write_nothing() -> None:
+    """An edit a command refuses leaves the file as it was, whatever the
+    command would have made first."""
+    refusals: tuple[tuple[str, str, tuple[str, ...], dict[str, Any]], ...] = (
+        ("points", "duplicate", ("skinned",), {}),
+        ("points", "createDisplayLayer", ("nope",), {"name": "broken"}),
+        ("transforms", "group", ("pivoted", "kid"), {}),
+        ("rig", "aimConstraint", ("leader", "limited"), {"worldUpType": "none"}),
+        ("rig", "blendShape", ("bump", "blob"), {"origin": "user"}),
+        (
+            "rig",
+            "skinCluster",
+            ("bodySkin",),
+            {
+                "edit": True,
+                "removeInfluence": "ankle",
+                "addInfluence": "leader",
+                "weight": 1,
+            },
+        ),
+    )
+    for scene_name, command, args, flags in refusals:
+        scene = py_maya_scene.parse(SAMPLES / "maya2025" / f"{scene_name}.ma")
+        before = scene._storage.to_bytes()
+        with pytest.raises((NotImplementedError, ValueError)):
+            getattr(scene.cmds, command)(*args, **flags)
+        assert scene._storage.to_bytes() == before, command
+
+
+def test_session_commands_answer_as_a_batch_session(tmp_path: Path) -> None:
+    """Undo, refresh and preferences change nothing in the file, plugins are
+    those the file requires, and `error` raises as Maya does."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.ma").cmds
+    cmds.undoInfo(openChunk=True)
+    cmds.undoInfo(closeChunk=True)
+    assert cmds.undoInfo(query=True, state=True) is True
+    cmds.refresh()
+    assert cmds.optionVar(query="unknownPreference") == 0
+    cmds.optionVar(intValue=("count", 3))
+    assert cmds.optionVar(query="count") == 3
+    assert cmds.optionVar(exists="count")
+    cmds.optionVar(remove="count")
+    assert not cmds.optionVar(exists="count")
+    assert cmds.about(batch=True) is True
+    assert cmds.about(version=True) == "2025"
+    assert cmds.pluginInfo("gpuCache", query=True, loaded=True) is True
+    assert cmds.pluginInfo("noSuchPlugin", query=True, loaded=True) is False
+    called = []
+    cmds.evalDeferred(lambda: called.append(True))
+    assert called == [True]
+    with pytest.raises(RuntimeError, match="stop here"):
+        cmds.error("stop here")

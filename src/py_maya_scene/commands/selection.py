@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Tuple
 
 from ..data.node_types import DEFAULT_NODES
-from .connections import sets
+from .connections import members_of
 from .flags import check_flags, strings
 from .nodes import _intermediate, is_a
 
@@ -37,6 +37,8 @@ class Selection:
     def __init__(self, scene: Scene) -> None:
         self.scene = scene
         self._entries: list[Selected] = []
+        # The path an instanced node was selected by, when not its first
+        self._paths: dict[int, str] = {}
 
     def entries(self) -> list[Selected]:
         """The entries of the nodes the scene still has. A deleted node
@@ -49,8 +51,12 @@ class Selection:
         """The selection as Maya's names."""
         found = []
         for node, rest in self.entries():
-            found.append(names.name(node) + rest)
+            found.append(names.name(node, self._path(node)) + rest)
         return found
+
+    def _path(self, node: Node) -> str | None:
+        path = self._paths.get(id(node))
+        return path if path in node.paths else None
 
     def text(self, names: Names, index: int) -> str | None:
         """One entry of the selection as Maya's name, None when nothing is
@@ -59,17 +65,23 @@ class Selection:
         if not entries:
             return None
         node, rest = entries[index]
-        return names.name(node) + rest
+        return names.name(node, self._path(node)) + rest
 
     def take(self, *nodes: Node) -> None:
         """Select only `nodes`, as `createNode` does with what it makes."""
         self._entries = [(node, "") for node in nodes]
+        self._paths = {}
+
+    def take_paths(self, *named: tuple[Node, str]) -> None:
+        """Select only instances, each node by one of its paths."""
+        self._entries = [(node, "") for node, _ in named]
+        self._paths = {id(node): path for node, path in named}
 
 
 def _members(names: Names, wiring: Wiring, node: Node) -> list[Selected]:
     """The members `select` takes a set for, components on their transform."""
     found = []
-    for member in sets(wiring, (names.name(node),), {"query": True}) or []:
+    for member in members_of(wiring, node):
         name, dot, rest = member.partition(".")
         found.append((names.one(name)[0], dot + rest))
     return found
@@ -99,6 +111,8 @@ def select(
 ) -> None:
     """`wiring` is read for the members of a set only."""
     check_flags("select", flags, _SELECT_FLAGS)
+    # Nodes are then selected by their first paths
+    selection._paths = {}
     if flags.get("clear"):
         selection._entries = []
         return

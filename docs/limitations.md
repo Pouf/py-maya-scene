@@ -120,12 +120,105 @@ on every fixture. Not everything Maya knows is in a file:
   and so does `select` of a set.
 - `getAttr` of the matrices of a transform and `xform` compute them as Maya
   does, up to the last bits of a number. A node placed by a connection Maya
-  computes, as a constraint, raises `NotImplementedError`, and so does
-  `xform -boundingBox` and `exactWorldBoundingBox`, which need the points
-  of shapes.
-- `listAttr -multi`, `-settable` and `-category`, `ls -visible` and
-  `lockNode -lockName` are not handled. Maya lists for `-multi` the
-  elements it made, which depends on what was asked before.
+  computes, as a constraint, raises `NotImplementedError`.
+- Animation curves are evaluated as Maya evaluates them, through a port
+  of AnimX. Quaternion rotation curves, a curve of time whose input comes
+  from a connection, as a time warp, and tangent types Maya no longer
+  makes raise `NotImplementedError`. `keyframe` and `keyTangent` take a
+  curve, a plug or a node one curve drives, `keyframe -eval` one time.
+- `setKeyframe` keys plugs, not every keyable plug of a node, and refuses
+  `-insert`, which fixes the tangents around the key Maya's way. `cutKey`
+  needs `-clear`, Maya keeps the keys in its clipboard otherwise.
+  `keyTangent` refuses weights, and angles on weighted curves, where Maya
+  changes the other tangent of a locked key its own way, and weighting a
+  curve that has fixed tangents. `keyframe -edit` refuses keys moved past
+  others. A `playbackOptions` value the file does not set raises, Maya then
+  answers from its preferences.
+- `listHistory` follows connections through what Maya says affects what
+  for common node types, measured with `cmds.affects`, and through any
+  connection of no message for the others. It refuses `-allConnections`,
+  and lists the nodes past the first in an order that may differ from
+  Maya's.
+- `duplicate` refuses shapes with history, whose geometry Maya computes,
+  `-inputConnections` of nodes that have some, `-upstreamNodes` and
+  instances. `delete -constructionHistory` refuses shapes with history.
+- Commands refuse the outputs of a constraint that drives one of its own
+  targets, where Maya gives what it computed last. `keyframe` and
+  `keyTangent` refuse a plug in animation layers. A range of times may
+  be a list as well as a tuple, which Maya refuses.
+- The joints of an IK handle keep the values the file stores. After an
+  edit that moves the handle or its joints, Maya solves them again and
+  the commands still answer the stored values. After an edit that moves
+  a constraint's target, Maya may list the constraint's connections in
+  another order.
+- A constraint that keeps its offset refuses a node with an offset
+  parent matrix.
+- `setAttr` refuses a plug a constraint drives, `delete` a node that
+  animation layers drive, `joint` a selection that is no joint.
+- `hide` and `showHidden` refuse a node whose visibility is animated,
+  `camera` a name Maya has to change, a constraint command a constraint
+  of its own type as the node to constrain. `keyframe -query` refuses a
+  node or compound several curves drive, whose order depends on the Maya
+  version. The default display layer does not list the holders Maya
+  keeps under a shape with curves on it.
+- `instance` refuses a transform with no child, `-leaf` and `-smartTransform`, a node that is an
+  instance or under a shape, a node whose children have components in a
+  set, and an instance after which Maya lists the paths of a child in
+  another order than the model. `reorder` refuses a node above an
+  instanced node.
+- `expression` refuses calls to functions other than `sin`, `cos`, `sqrt`,
+  `pow`, `floor`, `ceil`, `min`, `max`, `abs`, `clamp`, `mag`, `dot`,
+  `unit`, `linstep`, `smoothstep`, `deg_to_rad`, `rad_to_deg`, `atan2`,
+  `exp`, `log`, `sign`, `noise`, `rand` and `gauss`, MEL commands written
+  without backquotes, attributes of time, an `-object` the scene lacks,
+  `-edit`, `-alwaysEvaluate`, `-animated` and the other query flags.
+- `makeIdentity -apply` freezes the curves and surfaces right under a
+  transform. It refuses transforms with children, meshes, whose points it
+  does not write, and freezing part of the values while the others are
+  not at rest, which Maya moves into the pivots its own way. `curve`
+  makes open curves.
+- `namespace -relativeNames` is not handled, and the namespaces no node is
+  in and the current one last for the session, as in Maya.
+- The commands about Maya's session answer as a batch session that read
+  the file: `optionVar` starts with no preference, `pluginInfo` knows the
+  plugins the file requires, `undoInfo`, `refresh` and `dgdirty` change
+  nothing.
+- Rig queries read what the nodes store. Skin weights come from the
+  weight lists, constraint, IK and blend shape queries from connections,
+  edits and creation of rigs are not handled.
+- Points, boxes and topology come from what a shape stores. A shape whose
+  points Maya computes from its history, as a deformed or a `polyCube`
+  mesh, raises `NotImplementedError`, but counts, components and UVs of a
+  mesh whose history keeps the topology come from its original shape. The
+  boxes of cameras, lights, plugin shapes, `gpuCache` nodes and joints
+  raise it too, and so does `pointPosition` of lattice points and of
+  periodic surfaces. Numbers that come from mesh
+  points differ from Maya's after the seventh digit, Maya holds them as 32
+  bit floats.
+- A command checks what it refuses before it writes, so a refused edit
+  leaves the file as it was. `sets`, `ikHandle`, `spaceLocator`, `joint`,
+  the primitives and the deformers still make their nodes before they set
+  the values of flags, and a value Maya's limits refuse then leaves the new
+  nodes. `keyframe` and `setInfinity` change the curves before the one they
+  refuse.
+- `reorder` is refused when a node to re-place is an instance or has one
+  under it. `duplicate -name` to a name a node has, a constraint on a plug
+  that is locked or connected, and a deformer on an instanced shape are
+  refused. `delete -constructionHistory` is refused when a shape under the
+  nodes has history.
+- `listAttr -multi` of a whole node is not handled, Maya lists the
+  elements it made, which depends on what was asked before. It is handled
+  on a plug and with `-string`, with the elements the file sets or
+  connects. `listAttr` of a multi with aliases needs `-multi`.
+- `listAttr -settable` is handled with `-userDefined` or `-keyable`, where
+  it leaves nothing out. Alone, Maya leaves out a few of its own attributes
+  by a rule that was not found.
+- `listAttr -category` knows the categories the file's `addAttr` give, not
+  those Maya gives its own attributes.
+- `ls -visible` goes by the `visibility` of a node and of the nodes above
+  it, as Maya does. It refuses a node whose visibility is driven.
+- `about -apiVersion` is not handled, files do not tell the update of the
+  Maya that saved them.
 - `addAttr -query -exists` of an attribute of the node type is not handled.
 - The commands that need the scene evaluated are not handled.
 
@@ -146,8 +239,13 @@ not, with `NotImplementedError`:
   kind, an attribute of a plugin type whose dump is missing.
 - `setAttr` on a default node the file does not name yet (`lambert1` in a
   file that never changed it).
-- `lockNode` on a default node, since Maya does not save that lock, and its
-  `lockName` and `lockUnpublished` flags.
+- `lockNode` on a default node, since Maya does not save that lock.
+  `lockName` locks the name until the scene is closed, as in Maya, which
+  does not save it.
+- `parent -addObject` of a node of the world, of a node that is an
+  instance already, of a node with components in a set, or where Maya
+  would list the new path before the others. `parent -removeObject` is
+  not handled.
 - A number that does not fit its kind (40000 for a `short`) raises
   `RuntimeError`. Maya wraps it around.
 - `connectAttr` from a compound to one number and from a message to a
@@ -172,8 +270,10 @@ not, with `NotImplementedError`:
   leave values and a shape Maya computed, of a reference node, of an instanced node, of a node a reference edit names, and its
   flags (`constructionHistory`, `channels`...).
 - `parent` of a node outside the DAG, which Maya takes for the members of
-  a set, of an instanced node or of a node above one, after which Maya
-  lists the instance by another path, of a node under a shape or under a
+  a set, of an instanced node, of a node above an instanced node whose
+  other parent stays, and a move after which Maya, which lists the paths
+  of an instanced node in the order of the DAG, lists them in another
+  order than the model. Also of a node under a shape or under a
   shape, of a shape under its own transform, after which Maya moves the
   transform under another node given, and with `addObject`. Without
   `relative` under parents that move it, a joint, a node with pivots or a
@@ -184,10 +284,10 @@ not, with `NotImplementedError`:
   of an instanced node, which Maya selects by its path.
 - `sets` of components and plugs, `sets -renderable` of members, and a set
   made with no name. A plugin shape given to a shading group.
-- `rotate` and `scale` of a node whose parents turn or scale it, but a
-  relative `rotate`. `move -objectSpace` of a node that turns or scales,
-  `xform -worldSpace -scale`, and `xform` edits of pivots, shear and the
-  bounding box. `xform -query` of a set or a pattern, which Maya takes the
+- `rotate -relative -worldSpace`, `scale -worldSpace`, `xform
+  -worldSpace -scale`, relative world `xform` edits of the rotation, scale
+  and shear. `group` of nodes that do not inherit their parent's transform,
+  which Maya moves, and of joints. `xform -query` of a set or a pattern, which Maya takes the
   members of, and of a node whose world matrix has no scale on an axis.
 - `addAttr -query` of a path below an attribute of the node type, which
   Maya answers for some and raises for others, and `addAttr` of a `byte`
@@ -207,6 +307,46 @@ not, with `NotImplementedError`:
 was passed until the file is read again, the plug is not stored.
 - `connectAttr` of a number to a compound of numbers in another unit,
   which Maya connects through a conversion node.
+- `xform`, `move`, `rotate` and `scale` of channels a constraint drives,
+  which Maya sets until the constraint computes again.
+- `aimConstraint` with `worldUpType` none. Constraints on joints or driving
+  a node with a rotate axis.
+  `getAttr` of what a scale constraint with several targets and an offset
+  gives, Maya then keeps an offset per target the node does not show.
+- `skinPercent` that leaves weight to influences that have none, or past
+  locked weights on several influences, pruning or normalizing with locked
+  influences, and with weights normalized after the edit. `addInfluence`
+  of a joint whose parent is no member of the bind pose, or with a weight.
+- After a deformer goes in front of a chain, `listHistory` and
+  `listConnections` give the same nodes as Maya in another order. Maya keeps
+  an order of connections per node, a file one list of them all.
+- Primitives facing an axis that is not a world axis, cubes of several
+  subdivisions, `createUVs` layouts but those listed, and creator nodes
+  with something connected into them. Sphere points and circle control
+  points differ from Maya's by its own rounding, under 1e-6.
+- `setKeyframe -insert` on weighted or stepped curves. `lattice` on several
+  objects or with `objectCentered` and a scale or rotation. `polyColorPerVertex`
+  on meshes with holes, sets that are not RGBA, corners that share colours,
+  and queries of several vertices or of a vertex whose corners differ.
+  `joint -orientJoint` but `xyz` with y or z up or down, on joints with
+  several children, scales or rotate axes. `copySkinWeights` that mirrors
+  or between meshes whose points differ.
+- Deformers made on a mesh whose history is other than a chain of skin
+  clusters, blend shapes, clusters, delta mushes and lattices, binds to joints with
+  several child joints, bind methods but the closest distance, blend shape
+  in-between targets, colour and UV set edits of sets that hold data a
+  copy or a delete would rewrite, `undo`, `renameAttr` of an attribute the
+  file does not add, `listSets -allSets`
+  and `-type` 2, and `filePathEditor`. `listHistory` through animation
+  layers, which Maya walks with rules of its own for each flag. Layer blend
+  nodes other than the additive ones of numbers, and override layers.
+  `bakeResults` of plugs a curve or a layer drives, with no range, that
+  leaves out repeated samples, or turning past a half turn between
+  samples. An IK handle leaves its start
+  joint's rotation as it is, where Maya's solver leaves a rounding of
+  about 1e-14 degrees.
+- `loadPlugin` marks a plugin loaded for `pluginInfo` without looking for
+  it, and its node types come from `add_node_types`.
 
 Some node types refuse connections by rules of their own, as Alembic's
 cache node refuses its own `nodeState`. `connectAttr` makes those
@@ -227,6 +367,10 @@ connections.
   and file paths. Other `.mb` strings are UTF-8 and take any character.
 
 ## Renaming
+
+- A file that adds an extra parent before the node's own one in the order
+  of the DAG gives the node's paths in the wrong order. Maya lists them in
+  the order of the DAG, the model the stored parent first.
 
 - Reference nodes and default nodes cannot be renamed.
 - Node names inside the MEL of expressions and script nodes are only

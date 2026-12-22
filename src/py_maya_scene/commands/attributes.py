@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
+from ..binary import geometry as geo
+from ..binary.scene_chunks import Xform
 from ..models.attribute import _overlap
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
@@ -14,10 +16,21 @@ from ..resolvers.type_details import (
     attribute_details,
     attribute_order,
 )
-from ..units import CONVERSION_TICKS, TICKS_PER_SECOND
+from ..units import CONVERSION_TICKS, TICKS_PER_SECOND, frames_per_second
 from .connections import CONVERSIONS, Plug, instanced, plug_at
+from .curves import Curve
 from .flags import check_flags, strings
-from .nodes import absent_attributes, has_attribute, having, is_a, long_name, owner
+from .nodes import (
+    absent_attributes,
+    check_plug,
+    has_attribute,
+    having,
+    is_a,
+    long_name,
+    owner,
+    unaliased,
+)
+from .primitives import created
 
 if TYPE_CHECKING:
     from ..models.attribute import Attribute
@@ -54,7 +67,17 @@ Seen = frozenset
 def _plug(names: Names, text: str) -> Attribute:
     """The attribute a command names as `node.attribute`."""
     node_name, _, attribute = text.partition(".")
+    check_plug(text)
     node, path = owner(names, node_name, attribute)
+    if attribute and not has_attribute(node, attribute):
+        attribute = unaliased(node, attribute)
+    if attribute and node.is_transform and not has_attribute(node, attribute):
+        # Maya takes the attribute of the one shape that has it
+        shapes = [
+            c for c in node.children if c._is_shape and has_attribute(c, attribute)
+        ]
+        if len(shapes) == 1:
+            node, path = shapes[0], f"{path}|{shapes[0].name}"
     if not attribute or not has_attribute(node, attribute):
         raise ValueError(f"No object matches name: {text}")
     short = short_attribute_name(node.type, attribute, node._added_names)
@@ -115,28 +138,32 @@ def _conversion_numbers(wiring: Wiring, output: Attribute, seen: Seen) -> list[f
 
 
 def _curve_output(attribute: Attribute) -> bool:
-    """Whether the plug is the output of an animation curve over time."""
-    return attribute.node.type.startswith("animCurveT") and attribute.name == "o"
+    """Whether the plug is the output of an animation curve."""
+    return attribute.node.type.startswith("animCurve") and attribute.name == "o"
 
 
 def _curve_value(wiring: Wiring, output: Attribute) -> Any:
-    """The output of an animation curve at the time the file was saved at,
-    where no key is interpolated. That is at a key, and before the first
-    key or after the last one when the curve stays constant there."""
+    """The output of an animation curve, at the time `getAttr -time` asks,
+    else at the time the file was saved at, or for a curve of no time at
+    the value its input gets."""
     node = output.node
-    time = wiring.names.one("time1")[0].attr("o")
-    if _drivers(wiring, node.attr("i")) or not time._exact_records():
-        raise NotImplementedError(f"{output} is not stored, Maya computes it")
-    now = time.value
-    keys = node.attr("ktv").value
-    for key_time, value in keys:
-        if key_time == now:
-            return value
-    if keys and now < keys[0][0] and node.attr("pre").value == 0:
-        return keys[0][1]
-    if keys and now > keys[-1][0] and node.attr("pst").value == 0:
-        return keys[-1][1]
-    raise NotImplementedError(f"{output} is not at a key, Maya computes it")
+    curve = Curve(node)
+    given = node.attr("i")
+    if curve.timed:
+        if _drivers(wiring, given):
+            raise NotImplementedError(f"{output} is not stored, Maya computes it")
+        frames = wiring.time
+        if frames is None:
+            time = wiring.names.one("time1")[0].attr("o")
+            if not time._exact_records():
+                raise NotImplementedError(f"{output} is not stored, Maya computes it")
+            frames = time.value
+        number = frames / frames_per_second(node.scene.units.time)
+    else:
+        number = float(_resolved(wiring, given, frozenset()))
+    spec = output.spec
+    kind = spec.kind if spec is not None and spec.kind in NUMBER_KINDS else None
+    return output._convert(curve.value(number), kind, True)
 
 
 def _held(wiring: Wiring, attribute: Attribute) -> Any:
@@ -146,6 +173,27 @@ def _held(wiring: Wiring, attribute: Attribute) -> Any:
     node = attribute.node
     if _curve_output(attribute):
         return _curve_value(wiring, attribute)
+    if node.type.startswith("animBlendNode") or node.type == "animLayer":
+        from .layers import computes as blended
+        from .layers import output as blend
+
+        if blended(attribute):
+            return blend(wiring, attribute)
+    if (
+        node.type == "nurbsCurve"
+        and spec is not None
+        and spec.short_name in _CURVE_SHAPE
+    ):
+        curve = _curve_of(wiring, node)
+        if curve is not None:
+            return getattr(curve, _CURVE_SHAPE[spec.short_name])
+    if spec is not None and spec.short_name == "jt" and node.type == "joint":
+        # The axes a joint turns about, from one switch per axis
+        free = []
+        for axis in "xyz":
+            if _resolved(wiring, node.attr(f"jt{axis}"), frozenset()):
+                free.append(axis)
+        return "".join(free)
     if spec is not None and _KEPT_IDS.get(node.type) == spec.short_name:
         index = attribute._path[-1][1]
         stored = node.attr(spec.short_name)._element_indices()
@@ -215,6 +263,24 @@ def _given(wiring: Wiring, attribute: Attribute, driver: Attribute, seen: Seen) 
     spec = attribute.spec
     other = driver.spec
     told = _converts(driver) or _curve_output(driver)
+    if other is not None and other.short_name in _MATRICES and driver.node.is_dag:
+        from .transforms import plug_matrix
+
+        return plug_matrix(wiring, driver)
+    if driver.node.type.startswith("animBlendNode") or driver.node.type == "animLayer":
+        # Files hold the outputs of layers and their blend nodes, Maya
+        # computes them
+        from .layers import computes as blended
+        from .layers import output as blend
+
+        if blended(driver):
+            return blend(wiring, driver)
+    if driver.node.type.endswith("Constraint"):
+        # Constraints place transforms through the transforms module
+        from .constraints import computes, output
+
+        if computes(driver):
+            return output(wiring, driver)
     if other is None or not (other.storable or told):
         raise NotImplementedError(f"{driver} drives {attribute}, Maya computes it")
     if spec is not None and spec.kind == other.kind and not _converts(driver):
@@ -253,6 +319,35 @@ def _given(wiring: Wiring, attribute: Attribute, driver: Attribute, seen: Seen) 
     return tuple(zeros)
 
 
+# Short names of the plugs the limits of a transform bound
+_LIMITED = frozenset(a + b for a in "trs" for b in ("", "x", "y", "z"))
+
+
+def within_limits(attribute: Attribute, value: Any) -> Any:
+    """The numbers of a translate, rotate or scale plug of a transform,
+    brought within its limits that are on. Maya bounds what the plug is
+    given and what drives it."""
+    node = attribute.node
+    spec = attribute.spec
+    if spec is None or spec.short_name not in _LIMITED or not node.is_transform:
+        return value
+    several = isinstance(value, (list, tuple))
+    if bool(spec.children) != several:
+        return value
+    kept = []
+    for short, number in zip(
+        spec.children or (spec.short_name,), value if several else [value]
+    ):
+        if node.attr(f"m{short}e").value:
+            number = max(number, node.attr(f"m{short}l").value)
+        if node.attr(f"x{short}e").value:
+            number = min(number, node.attr(f"x{short}l").value)
+        kept.append(number)
+    if several:
+        return type(value)(kept)
+    return kept[0]
+
+
 def _resolved(wiring: Wiring, attribute: Attribute, seen: Seen) -> Any:
     """The value of a plug as `Attribute.value` gives it, read from the plug
     that drives it when a connection does."""
@@ -262,7 +357,7 @@ def _resolved(wiring: Wiring, attribute: Attribute, seen: Seen) -> Any:
     for driven, source in _drivers(wiring, attribute):
         driver = source.node.attr(instanced(source))
         if driven._path == path:
-            return _given(wiring, attribute, driver, seen)
+            return within_limits(attribute, _given(wiring, attribute, driver, seen))
         if len(driven._path) < len(path) and _converts(driver):
             # A child of a compound a conversion node drives
             children = driven.spec.children if driven.spec is not None else ()
@@ -270,10 +365,11 @@ def _resolved(wiring: Wiring, attribute: Attribute, seen: Seen) -> Any:
             direct = len(path) == len(driven._path) + 1 and index is None
             if not direct or name not in children:
                 raise NotImplementedError(f"{attribute} is under a connected attribute")
-            return _given(wiring, driven, driver, seen)[children.index(name)]
+            given = _given(wiring, driven, driver, seen)[children.index(name)]
+            return within_limits(attribute, given)
         if len(driven._path) < len(path):
             child = _matching_child(driven, attribute, driver)
-            return _given(wiring, attribute, child, seen)
+            return within_limits(attribute, _given(wiring, attribute, child, seen))
         if len(driven._path) == len(path):
             raise NotImplementedError(f"{attribute} has connected elements")
         below = True
@@ -465,6 +561,10 @@ def _shown(wiring: Wiring, attribute: Attribute, seen: Seen) -> Any:
     if value is None and spec is not None and spec.short_name == "gcl":
         # The components of an object group, none until a set takes some
         return []
+    if isinstance(value, Xform):
+        from .transforms import xform_matrix
+
+        return xform_matrix(value)
     # The numbers of a compound come as one tuple in a list
     if isinstance(value, tuple):
         return [value]
@@ -549,6 +649,7 @@ def _locked_around(attribute: Attribute) -> bool:
 
 
 _GET_FLAGS = (
+    "time",
     "lock",
     "keyable",
     "channelBox",
@@ -557,6 +658,7 @@ _GET_FLAGS = (
     "asString",
     "multiIndices",
     "size",
+    "silent",
 )
 
 
@@ -569,6 +671,15 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
         raise NotImplementedError(f"getAttr of {name}, which several plugs have")
     attribute = _plug(wiring.names, name)
     spec = attribute.spec
+    if flags.get("time") is not None:
+        # The value at that time, plugs no curve drives keep theirs
+        wiring.time = float(flags["time"])
+        try:
+            return get_attr(
+                wiring, args, {k: v for k, v in flags.items() if k != "time"}
+            )
+        finally:
+            wiring.time = None
     if flags.get("lock"):
         return attribute.locked
     if flags.get("keyable"):
@@ -580,6 +691,9 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
     if flags.get("type"):
         return _type_name(attribute)
     if flags.get("size"):
+        held = _held_size(wiring, attribute)
+        if held is not None:
+            return held
         return len(_indices(wiring, attribute)) if attribute._is_array() else 1
     if flags.get("multiIndices"):
         return (_indices(wiring, attribute) or None) if attribute._is_array() else None
@@ -592,6 +706,59 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
             raise NotImplementedError("getAttr asString but on a named enum value")
         return _enum_fields(names)[value]
     return _shown(wiring, attribute, frozenset())
+
+
+# The colours and the UVs of a set of a mesh, by short names
+_SET_LISTS = ([("clst", True), ("clsp", False)], [("uvst", True), ("uvsp", False)])
+
+
+# What a curve shape tells of its curve, by short name
+_CURVE_SHAPE = {"d": "degree", "s": "spans", "f": "form"}
+
+
+def _curve_of(wiring: Wiring, node: Node) -> geo.NurbsCurve | None:
+    """The curve a curve shape stores, or its creator node makes."""
+    source = wiring.driver(node, "cr", "create")
+    if source is not None:
+        creator = source.node
+        if any(d.node is creator for _, _, d in wiring.entries(creator)):
+            return None
+        made = created(creator)
+        return made if isinstance(made, geo.NurbsCurve) else None
+    found = node._record.geometry()
+    return found if isinstance(found, geo.NurbsCurve) else None
+
+
+def _held_size(wiring: Wiring, attribute: Attribute) -> int | None:
+    """How many colours or UVs a set of a mesh with no history holds, which
+    a `.mb` keeps in the mesh's own record, None for another plug."""
+    node = attribute.node
+    path = attribute._path
+    held = [(name, index is not None) for name, index in path]
+    if (
+        node.type != "mesh"
+        or held not in _SET_LISTS
+        or _drivers(wiring, node.attr("i"))
+    ):
+        return None
+    mesh = node._record.geometry()
+    if not isinstance(mesh, geo.Mesh):
+        return None
+    multi, element = path[0]
+    if element is None or element[0] != element[1]:
+        return None
+    index = element[0]
+    leaf = "clsn" if multi == "clst" else "uvsn"
+    name = node.attr(f"{multi}[{index}].{leaf}").value
+    if multi == "clst":
+        for kept in mesh.colour_sets:
+            if kept[0] == name:
+                return len(kept[2]) // 4
+    else:
+        for kept in mesh.uv_sets:
+            if kept[0] == name:
+                return len(kept[1]) // 2
+    return 0
 
 
 def _settable(wiring: Wiring, attribute: Attribute) -> bool:
@@ -645,6 +812,10 @@ _LIST_FLAGS = (
     "hasData",
     "string",
     "shortNames",
+    "visible",
+    "settable",
+    "category",
+    "multi",
 )
 
 
@@ -659,14 +830,130 @@ def _scalar(attribute: Attribute) -> bool:
     return spec.kind in NUMBER_KINDS
 
 
+def _under(node: Node) -> dict[str, list[str]]:
+    """The attributes under each attribute of a node in Maya's order, by
+    short names, the attributes with no parent under an empty name."""
+    specs = node._specs()
+    found: dict[str, list[str]] = {}
+    for _, path in _listed(node):
+        short = path.rpartition(".")[2]
+        found.setdefault(specs[short].parent or "", []).append(short)
+    return found
+
+
+def _list_plug(
+    wiring: Wiring, node: Node, start: Attribute, flags: dict[str, Any]
+) -> list[str]:
+    """`listAttr` of a plug, the attribute then those under it. With
+    `multi` a multi gives its elements, those the file sets or connects,
+    each by its alias when it has one. A name is the multis the attribute
+    is in, then its own."""
+    specs = node._specs()
+    under = _under(node)
+    short_names = bool(flags.get("shortNames"))
+    aliases = {target: alias for alias, target in node.aliases().items()}
+    listed: list[str] = []
+
+    def label(short: str) -> str:
+        return short if short_names else long_name(node, short)
+
+    def element(path: str, shown: list[str], whole: list[str], short: str) -> None:
+        listed.append(aliases.get(".".join(whole), ".".join(shown)))
+        kept = shown if specs[short].multi else shown[:-1]
+        for child in under.get(short, []):
+            walk(f"{path}.{child}", kept, whole, child)
+
+    def walk(path: str, shown: list[str], whole: list[str], short: str) -> None:
+        if not specs[short].multi:
+            element(
+                path, [*shown, label(short)], [*whole, long_name(node, short)], short
+            )
+            return
+        if not flags.get("multi"):
+            # The multi as a whole, by its name
+            names = [*whole, long_name(node, short)]
+            named = ".".join(names)
+            if any(target.startswith(f"{named}[") for target in aliases):
+                raise NotImplementedError(f"listAttr of the aliased multi {path}")
+            element(path, [*shown, label(short)], names, short)
+            return
+        for index in _indices(wiring, node.attr(path)):
+            element(
+                f"{path}[{index}]",
+                [*shown, f"{label(short)}[{index}]"],
+                [*whole, f"{long_name(node, short)}[{index}]"],
+                short,
+            )
+
+    path = ""
+    shown: list[str] = []
+    whole: list[str] = []
+    steps = start._path
+    for place, (short, index) in enumerate(steps):
+        text = short
+        if index is not None:
+            if index[0] != index[1]:
+                raise NotImplementedError(f"listAttr of a range of {start}")
+            text += f"[{index[0]}]"
+        path = f"{path}.{text}" if path else text
+        if place == len(steps) - 1:
+            if index is None:
+                walk(path, shown, whole, short)
+            else:
+                element(
+                    path,
+                    [*shown, f"{label(short)}[{index[0]}]"],
+                    [*whole, f"{long_name(node, short)}[{index[0]}]"],
+                    short,
+                )
+            break
+        suffix = "" if index is None else f"[{index[0]}]"
+        whole.append(long_name(node, short) + suffix)
+        if specs[short].multi:
+            shown.append(label(short) + suffix)
+    return listed
+
+
 def list_attr(
-    names: Names, args: tuple[Any, ...], flags: dict[str, Any]
+    names: Names,
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+    wiring: Callable[[], Wiring],
 ) -> list[str] | None:
+    """`wiring` is read for plugs and for `multi` only."""
     check_flags("listAttr", flags, _LIST_FLAGS)
+    words = strings(args)
+    if any("." in word for word in words):
+        if set(flags) - {"multi", "shortNames"}:
+            raise NotImplementedError(f"listAttr of a plug with {sorted(flags)}")
+        found = []
+        for word in words:
+            if "." not in word:
+                raise NotImplementedError("listAttr of plugs and nodes")
+            # Every element, as with no index
+            start = _plug(wiring().names, word.replace("[*]", ""))
+            found += _list_plug(wiring(), start.node, start, flags)
+        return found or None
     nodes = []
-    for name in strings(args):
+    for name in words:
         nodes += names.pick(name)
+    if flags.get("multi"):
+        if set(flags) - {"multi", "shortNames", "string"} or "string" not in flags:
+            # Maya lists the elements its session made, which no file tells
+            raise NotImplementedError("listAttr multi of every attribute")
+        found = []
+        for node, _ in nodes:
+            for short in _under(node).get("", []):
+                shown = long_name(node, short)
+                if not any(fnmatchcase(shown, p) for p in strings((flags["string"],))):
+                    continue
+                found += _list_plug(wiring(), node, node.attr(short), flags)
+        return found or None
     patterns = strings((flags["string"],)) if "string" in flags else []
+    if flags.get("settable") and not (flags.get("userDefined") or flags.get("keyable")):
+        # Maya leaves out a few attributes of its own by a rule not found
+        raise NotImplementedError("listAttr settable of every attribute")
+    categories = strings((flags["category"],)) if "category" in flags else []
     found = []
     for node, _ in nodes:
         added = set(node._added_names.values())
@@ -677,6 +964,13 @@ def list_attr(
             if patterns and not any(fnmatchcase(leaf, p) for p in patterns):
                 continue
             attribute = node.attr(path)
+            if flags.get("visible") and _details(attribute).hidden:
+                continue
+            if categories:
+                # The categories the file gives, Maya's own are not known
+                made = node._added(path.rpartition(".")[2])
+                if made is None or not set(categories) & set(made.categories):
+                    continue
             if flags.get("keyable") and not attribute.keyable:
                 continue
             if flags.get("locked") and not attribute.locked:
@@ -829,6 +1123,10 @@ _QUERY_FLAGS = (
     "writable",
     "connectable",
     "usedAsFilename",
+    "enum",
+    "numberOfChildren",
+    "range",
+    "softRange",
     "usedAsColor",
     "listParent",
     "listChildren",
@@ -908,6 +1206,10 @@ def attribute_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) 
         return children or None
     if flags.get("listEnum"):
         return None if details.enum_names is None else [details.enum_names]
+    if flags.get("enum"):
+        return _attribute_type(node, spec, details) == "enum"
+    if flags.get("numberOfChildren"):
+        return [len(spec.children)] if spec.children else None
     if flags.get("listDefault"):
         return _defaults(attribute)
     limits = _limits(attribute)
@@ -920,6 +1222,20 @@ def attribute_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) 
     for flag, limit in exists.items():
         if flags.get(flag):
             return limits.get(limit) is not None
+    for flag, low, high in (
+        ("range", "minimum", "maximum"),
+        ("softRange", "softMin", "softMax"),
+    ):
+        if not flags.get(flag):
+            continue
+        lowest, highest = limits.get(low), limits.get(high)
+        if lowest is None or highest is None:
+            if flag == "softRange":
+                raise NotImplementedError("attributeQuery softRange with no limits")
+            raise RuntimeError(
+                "Can only query -range for attributes with both a min and a max value."
+            )
+        return [*lowest, *highest]
     words = {"minimum": "min", "maximum": "max", "softMin": "soft min"}
     for flag in exists.values():
         if not flags.get(flag):

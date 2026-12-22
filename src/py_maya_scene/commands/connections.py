@@ -10,7 +10,18 @@ from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.type_details import attribute_details
 from .flags import check_flags, strings
-from .nodes import has_attribute, is_a, long_name, makes_member, owner
+from .nodes import (
+    _intermediate,
+    check_plug,
+    has_attribute,
+    indexed,
+    is_a,
+    long_name,
+    makes_member,
+    owner,
+    per_instance,
+    unaliased,
+)
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -49,13 +60,9 @@ def instanced(plug: Plug) -> str:
     that has an element per instance of the node, as `worldMatrix` and
     `instObjGroups`. The path naming the node tells the instance."""
     node = plug.node
-    details = attribute_details(node.type, node.scene.version)
     parts = plug.attribute.split(".")
     for position, part in enumerate(parts):
-        if "[" in part:
-            continue
-        # `instObjGroups` has an element per instance too, with no flag for it
-        if part == "iog" or (part in details and details[part].per_instance):
+        if "[" not in part and per_instance(node, part):
             parts[position] = f"{part}[{plug.instance}]"
     return ".".join(parts)
 
@@ -94,6 +101,10 @@ class Wiring:
 
     def __init__(self, names: Names) -> None:
         self.names = names
+        # The time `getAttr -time` asks at, in the scene's unit
+        self.time: float | None = None
+        # The constraints being computed, to tell a cycle
+        self.computing: set[int] = set()
         self.links: list[tuple[Plug, Plug]] = []
         self._by_node: dict[int, list[int]] = {}
         # The records of the connections the file stores, by place in `links`
@@ -217,6 +228,14 @@ class Wiring:
                 destinations.append(destination)
         return sources, destinations
 
+    def driver(self, node: Node, *attributes: str) -> Plug | None:
+        """The first plug connected into a plug of `node` stored by one of
+        the names `attributes`."""
+        for _, source, destination in self.entries(node):
+            if destination.node is node and destination.attribute in attributes:
+                return source
+        return None
+
     def record(self, position: int) -> ConnectionRecord | None:
         """The record of the connection at `position`, None for one Maya
         makes itself and for a relationship."""
@@ -236,10 +255,14 @@ class Wiring:
     def plug(self, text: str) -> Plug:
         """The plug a command names, attributes by short or long name."""
         node_name, _, attribute = text.partition(".")
+        check_plug(text)
         node, path = owner(self.names, node_name, attribute)
-        # A node of a type with no known attribute may have any
         if attribute and node._specs() and not has_attribute(node, attribute):
-            raise ValueError(f"No object matches name: {text}")
+            attribute = unaliased(node, attribute)
+        # A node of a type with no known attribute may have any
+        if attribute and node._specs():
+            if not (has_attribute(node, attribute) and indexed(node, attribute)):
+                raise ValueError(f"No object matches name: {text}")
         short = short_attribute_name(node.type, attribute, node._added_names)
         return plug_at(node, path, short)
 
@@ -386,7 +409,14 @@ def connection_info(
         return bool(sources)
     if flags.get("sourceFromDestination"):
         if sources:
-            return wiring.name(sources[0], indexed=True)
+            name = wiring.name(sources[0], indexed=True)
+            spec = (
+                sources[0].node._specs().get(instanced(sources[0]).rpartition(".")[2])
+            )
+            if spec is not None and spec.multi and not name.endswith("]"):
+                # Maya names the element a multi connected whole gives
+                name += "[0]"
+            return name
         # A child of a connected compound answers with the source of its parent
         path = asked.node.attr(instanced(asked))._path
         nearest: tuple[int, Plug] | None = None
@@ -420,15 +450,24 @@ def is_connected(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
 
 def sets(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> list[str] | None:
-    check_flags("sets", flags, ("query",))
+) -> list[str] | int | None:
+    check_flags("sets", flags, ("query", "size", "nodesOnly"))
     if not flags.get("query"):
         raise NotImplementedError("sets without query")
     (name,) = strings(args)
-    names = wiring.names
     if "*" in name or "?" in name:
         raise NotImplementedError(f"sets query of the pattern {name}")
-    node, _ = names.picked(name)[0]
+    node, _ = wiring.names.picked(name)[0]
+    members = members_of(wiring, node, bool(flags.get("nodesOnly")))
+    if flags.get("size"):
+        return len(members)
+    return members or None
+
+
+def members_of(wiring: Wiring, node: Node, nodes_only: bool = False) -> list[str]:
+    """The members of a set as Maya names them, components on their
+    transform, or with `nodes_only` that transform once."""
+    names = wiring.names
     members = []
     for _, source, destination in wiring.entries(node):
         if destination.node is not node:
@@ -450,14 +489,26 @@ def sets(
             members.append(names.name(member, path))
             continue
         # An object group of a shape, whose components go by the transform
+        # when it has no other child but intermediate shapes
         parents = names.find(parent_path(path or ""))
         if not parents:
             raise NotImplementedError("components of a node with no transform")
+        holder = names.name(*parents[0])
+        others = 0
+        for child in names.scene._child_nodes(parents[0][0]):
+            if child is not member and not _intermediate(child):
+                others += 1
+        owner_name = names.name(member, path) if others else holder
         components = None
         for record in member.attr(f"{groups}.{group}.gcl")._exact_records():
             components = record.components()
         if components is None:
             raise NotImplementedError(f"{source.attribute} holds no component list")
+        if nodes_only:
+            members.append(holder)
+            continue
         for component in components:
-            members.append(f"{names.name(*parents[0])}.{component}")
-    return members or None
+            members.append(f"{owner_name}.{component}")
+    if nodes_only:
+        members = list(dict.fromkeys(members))
+    return members

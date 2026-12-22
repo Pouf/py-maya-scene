@@ -15,7 +15,8 @@ from .attributes import _drivers
 from .connections import CONVERSIONS, instanced
 from .edits import _kept, connect_attr, disconnect_attr, legal_name, next_name
 from .flags import check_flags, strings
-from .nodes import has_attribute, is_startup, makes_member
+from .names import in_namespace
+from .nodes import has_attribute, is_a, is_startup, makes_member
 from .transforms import kept_values, world_matrix, write
 
 if TYPE_CHECKING:
@@ -116,7 +117,7 @@ def _new_node(
         if str(flags["name"]).startswith("|") and flags.get("parent") is not None:
             # Maya then numbers the name, `|a` under a parent gives `a1`
             raise NotImplementedError("createNode with a path for a name and a parent")
-        name = legal_name(str(flags["name"]))
+        name = in_namespace(names, legal_name(str(flags["name"])))
         if flags.get("shared") and _shared(scene, name, dag):
             return None
     parent = None
@@ -139,15 +140,36 @@ def _new_node(
                 name = f"{holder}Shape"
         else:
             # The transform takes the namespace of the shape
-            namespace = "" if name is None else name.rpartition(":")[0]
+            namespace = names.namespace if name is None else name.rpartition(":")[0]
             stem = f"{namespace}:{made.parent}" if namespace else made.parent
             holder = next_name(scene, stem)
         parent = scene._create_node("transform", holder, None)
     if name is None:
-        name = next_name(scene, made.name)
+        name = next_name(scene, in_namespace(names, made.name))
     else:
         name = _free_name(scene, name, dag, parent)
     return scene._create_node(node_type, name, parent, bool(flags.get("shared")))
+
+
+def _no_history(wiring: Wiring, args: tuple[Any, ...]) -> None:
+    """`delete -constructionHistory` of nodes whose shapes have no history,
+    which changes nothing. Shapes with history are refused, Maya bakes what
+    their history computes."""
+    names = wiring.names
+    for word in strings(args):
+        for node, _ in names.picked(word):
+            # Maya deletes the history of every shape under the node
+            shapes = [node]
+            if node.is_dag:
+                shapes = [b for b in names.scene._subtree(node) if b._is_shape]
+            for shape in shapes:
+                for _, source, destination in wiring.entries(shape):
+                    if destination.node is shape and not instanced(source).startswith(
+                        "iog"
+                    ):
+                        raise NotImplementedError(
+                            f"delete constructionHistory of {shape.name}, which has history"
+                        )
 
 
 def _protected(scene: Scene, node: Node) -> bool:
@@ -346,8 +368,11 @@ def _plan(
 def delete(
     scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> None:
-    check_flags("delete", flags, ())
+    check_flags("delete", flags, ("constructionHistory",))
     names = wiring.names
+    if flags.get("constructionHistory"):
+        _no_history(wiring, args)
+        return
     targets: list[Named] = []
     for word in strings(args):
         node_name, dot, attribute = word.partition(".")
@@ -357,6 +382,13 @@ def delete(
         # Maya deletes no plug, and raises nothing for one that exists
         if not any(has_attribute(node, attribute) for node, _ in names.find(node_name)):
             raise ValueError(f"No object matches name: {word}")
+    for node, _ in targets:
+        for _, source, destination in wiring.entries(node):
+            if destination.node is node and is_a(source.node, "animBlendNodeBase"):
+                # Maya deletes the blend nodes and their curves along
+                raise NotImplementedError(
+                    f"delete of {node.name}, which animation layers drive"
+                )
     plan = _plan(scene, wiring, targets)
     if plan is None:
         return
@@ -420,6 +452,39 @@ def _bypass(wiring: Wiring, node: Node) -> bool:
     return bool(sources and destinations)
 
 
+def dag_place(scene: Scene, path: str, without: Node | None = None) -> list[int]:
+    """Where a DAG path comes as Maya walks the DAG, the place of each of its
+    nodes among the children of the one above, `without` left out. Maya
+    lists the paths of an instanced node in that order."""
+    roots = scene._roots()
+    place = []
+    above = None
+    prefix = ""
+    for name in path.strip("|").split("|"):
+        prefix += f"|{name}"
+        node = scene._find(prefix)
+        assert node is not None  # a path of a node of the scene
+        siblings = roots if above is None else scene._child_nodes(above)
+        siblings = [sibling for sibling in siblings if sibling is not without]
+        place.append(siblings.index(node))
+        above = node
+    return place
+
+
+def last_in_dag(
+    scene: Scene, node: Node, place: list[int], through: Node, without: Node | None
+) -> bool:
+    """Whether a new path of `node` at `place` comes after its paths that do
+    not go through `through`, as the model lists it, `without` left out of
+    the DAG."""
+    for path in node.paths:
+        if f"{path}|".startswith(f"{through.path}|"):
+            continue
+        if dag_place(scene, path, without) > place:
+            return False
+    return True
+
+
 def _plain(scene: Scene, node: Node | None) -> bool:
     """Whether a node and its parents leave what is under them where it is."""
     while node is not None:
@@ -446,6 +511,23 @@ def _plain(scene: Scene, node: Node | None) -> bool:
     return True
 
 
+def _check_order(scene: Scene, node: Node, target: Node | None, child: Node) -> None:
+    """Refuse a move after which Maya lists the paths of an instanced node,
+    in the order of the DAG, in another order than the model."""
+    if target is None:
+        place = [len([n for n in scene._roots() if n is not node])]
+    else:
+        siblings = [c for c in scene._child_nodes(target) if c is not node]
+        place = [*dag_place(scene, target.path, node), len(siblings)]
+    inside = next(p for p in child.paths if f"{p}|".startswith(f"{node.path}|"))
+    place += dag_place(scene, inside)[len(dag_place(scene, node.path)) :]
+    if not last_in_dag(scene, child, place, node, node):
+        raise NotImplementedError(
+            f"parent of {node.name}, after which Maya lists {child.name} by "
+            "another of its paths"
+        )
+
+
 def parent(
     scene: Scene,
     names: Names,
@@ -455,7 +537,11 @@ def parent(
 ) -> list[Node] | None:
     """The nodes `parent` moved, None when it moved none. `wiring` is read
     for the values that keep a node in its place only."""
-    check_flags("parent", flags, ("relative", "world", "shape", "absolute"))
+    # `noInvScale` leaves the inverse scale of joints connected as it is
+    handled = ("relative", "world", "shape", "absolute", "noInvScale", "removeObject")
+    check_flags("parent", flags, handled)
+    if flags.get("removeObject"):
+        raise NotImplementedError("parent removeObject")
     found: list[Node] = []
     for word in strings(args):
         for node, _ in names.picked(word):
@@ -512,10 +598,17 @@ def parent(
             raise RuntimeError(
                 f"Node '{node.path}' is locked and cannot be reparented."
             )
-        for below in scene._subtree(node):
-            if len(below.paths) > 1:
+        own = {id(below) for below in scene._own_subtree(node)}
+        for record in scene._storage.instances():
+            child = scene._find(record.child, primary=True)
+            extra = scene._find(record.parent)
+            if child is None or extra is None:
+                continue
+            if id(child) in own and id(extra) not in own:
                 # Maya then lists the instance by another of its paths
                 raise NotImplementedError(f"parent of {node.name}, above an instance")
+            if id(extra) in own and id(child) not in own:
+                _check_order(scene, node, target, child)
         if not flags.get("relative"):
             if not (_plain(scene, node.parent) and _plain(scene, target)):
                 # Maya changes the values of the node to keep its place

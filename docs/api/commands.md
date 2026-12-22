@@ -21,7 +21,7 @@ scene.save_as("edited.ma")
 
 | Command | Flags |
 |---|---|
-| `ls` | `long`, `showType`, `dagObjects`, `assemblies`, `type`, `exactType`, `transforms`, `shapes`, `cameras`, `lights`, `geometry`, `sets`, `partitions`, `materials`, `textures`, `references`, `referencedNodes`, `readOnly`, `defaultNodes`, `lockedNodes`, `noIntermediate`, `allPaths`, `objectsOnly`, `flatten`, `uuid`, `recursive`, `shortNames`, `selection` |
+| `ls` | `long`, `showType`, `dagObjects`, `assemblies`, `type`, `exactType`, `transforms`, `shapes`, `cameras`, `lights`, `geometry`, `sets`, `partitions`, `materials`, `textures`, `references`, `referencedNodes`, `readOnly`, `defaultNodes`, `lockedNodes`, `noIntermediate`, `intermediateObjects`, `allPaths`, `objectsOnly`, `flatten`, `uuid`, `recursive`, `shortNames`, `selection`, `orderedSelection`, `hilite`, `visible`, `dependencyNodes`, `showNamespace` |
 | `objExists` | |
 | `nodeType` | `inherited` |
 | `objectType` | `isType`, `isAType` |
@@ -29,18 +29,47 @@ scene.save_as("edited.ma")
 | `listConnections` | `source`, `destination`, `plugs`, `connections`, `shapes`, `type`, `exactType`, `skipConversionNodes` |
 | `connectionInfo` | `isSource`, `isDestination`, `sourceFromDestination`, `destinationFromSource` |
 | `isConnected` | |
-| `getAttr` | `lock`, `keyable`, `channelBox`, `settable`, `type`, `asString`, `multiIndices`, `size` |
-| `listAttr` | `userDefined`, `keyable`, `locked`, `unlocked`, `channelBox`, `scalar`, `hasData`, `string`, `shortNames` |
-| `attributeQuery` | `node`, `exists`, `longName`, `shortName`, `niceName`, `attributeType`, `multi`, `indexMatters`, `keyable`, `channelBox`, `hidden`, `storable`, `readable`, `writable`, `connectable`, `usedAsFilename`, `usedAsColor`, `listParent`, `listChildren`, `listEnum`, `listDefault`, `minExists`, `maxExists`, `minimum`, `maximum`, `softMinExists`, `softMaxExists`, `softMin`, `softMax`, `categories` |
+| `getAttr` | `time`, `lock`, `keyable`, `channelBox`, `settable`, `type`, `asString`, `multiIndices`, `size`, `silent` |
+| `keyframe` | `query` with `timeChange`, `floatChange`, `valueChange`, `keyframeCount`, `indexValue`, `breakdown`, `name`, `eval`, `time`, `float`, `index`, `absolute` |
+| `keyTangent` | `query` with `inTangentType`, `outTangentType`, `ix`, `iy`, `ox`, `oy`, `inAngle`, `outAngle`, `inWeight`, `outWeight`, `lock`, `weightLock`, `weightedTangents`, `time`, `float`, `index`, `absolute` |
+| `findKeyframe` | `which` |
+| `listHistory` | `future`, `breadthFirst`, `pruneDagObjects`, `levels`, `leaf`, `interestLevel`, `allFuture` |
+| `skinCluster` | `query` with `influence`, `weightedInfluence`, `geometry`, `maximumInfluences`, `normalizeWeights`, `dropoffRate`, `skinMethod` |
+| `skinPercent` | `query` with `value`, `transform` |
+| `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint` | `query` with `targetList`, `weightAliasList`, `maintainOffset` |
+| `ikHandle` | `query` with `startJoint`, `endEffector`, `solver`, `jointList`, `sticky` |
+| `joint` | `query` with `position`, `absolute`, `relative`, `orientation`, `radius`, `scaleCompensate`, `degreeOfFreedom` |
+| `camera` | `query` with `aspectRatio`, `horizontalFilmAperture`, `verticalFilmAperture`, `horizontalFieldOfView`, `verticalFieldOfView`, `orthographic`, `nearClipPlane`, `farClipPlane`, `centerOfInterest`, `focalLength`, `lensSqueezeRatio`, `filmFit`, `overscan`, `horizontalFilmOffset`, `verticalFilmOffset`, `cameraScale`, `lockTransform`, `orthographicWidth`, `motionBlur`, `shutterAngle`, `panZoomEnabled`, `horizontalPan`, `verticalPan`, `zoom`, `horizontalShake`, `startupCamera` |
+| `listCameras` | `perspective`, `orthographic` |
+| `animLayer` | `query` with `root`, `children`, `parent`, `attribute`, `blendNodes`, `affectedLayers`, `findCurveForPlug`, `mute`, `lock`, `solo`, `weight`, `override`, `passthrough` |
+| `listSets` | `object`, `type` 1 |
+| `aliasAttr` | `query` of a node or a plug |
+| `blendShape` | `query` with `target`, `weight`, `weightCount`, `envelope` |
+| `transformLimits` | `query` with each axis of `translation`, `rotation`, `scale` and their `enable` flags |
+| `pluginInfo` | `query` with `loaded`, `registered`, `version`, `listPlugins`, `name` |
+| `about` | `query`, `version`, `majorVersion`, `batch` |
+| `listAttr` | `userDefined`, `keyable`, `locked`, `unlocked`, `channelBox`, `scalar`, `hasData`, `string`, `shortNames`, `visible`, `category`, `settable` with `userDefined` or `keyable`, `multi` on a plug or with `string` |
+| `attributeQuery` | `node`, `enum`, `numberOfChildren`, `range`, `softRange`, `exists`, `longName`, `shortName`, `niceName`, `attributeType`, `multi`, `indexMatters`, `keyable`, `channelBox`, `hidden`, `storable`, `readable`, `writable`, `connectable`, `usedAsFilename`, `usedAsColor`, `listParent`, `listChildren`, `listEnum`, `listDefault`, `minExists`, `maxExists`, `minimum`, `maximum`, `softMinExists`, `softMaxExists`, `softMin`, `softMax`, `categories` |
 | `referenceQuery` | `filename`, `unresolvedName`, `withoutCopyNumber`, `shortName`, `referenceNode`, `namespace`, `parent`, `child`, `isLoaded`, `nodes`, `isNodeReferenced`, `editStrings`, `editNodes`, `editAttrs`, `showDagPath`, `editCommand`, `failedEdits`, `successfulEdits`, `topReference`, `dagPath` |
 | `addAttr` | `query` with every flag that makes an attribute, the `has` flags of its limits and `exists` |
-| `sets` | `query` |
-| `xform` | `query` with `worldSpace`, `objectSpace`, `matrix`, `translation`, `rotation`, `scale`, `shear`, `rotatePivot`, `scalePivot`, `rotateOrder` |
-| `lockNode` | `query`, `lock` |
+| `sets` | `query`, with `size`, `nodesOnly`, and `isMember` |
+| `xform` | `query` with `worldSpace`, `objectSpace`, `matrix`, `translation`, `rotation`, `scale`, `shear`, `rotatePivot`, `scalePivot`, `pivots`, `rotateOrder`, `boundingBox`, `absolute`, `relative`, and `translation` of mesh `vtx`, curve `cv` and lattice `pt` components |
+| `exactWorldBoundingBox` | `calculateExactly`, `ignoreInvisible` |
+| `pointPosition` | `world`, `local` |
+| `polyEvaluate` | `vertex`, `edge`, `face`, `uvcoord`, `triangle`, `shell`, `uvShell`, `boundingBox`, `boundingBox2d`, `boundingBoxComponent2d`, `area`, `worldArea`, `faceComponent`, `vertexComponent`, `edgeComponent`, `uvComponent`, `uvSetName` |
+| `polyListComponentConversion` | `fromVertex`, `fromEdge`, `fromFace`, `fromUV`, `fromVertexFace`, `toVertex`, `toEdge`, `toFace`, `toUV`, `toVertexFace`, `internal`, `border` |
+| `polyColorSet` | `query` with `allColorSets`, `currentColorSet`, `representation` |
+| `polyColorPerVertex` | `query` with `colorRGB`, `alpha` of one vertex |
+| `filterExpand` | `selectionMask` 9, 12, 28, 31, 32 or 34, `expand`, `fullPath` |
+| `deformer` | `query` with `geometry` |
+| `polyUVSet` | `query` with `allUVSets`, `currentUVSet`, `allUVSetsIndices` |
+| `editDisplayLayerMembers` | `query`, with `fullNames` |
+| `lockNode` | `query`, `lock`, `lockName`, `lockUnpublished` |
 | `file` | `query` with `sceneName`, `type`, `reference`, `namespace`, `referenceNode`, `deferReference` |
 | `fileInfo` | `query` |
 | `currentUnit` | `query` with `linear`, `angle`, `time`, `fullName` |
 | `currentTime` | `query` |
+| `autoKeyframe` | `query` of `state` |
 | `namespaceInfo` | `listOnlyNamespaces` with `recurse`, `currentNamespace`, `absoluteName` |
 
 ## Edits
@@ -55,17 +84,77 @@ scene.save_as("edited.ma")
 | `deleteAttr` | `attribute` |
 | `createNode` | `name`, `parent`, `shared`, `skipSelect` |
 | `shadingNode` | `asShader`, `asTexture`, `asUtility`, `asLight`, `name` |
-| `sets` | `name`, `empty`, `renderable`, `noSurfaceShader`, `addElement`, `remove`, `forceElement`, `edit` |
+| `sets` | `name`, `empty`, `renderable`, `noSurfaceShader`, `addElement`, `include`, `remove`, `forceElement`, `clear`, `edit` |
 | `select` | `add`, `deselect`, `toggle`, `clear`, `replace`, `hierarchy`, `noExpand`, `allDagObjects` |
 | `delete` | |
-| `parent` | `relative`, `absolute`, `world`, `shape` |
+| `parent` | `relative`, `absolute`, `world`, `shape`, `noInvScale`, `addObject`, `removeObject` off |
 | `rename` | `ignoreShape` |
-| `xform` | `worldSpace`, `objectSpace`, `matrix`, `translation`, `rotation`, `scale`, `rotateOrder`, `preserve` |
-| `move` | `relative`, `absolute`, `worldSpace`, `objectSpace`, `moveX`, `moveY`, `moveZ` |
-| `rotate` | `relative`, `absolute` |
-| `scale` | `relative`, `absolute` |
-| `lockNode` | `lock` |
+| `xform` | `worldSpace`, `objectSpace`, `absolute`, `relative`, `matrix`, `translation`, `rotation`, `scale`, `shear`, `rotatePivot`, `scalePivot`, `pivots`, `zeroTransformPivots`, `centerPivots`, `rotateOrder`, `preserve` |
+| `move` | `relative`, `absolute`, `worldSpace`, `objectSpace`, `worldSpaceDistance`, `rotatePivotRelative`, `preserveChildPosition`, `moveX`, `moveY`, `moveZ` |
+| `rotate` | `relative`, `absolute`, `objectSpace`, `worldSpace`, `forceOrderXYZ`, `pivot`, `preserveChildPosition`, `rotateX`, `rotateY`, `rotateZ`, `rotateXYZ` |
+| `scale` | `relative`, `absolute`, `objectSpace`, `pivot`, `preserveChildPosition`, `scaleX`, `scaleY`, `scaleZ` |
+| `group` | `empty`, `name`, `parent`, `world`, `relative`, `absolute` |
+| `setKeyframe` | `attribute`, `time`, `value`, `inTangentType`, `outTangentType`, `insert` |
+| `keyframe` | `edit` with `time`, `float`, `index`, `timeChange`, `valueChange`, `absolute`, `relative`, `attribute` |
+| `cutKey` | `clear` with `time`, `float`, `index`, `attribute` |
+| `keyTangent` | `edit` with `time`, `float`, `index`, `inTangentType`, `outTangentType`, `inAngle`, `outAngle`, `lock`, `weightLock`, `weightedTangents`, `attribute` |
+| `setDrivenKeyframe` | `currentDriver`, `driverValue`, `value`, `inTangentType`, `outTangentType`, `attribute` |
+| `setInfinity` | `preInfinite`, `postInfinite`, `query`, `attribute` |
+| `currentTime` | a time, `edit`, `update` |
+| `namespace` | `addNamespace` with `parent`, `setNamespace`, `exists`, `rename`, `moveNamespace` with `force`, `removeNamespace` with `mergeNamespaceWithRoot`, `mergeNamespaceWithParent`, `deleteNamespaceContent` |
+| `duplicate` | `name`, `returnRootsOnly`, `renameChildren`, `parentOnly`, `inputConnections` |
+| `instance` | `name` |
+| `expression` | `string`, `object`, `name`, `unitConversion`, `shortNames`, and `query` with `string`, `object` |
+| `reorder` | `front`, `back`, `relative` |
+| `curve` | `degree`, `point`, `knot`, `name` |
+| `joint` | `name`, `position`, `absolute`, `relative`, `radius`, `orientation`, `scaleCompensate`, `degreeOfFreedom`, and `edit` with `radius`, `scaleCompensate`, `degreeOfFreedom`, `setPreferredAngles`, `orientJoint` xyz, `secondaryAxisOrient` y or z up or down, `zeroScaleOrient`, `children` |
+| `bakeResults` | `attribute`, `time`, `sampleBy`, `simulation`, `preserveOutsideKeys`, `sparseAnimCurveBake`, `disableImplicitControl`, `shape`, `minimizeRotation`, `removeBakedAttributeFromLayer`, `removeBakedAnimFromLayer`, and `bakeOnOverrideLayer`, `controlPoints`, `smart` off |
+| `renameAttr` | an attribute the file adds |
+| `makeIdentity` | `apply`, `translate`, `rotate`, `scale`, `preserveNormals` |
+| `delete` | `constructionHistory`, a no-op on nodes with none |
+| `warning`, `error` | `noContext`, `showLineNumber` |
+| `refresh` | `force`, `currentView`, `suspend` |
+| `dgdirty` | `allPlugs`, `propagation` |
+| `undo` | refused |
+| `redo`, `flushUndo` | nothing to redo or flush |
+| `loadPlugin` | `quiet` |
+| `autoKeyframe` | `state` |
+| `evalDeferred` | a callable, `lowestPriority`, `lowPriority` |
+| `undoInfo` | `openChunk`, `closeChunk`, `chunkName`, and `query` of `state`, `stateWithoutFlush`, `redoQueueEmpty`, `undoQueueEmpty`, `undoName`, `redoName` |
+| `optionVar` | `intValue`, `floatValue`, `stringValue`, `intValueAppend`, `floatValueAppend`, `stringValueAppend`, `query`, `exists`, `remove`, `clearArray` |
+| `playbackOptions` | `edit`, `minTime`, `maxTime`, `animationStartTime`, `animationEndTime`, and `query` of those, `by` and `playbackSpeed` |
+| `spaceLocator` | `name`, `position` |
+| `hide` | `allObjects` |
+| `showHidden` | `allObjects`, `above` |
+| `createDisplayLayer` | `name`, `empty`, `number`, `noRecurse` |
+| `editDisplayLayerMembers` | `noRecurse` |
+| `lockNode` | `lock`, `lockName` |
 | `fileInfo` | `remove` |
+| `removeMultiInstance` | `break` |
+| `transformLimits` | `translationX`, `translationY`, `translationZ`, `rotationX`, `rotationY`, `rotationZ`, `scaleX`, `scaleY`, `scaleZ`, `enableTranslationX`, `enableTranslationY`, `enableTranslationZ`, `enableRotationX`, `enableRotationY`, `enableRotationZ`, `enableScaleX`, `enableScaleY`, `enableScaleZ` |
+| `skinPercent` | `transformValue`, `relative`, `zeroRemainingInfluences`, `normalize`, `pruneWeights` |
+| `skinCluster` | `edit` with `addInfluence`, `removeInfluence`, `weight` 0, `lockWeights`, `forceNormalizeWeights`, `recacheBindMatrices`, and a mesh with no history bound to joints with `toSelectedBones`, `name`, `maximumInfluences`, `dropoffRate`, `bindMethod` 0 or 1, `normalizeWeights` 1, `obeyMaxInfluences`, `weightDistribution` 0, `removeUnusedInfluence` off |
+| `blendShape` | a mesh with no history with `name`, `origin`, `topologyCheck`, `frontOfChain`, `automatic`, and `edit` with `weight`, `target` at full weight |
+| `cluster` | a mesh with no history or some of its vertices, with `name`, `relative`, `envelope` |
+| `lattice` | a mesh with no history or nothing, with `name`, `divisions`, `ldivisions`, `objectCentered`, `outsideLattice`, `ignoreSelected`, `scale`, `rotation` |
+| `reorderDeformers` | two deformers of one mesh's chain and the mesh |
+| `deltaMush` | a mesh with no history, with `name`, `smoothingIterations`, `smoothingStep`, `pinBorderVertices` |
+| `deformer` | `type` deltaMush on a mesh with no history, with `name` and the flags of `deltaMush` |
+| `copySkinWeights` | `sourceSkin` and `destinationSkin` or two meshes, `noMirror`, `surfaceAssociation` closestPoint or closestComponent, `influenceAssociation`, `normalize`, between meshes whose points are in the same places |
+| `polyColorPerVertex` | `colorRGB`, `alpha`, `notUndoable`, on a mesh with no history or some of its vertices |
+| `polyPlane` | `name`, `width`, `height`, `subdivisionsX`, `subdivisionsY`, `axis` along a world axis, `createUVs` 0 to 2, `constructionHistory` |
+| `polyCube` | `name`, `width`, `height`, `depth`, `subdivisionsX`, `subdivisionsY`, `subdivisionsZ` 1, `axis` up, `createUVs` 0, 3 or 4, `constructionHistory` |
+| `polySphere` | `name`, `radius`, `subdivisionsX`, `subdivisionsY`, `subdivisionsAxis`, `subdivisionsHeight`, `axis` up, `createUVs` 0 to 2, `constructionHistory` |
+| `circle` | `name`, `radius`, `normal`, `normalX`, `normalY`, `normalZ` along a world axis, `center`, `centerX`, `centerY`, `centerZ`, `sections`, `degree` 1 or 3, `constructionHistory` |
+| `ikHandle` | `startJoint`, `endEffector`, `name`, `solver` `ikRPsolver` or `ikSCsolver` |
+| `polyColorSet` | `create`, `delete`, `rename`, `copy`, `currentColorSet`, `colorSet`, `newColorSet`, `representation`, on a mesh with no history |
+| `polyUVSet` | `create`, `delete`, `rename`, `copy`, `currentUVSet`, `uvSet`, `newUVSet`, on a mesh with no history |
+| `aliasAttr` | an alias and a plug, `remove` |
+| `matchTransform` | `position`, `rotation`, `scale`, `pivots` |
+| `unloadPlugin` | `force` |
+| `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint` | `name`, `weight`, `maintainOffset`, `offset`, `skip`, `skipTranslate`, `skipRotate`, and `edit` with `weight`, `remove` |
+| `aimConstraint` | also `aimVector`, `upVector`, `worldUpVector`, `worldUpType` but none, `worldUpObject` |
+| `camera` | `name`, `edit`, `filmFit`, `overscan`, `horizontalFilmOffset`, `verticalFilmOffset`, `lockTransform`, `cameraScale`, `focalLength`, `horizontalFilmAperture`, `verticalFilmAperture`, `nearClipPlane`, `farClipPlane`, `orthographic`, `orthographicWidth`, `centerOfInterest`, `lensSqueezeRatio`, `motionBlur`, `shutterAngle`, `panZoomEnabled`, `horizontalPan`, `verticalPan`, `zoom`, `horizontalShake` |
 
 ## Reference
 

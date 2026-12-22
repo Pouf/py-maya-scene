@@ -34,7 +34,12 @@ class Names:
         self.order = scene._order
         self._partial: dict[str, dict[str, str]] = {}
         self._uuids: dict[str, Node] | None = None
+        self._namespaces: set[str] | None = None
         self._naming = scene._naming
+        # The session's current namespace, "" for the root, and the ones made
+        # or emptied since, which the file does not hold
+        self.namespace = ""
+        self.empty_namespaces: set[str] = set()
 
     def _named(self, last: str) -> list[Named]:
         """The nodes whose name is `last`, each with each of its paths."""
@@ -70,7 +75,20 @@ class Names:
         if self._naming != self.scene._naming:
             self._partial.clear()
             self._uuids = None
+            self._namespaces = None
             self._naming = self.scene._naming
+
+    def node_namespaces(self) -> set[str]:
+        """The namespaces the nodes are in, with those above them."""
+        self._fresh()
+        if self._namespaces is None:
+            found = set()
+            for node in self.nodes:
+                parts = node.name.split(":")[:-1]
+                for count in range(1, len(parts) + 1):
+                    found.add(":".join(parts[:count]))
+            self._namespaces = found
+        return self._namespaces
 
     def with_uuid(self, uuid: str) -> Node | None:
         """The node that has the UUID, None when none has."""
@@ -202,3 +220,10 @@ class Names:
         if len(found) > 1:
             raise ValueError(f"More than one object matches name: {name}")
         return found[0]
+
+
+def in_namespace(names: Names, name: str) -> str:
+    """A name in the session's current namespace, unless it gives one."""
+    if not names.namespace or ":" in name or name.startswith("|"):
+        return name
+    return f"{names.namespace}:{name}"

@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple, Union
 
-from ..attribute_paths import leaf_name
+from ..attribute_paths import leaf_name, root_name
 from ..binary.scene_chunks import Attr, ReferenceEdit, ReferenceEdits
 from ..commands import Commands
 from ..convert import to_ma, to_mb
@@ -33,10 +33,12 @@ from .rename import check_name, move_node
 if TYPE_CHECKING:
     from typing import Callable, Collection, Iterable, Mapping
 
+    from ..binary.geometry import Mesh
     from ..commands.connections import Plug
     from ..storage.base import (
         AttributeRecord,
         ConnectionRecord,
+        Geometry,
         InstanceRecord,
         Plugin,
         RelationshipRecord,
@@ -182,6 +184,12 @@ class Scene:
         self._attachments += 1
         self._attached[id(node)] = self._attachments
 
+    def _roots(self) -> list[Node]:
+        """The DAG nodes under the world, in the order it lists them."""
+        roots = [n for n in self._nodes if n.is_dag and n.parent_name is None]
+        roots.sort(key=self._attachment)
+        return roots
+
     def _subtree(self, node: Node) -> list[Node]:
         """The node then what is under it, parents first."""
         found = []
@@ -195,6 +203,18 @@ class Scene:
             seen.add(id(current))
             found.append(current)
             stack += reversed(self._child_nodes(current))
+        return found
+
+    def _own_subtree(self, node: Node) -> list[Node]:
+        """The node then what is under it through stored parents, parents
+        first, without the nodes instancing puts there."""
+        found = []
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            found.append(current)
+            own = [c for c in self._child_nodes(current) if c.parent is current]
+            stack += reversed(own)
         return found
 
     def _dangling_children(self) -> list[Node]:
@@ -366,10 +386,42 @@ class Scene:
                 self._order.pop(id(node), None)
         self._naming += 1
 
+    def _add_instance(
+        self, child: Node, parent: Node, after: Node | None = None
+    ) -> None:
+        """Make `child` a child of `parent` too, last among its children,
+        with no check. The file adds it after the node `after`, or after
+        `parent` when it is the newer node."""
+        self._before_edit()
+        stored = self._stored_name(parent, parent.path)
+        anchor = parent if after is None else after
+        self._storage.add_instance(child.path, stored, anchor._record)
+        self._extra_parents = None
+        self._paths_cache.clear()
+        if self._children is not None:
+            self._children.setdefault(id(parent), []).append(child)
+        self._naming += 1
+
+    def _move_instances(self, moved: list[Node]) -> None:
+        """Put the instance records that name a moved node as the extra
+        parent, or come right after one, after the moved nodes."""
+        moved_ids = {id(node) for node in moved}
+        record_ids = {id(node._record) for node in moved}
+        storage = self._storage
+        following = []
+        for record, anchor in zip(storage.instances(), storage.instance_anchors()):
+            extra = self._find(record.parent)
+            if (extra is not None and id(extra) in moved_ids) or id(
+                anchor
+            ) in record_ids:
+                following.append(record)
+        if following:
+            storage.move_instances_last(following)
+
     def _reparent(self, node: Node, parent: Node | None) -> None:
         """Put a DAG node under another parent, or under the world, last
         among its children, with no check."""
-        subtree = self._subtree(node)
+        subtree = self._own_subtree(node)
         old_parent = node.parent
         move_node(self, node, parent)
         # The externalContentTable rows of the nodes that move, by the name
@@ -381,6 +433,7 @@ class Scene:
                 moving = record is not None and id(owner) in moved_ids
                 bound_names.append(record.name if moving else None)
         self._storage.move_last([moved._record for moved in subtree])
+        self._move_instances(subtree)
         for moved in subtree:
             # Their records are other statements now
             moved._forget_attributes()
@@ -647,6 +700,34 @@ class Scene:
         node._record.replace_attribute(attr)
         node._forget_attributes()
 
+    def _rename_attribute(self, node: Node, old: Attr, attr: Attr) -> None:
+        """Rename an attribute the file adds to a node: its `ATTR`, the
+        records of its values and the connections that name it."""
+        self._before_edit()
+        names = {old.long_name, old.short_name}
+        node._record.replace_attribute(attr, old.long_name)
+        node._record.rename_records(names, attr.short_name)
+        for record in self._links_naming([last_name(node.path)]):
+            plugs = []
+            for plug in (record.source, record.destination):
+                name, dot, path = plug.partition(".")
+                root = root_name(path)
+                if root in names and self._named(name) is node:
+                    plug = f"{name}{dot}{attr.short_name}{path[len(root) :]}"
+                plugs.append(plug)
+            if plugs != [record.source, record.destination]:
+                record.set_plugs(*plugs)
+        node._forget_attributes()
+        # Plugs name the attribute by its old name in the commands' wiring
+        self._resets += 1
+
+    def _named(self, name: str) -> Node | None:
+        """The node a connection names, None for one the file does not hold."""
+        try:
+            return self.node(name.lstrip(":"))
+        except (KeyError, ValueError):
+            return None
+
     def _remove_attribute(self, node: Node, attribute: Attribute) -> None:
         """Remove an attribute the file added to a node, with its children
         and the values the node holds for them. Connections stay."""
@@ -667,6 +748,70 @@ class Scene:
             node._record.remove_record(record)
         node._record.remove_attributes(long_names)
         node._forget_attributes()
+
+    def _set_geometry(self, node: Node, geometry: Geometry) -> None:
+        """Store the geometry of a curve, a surface or a lattice shape in
+        place of the one it stores, with no check."""
+        self._before_edit()
+        node._record.set_geometry(geometry)
+        node._forget_attributes()
+
+    def _set_mesh(
+        self, node: Node, mesh: Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        """Store a mesh whose UV and colour sets changed in the mesh shape
+        that stores it, with no check."""
+        self._before_edit()
+        node._record.set_mesh(mesh, uv_indices, colour_indices)
+        node._forget_records()
+
+    def _add_mesh(
+        self, node: Node, mesh: Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        """Store the mesh of a mesh shape that stores none, with no check."""
+        self._before_edit()
+        node._record.add_mesh(mesh, uv_indices, colour_indices)
+        node._forget_records()
+
+    def _drop_mesh(self, node: Node) -> None:
+        """Remove the geometry a mesh shape stores, the names of its sets
+        kept, with no check."""
+        self._before_edit()
+        node._record.drop_mesh()
+        node._forget_records()
+
+    def _copy_records(self, node: Node, source: Node) -> None:
+        """Give a node a copy of every record of another, added attributes
+        included, with no check."""
+        self._before_edit()
+        node._record.copy_records(source._record)
+        node._forget_attributes()
+
+    def _copy_record(self, node: Node, record: AttributeRecord, name: str) -> None:
+        """Add a copy of one of a node's records for attribute `name`, with
+        no check."""
+        self._before_edit()
+        node._record.copy_record(record, name)
+        node._forget_records()
+
+    def _remove_records(self, node: Node, records: Collection[AttributeRecord]) -> None:
+        """Remove records of a node, with no check."""
+        self._before_edit()
+        for record in records:
+            node._record.remove_record(record)
+        node._forget_records()
+
+    def _add_size(self, node: Node, name: str, count: int) -> None:
+        """Add a record of the size of a multi of a node, with no check."""
+        self._before_edit()
+        node._record.add_size(name, count)
+        node._forget_records()
+
+    def _set_aliases(self, node: Node, pairs: list[str]) -> None:
+        """Store the `attributeAliasList` of a node, alias then attribute in
+        turn, with no check."""
+        self._before_edit()
+        node._record.set_aliases(pairs)
 
     def _driven_plugs(self, node: Node) -> list[str]:
         """The attributes of `node` that connections drive. Read once from
@@ -724,6 +869,18 @@ class Scene:
             self._unindex_link(record)
         if records:
             self._storage.remove_connections(records)
+
+    def _rewire(self, record: ConnectionRecord, source: str, destination: str) -> None:
+        """Give a connection other ends, with no check. Its record stays
+        where it is in the file."""
+        self._before_edit()
+        self._drive(record.destination, False)
+        self._unindex_link(record)
+        record.set_plugs(source, destination)
+        self._drive(destination, True)
+        self._index_link(record)
+        # Plugs name the old ends in the commands' wiring
+        self._resets += 1
 
     def file_attributes(self, extra: ExtraAttributes | None = None) -> list[Attribute]:
         """The stored string attributes that hold file paths, the ones Maya

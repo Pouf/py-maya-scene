@@ -86,7 +86,7 @@ def current_unit(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> 
 
 def namespace_info(
     names: Names, args: tuple[Any, ...], flags: dict[str, Any]
-) -> str | list[str]:
+) -> str | list[str] | None:
     check_flags(
         "namespaceInfo",
         flags,
@@ -98,9 +98,14 @@ def namespace_info(
     if not listing:
         if flags.get("listOnlyNamespaces") or flags.get("recurse"):
             raise NotImplementedError("namespaceInfo but to list every namespace")
-        # The current namespace, the root one in a file
-        return ":"
+        return names.namespace or ":"
     found = sorted(namespaces(names))
+    if names.namespace:
+        # The namespaces under the current one
+        prefix = names.namespace + ":"
+        found = [name for name in found if name.startswith(prefix)]
+        if not found:
+            return None
     if flags.get("absoluteName"):
         return [f":{name}" for name in found]
     return found
@@ -109,9 +114,4 @@ def namespace_info(
 def namespaces(names: Names) -> set[str]:
     """Every namespace of the scene, the ones its nodes are in and Maya's own."""
     # Every scene has these two
-    found = {"UI", "shared"}
-    for node in names.nodes:
-        parts = node.name.split(":")[:-1]
-        for count in range(1, len(parts) + 1):
-            found.add(":".join(parts[:count]))
-    return found
+    return {"UI", "shared"} | names.empty_namespaces | names.node_namespaces()

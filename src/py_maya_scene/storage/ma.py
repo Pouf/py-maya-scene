@@ -6,18 +6,34 @@ single tokens, so the rest of a statement keeps Maya's own layout.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
-from typing import Callable, Collection, List, Sequence, cast
+from typing import Any, Callable, Collection, List, Sequence, cast
 
 from ..ascii import Document, Token
 from ..ascii.values import (
     ARRAY_SIZES,
+    curve_words,
+    lattice_words,
+    matrix_words,
+    mesh_statements,
+    poly_faces_words,
     read_array,
+    read_component_data,
+    read_curve,
     read_edits,
+    read_lattice,
     read_matrix,
+    read_poly_faces,
+    read_sparse,
     read_strings,
+    read_surface,
+    sparse_words,
+    strings_words,
+    surface_words,
 )
-from ..attribute_paths import check_path
+from ..attribute_paths import check_path, root_name, split_range
+from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import (
     ADDED_TYPES,
@@ -39,6 +55,7 @@ from .base import (
     AttributeRecord,
     AttributeValue,
     ConnectionRecord,
+    Geometry,
     InstanceRecord,
     NodeRecord,
     Numbers,
@@ -534,6 +551,18 @@ class MaAttribute(AttributeRecord):
     def type(self) -> str:
         return _record_type(self._parts().value_type())
 
+    def size(self) -> int | None:
+        parts = self._parts()
+        position = parts.flags.get("-s")
+        if position is None or not parts.flags_only:
+            return None
+        return int(number(parts.tokens[position].text))
+
+    def sparse(self) -> list[list[tuple[int, float]]]:
+        parts = self._parts()
+        _, positions = parts.value()
+        return read_sparse([parts.tokens[p].text for p in positions])
+
     def get_value(self) -> AttributeValue:
         parts = self._parts()
         tokens = parts.tokens
@@ -674,6 +703,19 @@ class MaAttribute(AttributeRecord):
 
     def mentions(self, text: str) -> bool:
         return self._document.contains(self._index, self._document.encode(text))
+
+
+def _read_lattice(texts: list[str], linear: float) -> geo.Lattice:
+    # Lattice points are in the lattice's own normalised space, with no unit
+    return read_lattice(texts)
+
+
+# The `cc` values of shapes, by `setAttr -type`
+_GEOMETRY_READERS = {
+    "nurbsCurve": read_curve,
+    "nurbsSurface": read_surface,
+    "lattice": _read_lattice,
+}
 
 
 class MaNode(NodeRecord):
@@ -858,13 +900,215 @@ class MaNode(NodeRecord):
                 return index, arguments
         return None
 
+    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+        document = self._document
+        if value_type == "matrix":
+            words = matrix_words(value)
+        elif value_type == "Int32Array":
+            words = " ".join([str(len(value))] + [str(int(n)) for n in value])
+        elif value_type == "componentList":
+            words = strings_words(value)
+        else:
+            raise NotImplementedError(f"storing {value_type} values")
+        target = _literal(document, "." + name)
+        text = document.newline + f'\tsetAttr {target} -type "{value_type}" {words};'
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def _alias_statement(self) -> int | None:
+        document = self._document
+        for index in self._statements():
+            if document.command(index) == "setAttr" and document.contains(
+                index, '-type "attributeAlias"'
+            ):
+                return index
+        return None
+
+    def aliases(self) -> list[str]:
+        index = self._alias_statement()
+        if index is None:
+            return []
+        document = self._document
+        statement = SetAttrStatement(document, document.tokens(index))
+        return read_strings(document, [token.text for token in statement.values])
+
+    def set_aliases(self, pairs: list[str]) -> None:
+        document = self._document
+        # Maya 2022 writes aliases as `{"alias","attribute",...}`
+        words = strings_words(pairs, self._storage.version[:4] < "2025")
+        text = document.newline + f'\tsetAttr ".aal" -type "attributeAlias" {words};'
+        index = self._alias_statement()
+        if index is not None:
+            document.replace(index, text)
+            return
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def drop_mesh(self) -> None:
+        document = self._document
+        for index in list(self._statements()):
+            if document.command(index) != "setAttr":
+                continue
+            name = SetAttrStatement(document, document.tokens(index)).name
+            root = root_name(name)
+            data = ".uvsp" in name or ".clsp" in name
+            if root in MESH_ATTRIBUTES or root == "pt" or data:
+                self._drop(index)
+
+    def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
+        document = self._document
+        words = sparse_words(elements, number_literal)
+        text = document.newline + f"\tsetAttr {_literal(document, '.' + name)} {words};"
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def add_size(self, name: str, count: int) -> None:
+        document = self._document
+        text = document.newline + f'\tsetAttr -s {count} ".{name}";'
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def set_geometry(self, geometry: Geometry) -> None:
+        linear = self._storage.units.centimetres
+        if isinstance(geometry, geo.NurbsCurve):
+            words = '-type "nurbsCurve" ' + curve_words(geometry, linear)
+        elif isinstance(geometry, geo.NurbsSurface) and geometry.trim == b"N":
+            words = '-type "nurbsSurface" ' + surface_words(geometry, linear)
+        elif isinstance(geometry, geo.Lattice):
+            words = '-type "lattice" ' + lattice_words(geometry)
+        else:
+            raise NotImplementedError(f"storing {type(geometry).__name__} geometry")
+        document = self._document
+        text = document.newline + '\tsetAttr ".cc" ' + words + ";"
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            statement = SetAttrStatement(document, document.tokens(index))
+            if statement.name == "cc":
+                document.replace(index, text)
+                return
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def set_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        document = self._document
+        found = []
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            statement = SetAttrStatement(document, document.tokens(index))
+            if statement.name.startswith("fc["):
+                found.append((first_index(statement), index, statement))
+        if not found:
+            raise NotImplementedError("a mesh with no stored faces")
+        found.sort()
+        faces = poly_faces_words(mesh, list(uv_indices), list(colour_indices))
+        texts = [word for face in faces for word in face]
+        words: list[str] = []
+        for _, _, statement in found:
+            words += [token.text for token in statement.values]
+        if words == texts:
+            self._sets_before_geometry()
+            return
+        # One statement of every face, which Maya reads as it reads its own
+        target = quote(f".fc[0:{len(faces) - 1}]")
+        head = f"\tsetAttr -s {len(faces)} -ch {len(mesh.faces)} {target}"
+        text = document.newline + head + ' -type "polyFaces" ' + " ".join(texts) + ";"
+        document.replace(found[0][1], text)
+        for _, index, _ in found[1:]:
+            document.remove(index)
+        self._sets_before_geometry()
+
+    def _sets_before_geometry(self) -> None:
+        """Move the colour set records that come after the mesh's geometry to
+        before it, since Maya gives faces the colours of the sets it read."""
+        document = self._document
+        previous = self._index
+        first = None
+        moving = []
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                if first is None:
+                    previous = index
+                continue
+            name = SetAttrStatement(document, document.tokens(index)).name
+            root = root_name(name)
+            if first is None and root in MESH_ATTRIBUTES:
+                first = index
+            elif first is None:
+                previous = index
+            elif root in ("clst", "ccls"):
+                moving.append(index)
+        moved = []
+        for index in moving:
+            text = document.statement(index)
+            self._drop(index)
+            previous = document.insert_after(previous, text)
+            moved.append(previous)
+        self._added[:0] = moved
+
+    def add_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        document = self._document
+        linear = self._storage.units.centimetres
+        uvs: list[int | None] = list(uv_indices)
+        colours: list[int | None] = list(colour_indices)
+        for statement in mesh_statements(["setAttr"], mesh, linear, uvs, colours):
+            text = document.newline + "\t" + statement + ";"
+            self._added.append(document.insert_after(self._last(False), text))
+
+    def copy_record(self, record: AttributeRecord, name: str) -> None:
+        assert isinstance(record, MaAttribute)  # a record of this storage
+        document = self._document
+        added = document.insert_after(
+            self._last(False), document.statement(record._index)
+        )
+        parts = SetAttr(document, document.tokens(added))
+        replacements = {parts.name_position: _literal(document, "." + name)}
+        document.replace_tokens(added, replacements)
+        self._added.append(added)
+
+    def copy_records(self, source: NodeRecord) -> None:
+        assert isinstance(source, MaNode)  # a record of this storage
+        document = self._document
+        for index in source._statements():
+            if document.command(index) not in ("addAttr", "setAttr"):
+                continue
+            text = document.statement(index)
+            added = document.insert_after(self._last(False), text)
+            self._added.append(added)
+
+    def geometry(self) -> Geometry | None:
+        document = self._document
+        linear = self._storage.units.centimetres
+        mesh = MeshStatements()
+        found = False
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            statement = SetAttrStatement(document, document.tokens(index))
+            if statement.name == "cc" and statement.value_type in _GEOMETRY_READERS:
+                texts = [token.text for token in statement.values]
+                return _GEOMETRY_READERS[statement.value_type](texts, linear)
+            found = mesh.add(statement) or found
+        return mesh.mesh(document, linear) if found else None
+
     def added_attr(self, long_name: str) -> Attr | None:
         found = self._addattr(long_name)
         return None if found is None else attr_from_addattr(found[1])
 
-    def replace_attribute(self, attr: Attr) -> None:
+    def rename_records(self, names: Collection[str], new: str) -> None:
         document = self._document
-        found = self._addattr(attr.long_name)
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            parts = SetAttr(document, document.tokens(index))
+            root = root_name(parts.name)
+            if root in names:
+                text = _literal(document, "." + new + parts.name[len(root) :])
+                document.replace_tokens(index, {parts.name_position: text})
+
+    def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
+        document = self._document
+        found = self._addattr(old_long or attr.long_name)
         assert found is not None  # an attribute the file adds
         index = found[0]
         text = " ".join(addattr_words(attr))
@@ -919,10 +1163,13 @@ class MaNode(NodeRecord):
         return index
 
     def attributes(self) -> list[AttributeRecord]:
+        document = self._document
+        # Aliases are names, as `ATAL` chunks in a `.mb`, no value
         return [
-            MaAttribute(self._document, index)
+            MaAttribute(document, index)
             for index in self._statements()
-            if self._document.command(index) == "setAttr"
+            if document.command(index) == "setAttr"
+            and not document.contains(index, '-type "attributeAlias"')
         ]
 
     def string_attributes(self) -> list[AttributeRecord]:
@@ -1493,6 +1740,48 @@ class MaScene(SceneStorage):
     def instance_anchors(self) -> list[NodeRecord | None]:
         return list(self._instance_anchors)
 
+    def _instance_place(self, anchor: NodeRecord) -> int:
+        """Where a record after the node `anchor` goes among the instance
+        records, which stay in file order."""
+        order = {id(record): position for position, record in enumerate(self._nodes)}
+        mine = order[id(anchor)]
+        place = 0
+        for position, known in enumerate(self._instance_anchors):
+            if known is None or order.get(id(known), -1) <= mine:
+                place = position + 1
+        return place
+
+    def add_instance(self, child: str, parent: str, after: NodeRecord) -> None:
+        document = self._document
+        self.check_text(child, False)
+        self.check_text(parent, False)
+        assert isinstance(after, MaNode)  # a record of this storage
+        index = document.order([after._index, *after._statements()])[-1]
+        for anchor, known in zip(self._instance_anchors, self._instances):
+            if anchor is after:
+                index = known
+        words = f"parent -s -nc -r -add {_literal(document, child)} {_literal(document, parent)}"
+        added = document.insert_after(index, f"{document.newline}{words};")
+        place = self._instance_place(after)
+        self._instances.insert(place, added)
+        self._instance_anchors.insert(place, after)
+
+    def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
+        document = self._document
+        anchor, position = self._after_nodes()
+        last = self._nodes[position - 1]
+        for record in records:
+            assert isinstance(record, MaInstance)  # a record of this storage
+            text = document.statement(record._index)
+            document.remove(record._index)
+            spot = self._instances.index(record._index)
+            del self._instances[spot]
+            del self._instance_anchors[spot]
+            index = document.append_after(anchor, text)
+            place = self._instance_place(last)
+            self._instances.insert(place, index)
+            self._instance_anchors.insert(place, last)
+
     def metadata(self) -> str | None:
         if self._metadata is None:
             return None
@@ -1610,3 +1899,192 @@ class MaScene(SceneStorage):
 
     def to_bytes(self) -> bytes:
         return self._document.to_bytes()
+
+
+# The statements of a mesh's geometry, which `.mb` keeps in one `MESH` chunk
+MESH_ATTRIBUTES = frozenset(("vt", "ed", "n", "fc", "cd", "cvd", "pd", "hfd"))
+_MESH_READS = MESH_ATTRIBUTES | {"uvst", "clst", "cuvs", "ccls", "gtag"}
+
+
+class SetAttrStatement:
+    """A `setAttr` statement. Its value type is the one of the range it
+    continues when it states none."""
+
+    def __init__(self, document: Document, tokens: list[Token]) -> None:
+        parts = SetAttr(document, tokens)
+        if parts.unknown:
+            raise NotImplementedError(f"setAttr {parts.unknown[0]}")
+        self.locked = bool(parts.state("-l"))
+        self.altered = "-av" in parts.flags
+        self.keyable = parts.state("-k")
+        self.channel_box = parts.state("-cb")
+        size = parts.flags.get("-s")
+        self.size = None if size is None else int(tokens[size].text)
+        self.name = parts.name
+        self.value_type, positions = parts.value()
+        self.values = [tokens[p] for p in positions]
+
+    def first(self) -> Token:
+        """The first word of the value."""
+        if not self.values:
+            raise ValueError(f"no value in setAttr {self.name}")
+        return self.values[0]
+
+
+def first_index(statement: SetAttrStatement) -> int:
+    first = split_range(statement.name)[1]
+    return 0 if first is None else first
+
+
+class MeshStatements:
+    """The statements of a mesh that `.mb` gathers in its `MESH` chunk, and
+    those its UV and colour sets, current sets, tweaks and component tags
+    come from."""
+
+    def __init__(self) -> None:
+        # By name without its last index (`vt`, `uvst[0].uvsp`), and by name
+        self.statements: dict[str, list[SetAttrStatement]] = {}
+        self.by_name: dict[str, SetAttrStatement] = {}
+        self.tweaked = False
+
+    def add(self, statement: SetAttrStatement) -> bool:
+        """Keep the statements the `MESH` chunk is built from. True for those
+        it holds, which have no record of their own."""
+        name = statement.name
+        root = name.split(".")[0].partition("[")[0]
+        geometry = root in MESH_ATTRIBUTES
+        if root == "pt":
+            self.tweaked = True
+        if root in _MESH_READS:
+            self.statements.setdefault(split_range(name)[0], []).append(statement)
+            self.by_name[name] = statement
+        return geometry
+
+    def numbers(self, base: str, size: int) -> list[float]:
+        """The numbers of a ranged attribute (`vt[0:165]`, ...), by element index."""
+        found: dict[int, list[float]] = {}
+        for statement in self.statements.get(base, []):
+            values = [number(t.text) for t in statement.values]
+            found[first_index(statement)] = values[: len(values) - len(values) % size]
+        count = 0
+        for first, values in found.items():
+            count = max(count, first + len(values) // size)
+        numbers = [0.0] * (count * size)
+        for first, values in found.items():
+            numbers[first * size : first * size + len(values)] = values
+        return numbers
+
+    def strings(self, document: Document, pattern: str) -> dict[int, str]:
+        """Strings of `uvst[i].uvsn`-like statements, by index."""
+        found = {}
+        for base, statements in self.statements.items():
+            match = re.fullmatch(pattern, base)
+            if match:
+                found[int(match.group(1))] = document.read(statements[-1].first().text)
+        return found
+
+    def text(self, document: Document, name: str) -> str | None:
+        statement = self.by_name.get(name)
+        return None if statement is None else document.read(statement.first().text)
+
+    def block(self, name: str, kind: int) -> geo.ComponentData | None:
+        """A `dataPolyComponent` value, `Index_Data <component> <count>`, then
+        index and value pairs, or indices alone for faces."""
+        statement = self.by_name.get(name)
+        if statement is None or not statement.values:
+            return None
+        return read_component_data([t.text for t in statement.values], kind)
+
+    def faces(
+        self, uv_order: list[int], colour_order: list[int]
+    ) -> tuple[list[int], list[list[int]], list[list[int]]]:
+        """Face words and per set UV and colour indices from the `polyFaces` statements."""
+        words: list[str] = []
+        for statement in sorted(self.statements.get("fc", []), key=first_index):
+            for token in statement.values:
+                words.append(token.text)
+        return read_poly_faces(words, uv_order, colour_order)
+
+    @property
+    def name(self) -> str:
+        """The attribute the geometry goes in, `ci` once the shape is tweaked."""
+        return "ci" if self.tweaked else "o"
+
+    def mesh(self, document: Document, linear: float) -> geo.Mesh:
+        """The geometry, points in centimetres, `linear` the scene's unit in them."""
+        points = [v * linear for v in self.numbers("vt", 3)]
+        edges: list[int] = []
+        numbers = self.numbers("ed", 3)
+        for value in numbers:
+            if not float(value).is_integer():
+                raise ValueError(f"mesh edge word {value}")
+        for start in range(0, len(numbers), 3):
+            first, second, smooth = (int(v) for v in numbers[start : start + 3])
+            edges += [first if smooth else first | geo.HARD, second]
+        uv_names = self.strings(document, r"uvst\[(\d+)\]\.uvsn")
+        colour_names = self.strings(document, r"clst\[(\d+)\]\.clsn")
+        uv_order, colour_order = sorted(uv_names), sorted(colour_names)
+        faces, uv_ids, colour_ids = self.faces(uv_order, colour_order)
+        uv_sets = []
+        for position, index in enumerate(uv_order):
+            uvs = self.numbers(f"uvst[{index}].uvsp", 2)
+            uv_sets.append((uv_names[index], uvs, uv_ids[position]))
+        colour_sets = []
+        for position, index in enumerate(colour_order):
+            rprt = self.by_name.get(f"clst[{index}].rprt")
+            stated = number(rprt.first().text) if rprt else 4.0
+            # Alpha, RGB or RGBA
+            if stated not in (1.0, 3.0, 4.0):
+                raise ValueError(f"colour set representation {stated}")
+            representation = int(stated)
+            values = self.numbers(f"clst[{index}].clsp", representation)
+            colours: list[float] = []
+            for start in range(0, len(values), representation):
+                colour = values[start : start + representation]
+                if representation == 3:
+                    colour = colour + [1.0]
+                elif representation == 1:
+                    colour = [0.0, 0.0, 0.0] + colour
+                colours += colour
+            ids = colour_ids[position]
+            if not colours and all(number < 0 for number in ids):
+                # Maya stores no ids for a set with no colours
+                ids = []
+            colour_sets.append((colour_names[index], representation, colours, ids))
+        current_uv = self.text(document, "cuvs")
+        current_colour = self.text(document, "ccls")
+        uv_list = [uv_names[i] for i in uv_order]
+        colour_list = [colour_names[i] for i in colour_order]
+        # Maya loads the pin blocks that hold pins onto the sets in turn
+        pins: list[geo.ComponentData] = []
+        for pin in sorted(self.statements.get("pd", []), key=first_index):
+            block = self.block(pin.name, 2)
+            if block is not None and len(pins) < len(uv_order):
+                pins.append(block)
+        tags = []
+        tag_names = self.strings(document, r"gtag\[(\d+)\]\.gtagnm")
+        for index in sorted(tag_names):
+            statement = self.by_name.get(f"gtag[{index}].gtagcmp")
+            texts = (
+                [document.read(t.text) for t in statement.values[1:]]
+                if statement
+                else []
+            )
+            tags.append((tag_names[index], sc.encode_components(texts, True)))
+        mesh = geo.Mesh(
+            points,
+            edges,
+            faces,
+            self.numbers("n", 3),
+            0,
+            uv_list.index(current_uv) if current_uv in uv_list else 0,
+            uv_sets,
+            colour_list.index(current_colour) if current_colour in colour_list else 0,
+            colour_sets,
+            self.block("cd", 2),
+            self.block("cvd", 3),
+            self.block("hfd", 1),
+            pins,
+            geo.encode_mesh_tags(tags),
+        )
+        return mesh

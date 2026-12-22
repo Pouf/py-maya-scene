@@ -27,12 +27,6 @@ Specs = Dict[str, "AttributeSpec"]
 # Value tag of a numeric compound > its `setAttr -type`
 TAG_TYPES = {tag: name for name, tag in sc.COMPOUND_TAGS.items()}
 
-# Numbers `.ma` writes per statement, like Maya, who splits longer ranges
-NUMBERS_PER_STATEMENT = 500
-
-# Statements of a mesh that `.mb` stores in its `MESH` chunk
-MESH_ATTRIBUTES = frozenset(("vt", "ed", "n", "fc", "cd", "cvd", "pd", "hfd"))
-
 
 def node_specs(node_type: str, version: str, added: list[sc.AddedAttribute]) -> Specs:
     """Specs of a node's attributes, its added ones included, by short name.

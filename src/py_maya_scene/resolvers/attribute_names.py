@@ -46,7 +46,8 @@ def short_attribute_name(
 def _long_names(node_type: str) -> dict[str, str]:
     """Short name > long name of the attributes of `node_type` whose names differ."""
     names: dict[str, str] = {}
-    for current in type_chain(node_type):
+    # A type's own attribute wins over one of a parent type with its short name
+    for current in reversed(type_chain(node_type)):
         words = ATTRIBUTE_NAMES.get(current, "").split()
         names.update(zip(words[::2], words[1::2]))
     return names

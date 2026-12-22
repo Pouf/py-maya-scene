@@ -4,16 +4,16 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
-from ..attribute_paths import path_name
+from ..attribute_paths import index_text, path_name
 from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import COMPOUND
 from ..convert.common import TAG_TYPES
 from ..data.command_flags import COMMAND_FLAGS
 from ..data.node_types import DEFAULT_NODES
 from ..mel import number_literal, quote
-from ..models.rename import _check_free
+from ..models.rename import _check_free, numbered
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
 from ..resolvers.default_nodes import STARTUP_NODES
@@ -35,10 +35,21 @@ from .attributes import (
     _limits,
     _plug,
     _resolved,
+    within_limits,
 )
-from .connections import CONVERSIONS, Plug, instanced
+from .connections import CONVERSIONS, Plug, instanced, plug_at
 from .flags import check_flags, strings
-from .nodes import has_attribute, having, is_a, is_startup, long_name
+from .names import in_namespace
+from .nodes import (
+    check_plug,
+    has_attribute,
+    having,
+    indexed,
+    is_a,
+    is_startup,
+    long_name,
+    unaliased,
+)
 from .scenes import namespaces
 
 if TYPE_CHECKING:
@@ -177,6 +188,9 @@ def _set_value(
         if is_a(source.node, "animCurve"):
             # Maya keeps the value until it reads the curve again
             raise NotImplementedError(f"setAttr on {name}, which is animated")
+        if is_a(source.node, "constraint"):
+            # Maya keeps the value until the constraint computes again
+            raise NotImplementedError(f"setAttr on {name}, which is constrained")
         raise RuntimeError(_LOCKED.format(name))
     if attribute.locked:
         raise RuntimeError(_LOCKED.format(name))
@@ -190,6 +204,7 @@ def _set_value(
                 f"setAttr: The attribute '{name}' does not accept data of type '{type_name}'."
             )
         value = _numbers(attribute, name, values, bool(flags.get("clamp")))
+        value = within_limits(attribute, value)
     elif type_name is None:
         raise RuntimeError(
             f"setAttr: '{name}' is not a simple numeric attribute.  Its values "
@@ -243,17 +258,16 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
 def _free_name(scene: Scene, node: Node, name: str) -> str:
     """`name`, or the name Maya gives in its place when a node has it, with
     the next free number at its end."""
-    taken = scene._names()
-    stem = name.rstrip("0123456789")
-    number = int(name[len(stem) :] or 0)
-    while True:
+    names = scene._names()
+
+    def taken(name: str) -> bool:
         try:
-            _check_free(taken, node, name)
+            _check_free(names, node, name)
         except ValueError:
-            number += 1
-            name = f"{stem}{number}"
-        else:
-            return name
+            return True
+        return False
+
+    return numbered(name, taken)
 
 
 def legal_name(text: str) -> str:
@@ -270,7 +284,7 @@ def legal_name(text: str) -> str:
 def _new_name(names: Names, text: str) -> str:
     """The name Maya makes of the one `rename` is given, without a namespace
     the scene lacks."""
-    name = legal_name(text)
+    name = in_namespace(names, legal_name(text))
     namespace, _, short = name.rpartition(":")
     if namespace and namespace not in namespaces(names):
         return short
@@ -278,9 +292,14 @@ def _new_name(names: Names, text: str) -> str:
 
 
 def rename(
-    scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
+    scene: Scene,
+    names: Names,
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+    name_locked: Sequence[Node],
 ) -> Node:
-    """The node renamed."""
+    """The node renamed. `name_locked` are the nodes whose names
+    `lockNode -lockName` locked."""
     check_flags("rename", flags, ("ignoreShape",))
     words = strings(args)
     if len(words) != 2:
@@ -292,6 +311,8 @@ def rename(
     if is_startup(node):
         # A node Maya makes in every scene
         raise RuntimeError("Cannot rename a read only node.")
+    if any(node is locked for locked in name_locked):
+        raise RuntimeError("Cannot rename a node with a locked name.")
     if node.locked:
         raise RuntimeError("Cannot rename a locked node.")
     name = _new_name(names, words[1])
@@ -300,8 +321,16 @@ def rename(
     return node
 
 
-def lock_node(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
-    check_flags("lockNode", flags, ("lock",))
+def lock_node(
+    names: Names,
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+    name_locked: list[Node],
+) -> None:
+    """Lock or unlock nodes. `lockName` locks or unlocks their names too,
+    whatever `lock` says, until the session ends. Maya does not save a
+    locked name."""
+    check_flags("lockNode", flags, ("lock", "lockName"))
     words = strings(args)
     if not words:
         raise RuntimeError(
@@ -312,6 +341,10 @@ def lock_node(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Non
         nodes += [node for node, _ in names.pick(word)]
     for node in nodes:
         node.locked = bool(flags.get("lock", True))
+        if "lockName" in flags:
+            name_locked[:] = [n for n in name_locked if n is not node]
+            if flags["lockName"]:
+                name_locked.append(node)
 
 
 def file_info(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
@@ -346,6 +379,19 @@ def next_name(scene: Scene, name: str) -> str:
         number += 1
         if not _used(scene, f"{stem}{number}"):
             return f"{stem}{number}"
+
+
+def named(
+    names: Names, flags: dict[str, Any], default: str, spaces: bool = False
+) -> str:
+    """The name the `name` flag gives, else `default` with its next number.
+    Most commands leave out a namespace the scene lacks, `spaces` tells
+    the ones that make it."""
+    if not flags.get("name"):
+        return next_name(names.scene, default)
+    if spaces:
+        return str(flags["name"])
+    return _new_name(names, str(flags["name"]))
 
 
 def _converted(scene: Scene, source: str, destination: str) -> bool:
@@ -409,6 +455,40 @@ def _numbers_of(attribute: Attribute) -> list[Attribute] | None:
     return [_child(attribute, name) for name in spec.children]
 
 
+def _alike(source: Attribute, destination: Attribute) -> bool:
+    """Whether two compounds have as many children, each a number of the
+    other or a compound alike, as `drawInfo` and `drawOverride`."""
+    given, taken = source.spec, destination.spec
+    assert given is not None and taken is not None  # compounds have specs
+    if len(given.children) != len(taken.children):
+        return False
+    for name, other in zip(given.children, taken.children):
+        child, end = _child(source, name), _child(destination, other)
+        kinds = (
+            child.spec.kind if child.spec else None,
+            end.spec.kind if end.spec else None,
+        )
+        if kinds == ("compound", "compound"):
+            if not _alike(child, end):
+                return False
+        elif kinds[0] != kinds[1] and not (set(kinds) <= NUMBER_KINDS):
+            return False
+    return True
+
+
+_GEOMETRY_KINDS = frozenset(("mesh", "nurbsCurve", "nurbsSurface", "lattice"))
+
+
+def _passes_geometry(plug: Attribute) -> bool:
+    """Whether a plug is a deformer's input or output geometry."""
+    spec = plug.spec
+    return (
+        spec is not None
+        and spec.short_name in ("ig", "og")
+        and is_a(plug.node, "geometryFilter")
+    )
+
+
 def _check_kinds(source: Attribute, destination: Attribute, refused: str) -> None:
     """Refuse the connections Maya refuses for the kinds of their ends."""
     given, taken = source.spec, destination.spec
@@ -423,6 +503,20 @@ def _check_kinds(source: Attribute, destination: Attribute, refused: str) -> Non
         # Maya connects a number to a message it can write
         return
     if numbers is None and others is None:
+        kinds = {given.kind, taken.kind}
+        if "data" in kinds and kinds & _GEOMETRY_KINDS:
+            # Deformers take and give geometry through plugs of any data
+            return
+        if (
+            kinds == {"data"}
+            and _passes_geometry(source)
+            and _passes_geometry(destination)
+        ):
+            # Deformers in a chain hand each other geometry of any kind
+            return
+        if given.kind == taken.kind == "compound" and _alike(source, destination):
+            # Maya connects compounds whose children match in turn
+            return
         if given.kind != taken.kind or given.kind in ("compound", "data"):
             raise NotImplementedError(f"connectAttr from {given.kind} to {taken.kind}")
         return
@@ -469,6 +563,31 @@ def _conversion(
     if len(found) > 1:
         raise NotImplementedError("connectAttr of children in different units")
     return found.pop() if found else None
+
+
+def link(
+    scene: Scene,
+    wiring: Wiring,
+    plug: Plug,
+    source: Attribute,
+    other: Plug,
+    destination: Attribute,
+    conversion: tuple[str, float] | None,
+    next_available: bool = False,
+) -> None:
+    """Connect two plugs, through a new conversion node of that type and
+    factor when there is one, with no check."""
+    stored, end = _stored(plug, source), _stored(other, destination)
+    if conversion is not None:
+        node_type, factor = conversion
+        middle = scene._create_node(node_type, next_name(scene, node_type), None)
+        middle.attr("cf").value = factor
+        given = wiring.plug(f"{middle.name}.i")
+        record = scene._connect(stored, given, False)
+        wiring.add(stored, given, False, record)
+        stored = wiring.plug(f"{middle.name}.o")
+    record = scene._connect(stored, end, next_available)
+    wiring.add(stored, end, next_available, record)
 
 
 def connect_attr(
@@ -531,17 +650,7 @@ def connect_attr(
         # A conversion node that drove the plug stays, with its input
         scene._disconnect_all([record])
         wiring.drop(replaced)
-    stored, end = _stored(plug, source), _stored(other, destination)
-    if conversion is not None:
-        node_type, factor = conversion
-        middle = scene._create_node(node_type, next_name(scene, node_type), None)
-        middle.attr("cf").value = factor
-        given = wiring.plug(f"{middle.name}.i")
-        record = scene._connect(stored, given, False)
-        wiring.add(stored, given, False, record)
-        stored = wiring.plug(f"{middle.name}.o")
-    record = scene._connect(stored, end, next_available)
-    wiring.add(stored, end, next_available, record)
+    link(scene, wiring, plug, source, other, destination, conversion, next_available)
     if flags.get("lock") and not next_available:
         # Maya locks nothing with `-nextAvailable`
         destination.locked = True
@@ -566,7 +675,7 @@ def _kept(wiring: Wiring, element: Attribute) -> Any:
         return None
     if not element._is_numeric() and spec.kind != "string":
         raise NotImplementedError(
-            f"disconnectAttr of {spec.kind} data, which the plug keeps"
+            f"disconnectAttr of {element}, which keeps its {spec.kind}"
         )
     return _resolved(wiring, element, frozenset())
 
@@ -624,6 +733,186 @@ def disconnect_attr(
         return "Can not disconnect.", None
     _unwire(scene, wiring, position, element)
     return f"Disconnect {_told(source)} from {_told(element)}.", middle
+
+
+def rename_attr(
+    scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
+) -> str:
+    """Rename an attribute a node's file adds, its long and short names."""
+    check_flags("renameAttr", flags, ())
+    plug, new = strings(args)
+    node_name, _, attribute = plug.partition(".")
+    node, _ = names.one(node_name)
+    if "." in new or new[:1].isdigit():
+        raise RuntimeError("Give an old attribute name and a new attribute name.")
+    spec = node.attr(attribute).spec if has_attribute(node, attribute) else None
+    if spec is None:
+        raise RuntimeError("No valid object to rename was specified.")
+    old = node._added_attr(spec.short_name)
+    if old is None:
+        raise NotImplementedError(f"renameAttr of {plug}, which Maya's node type has")
+    if spec.children or spec.parent is not None:
+        raise NotImplementedError(f"renameAttr of {plug}, in a compound")
+    if not new:
+        # Maya then gives the attribute an empty name
+        raise NotImplementedError(f"renameAttr of {plug} to no name")
+    # A space becomes `_`, as in Maya
+    new = new.replace(" ", "_")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", new):
+        raise NotImplementedError(f"renameAttr to the name {new}")
+    if node.attr(new).spec is not None:
+        raise NotImplementedError(f"renameAttr to {new}, taken")
+    if node.type == "reference" or node.is_default:
+        raise NotImplementedError(f"renameAttr on {node.name}")
+    scene._rename_attribute(node, old, old._replace(long_name=new, short_name=new))
+    return new
+
+
+def alias_attr(
+    scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
+) -> Any:
+    """Give a plug an alias, or with `remove` take an alias away. With
+    `query`, the aliases of a node, or the alias of a plug."""
+    check_flags("aliasAttr", flags, ("query", "remove"))
+    words = strings(args)
+    if flags.get("query"):
+        (word,) = words
+        node_name, dot, attribute = word.partition(".")
+        try:
+            node, _ = names.one(node_name)
+        except (ValueError, TypeError):
+            # Maya answers nothing for a name no node has
+            return None
+        aliases = node.aliases()
+        if not dot:
+            pairs = []
+            for alias, target in aliases.items():
+                pairs += [alias, target]
+            return pairs or None
+        target = _long_plug(node, attribute)
+        for alias, aliased in aliases.items():
+            if aliased == target:
+                return alias
+        return ""
+    if flags.get("remove"):
+        (word,) = words
+        node_name, _, alias = word.partition(".")
+        node, _ = names.one(node_name)
+        aliases = node.aliases()
+        if alias not in aliases:
+            raise NotImplementedError(f"aliasAttr -remove of {word}, no alias")
+        del aliases[alias]
+        _store_aliases(scene, names, node, aliases)
+        return None
+    alias, plug = words
+    node_name, _, attribute = plug.partition(".")
+    try:
+        node, path = names.one(node_name)
+    except ValueError:
+        # Maya says the same of a node it does not find
+        raise RuntimeError(
+            f"'{plug}' is not a unique name.  Cannot add alias."
+        ) from None
+    if not (has_attribute(node, attribute) and indexed(node, attribute)):
+        raise RuntimeError(f"'{plug}' is not a unique name.  Cannot add alias.")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias):
+        # Maya says no more of a name an attribute cannot have
+        raise RuntimeError("Maya command error")
+    aliases = node.aliases()
+    if alias in aliases or node.attr(alias).spec is not None:
+        raise RuntimeError(
+            f"Object will not allow alias '{alias}' to be set.  "
+            "Possibly because an attribute of that name already exists."
+        )
+    # A multi with an element per instance is named with its index
+    short = short_attribute_name(node.type, attribute, node._added_names)
+    target = _long_plug(node, instanced(plug_at(node, path, short)))
+    aliases = {name: aliased for name, aliased in aliases.items() if aliased != target}
+    aliases[alias] = target
+    _store_aliases(scene, names, node, aliases)
+    return 1
+
+
+def _long_plug(node: Node, attribute: str) -> str:
+    """A plug of the node by long names, with its indices, as aliases name
+    it. A plug under no element of a multi goes by its own name."""
+    path = node.attr(attribute)._path
+    indices = [index for _, index in path[:-1] if index is not None]
+    if not indices:
+        path = path[-1:]
+    parts = []
+    for name, index in path:
+        text = long_name(node, name)
+        if index is not None:
+            text += index_text(*index)
+        parts.append(text)
+    return ".".join(parts)
+
+
+# The `addAttr` flags of the attribute that holds the aliases of a node
+ALIAS_FLAGS = {
+    "cachedInternally": True,
+    "hidden": True,
+    "shortName": "aal",
+    "longName": "attributeAliasList",
+    "dataType": "attributeAlias",
+}
+
+
+def _store_aliases(
+    scene: Scene, names: Names, node: Node, aliases: dict[str, str]
+) -> None:
+    if "aal" not in node._added_names.values():
+        add_attr(scene, names, {}, (names.name(node),), ALIAS_FLAGS)
+    pairs = []
+    for alias, target in aliases.items():
+        pairs += [alias, target]
+    node.scene._set_aliases(node, pairs)
+
+
+def remove_multi_instance(
+    scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    """Remove an element of a multi, with `break` its connections first."""
+    check_flags("removeMultiInstance", flags, ("break",))
+    (text,) = strings(args)
+    node, element = _element(wiring, text)
+    path = element._path
+    if path[-1][1] is None:
+        raise NotImplementedError(f"removeMultiInstance of {text}, no element")
+    found = _wired_below(wiring, node, path)
+    if found is not None and not flags.get("break"):
+        raise RuntimeError(
+            f"The attribute '{text}' is connected and -b true was not specified"
+        )
+    while found is not None:
+        position, driven = found
+        _unwire(scene, wiring, position, driven, keep=False)
+        found = _wired_below(wiring, node, path)
+    element._remove_element()
+
+
+def _element(wiring: Wiring, text: str) -> tuple[Node, Attribute]:
+    word, dot, attribute = text.partition(".")
+    if not dot:
+        raise ValueError(f"No object matches name: {text}")
+    node, _ = wiring.names.one(word)
+    return node, node.attr(attribute)
+
+
+def _wired_below(
+    wiring: Wiring, node: Node, path: list[Any]
+) -> tuple[int, Attribute] | None:
+    """A connection from or into a plug at or under `path`, with the plug it
+    drives."""
+    for position, source, destination in wiring.entries(node):
+        for end in (source, destination):
+            if end.node is not node:
+                continue
+            if node.attr(instanced(end))._path[: len(path)] == path:
+                driven = destination.node.attr(instanced(destination))
+                return position, driven
+    return None
 
 
 def _unwire(
@@ -898,7 +1187,10 @@ def _added_of(names: Names, args: tuple[Any, ...]) -> tuple[Node, str, Attr | No
     name, and its `ATTR`, None for an attribute of the node type."""
     (name,) = strings(args)
     node_name, _, attribute = name.partition(".")
+    check_plug(name)
     node, _ = names.one(node_name)
+    if not has_attribute(node, attribute):
+        attribute = unaliased(node, attribute)
     if attribute.endswith("]") and "." not in attribute:
         # An element stands for its multi
         attribute = attribute.partition("[")[0]

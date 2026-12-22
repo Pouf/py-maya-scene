@@ -30,6 +30,11 @@ _SETS_FLAGS = (
     "addElement",
     "remove",
     "forceElement",
+    "include",
+    "isMember",
+    "clear",
+    "size",
+    "nodesOnly",
     "edit",
 )
 # The lists of Maya's default nodes `shadingNode` puts a node in, by flag
@@ -149,6 +154,15 @@ def _add(
         _connect(wiring, _member_plug(wiring, member), target, True)
 
 
+def _held(wiring: Wiring, holder: Node) -> list[int]:
+    """The places of the connections that make members of a set."""
+    found = []
+    for position, source, destination in wiring.entries(holder):
+        if destination.node is holder and makes_member(source, destination):
+            found.append(position)
+    return found
+
+
 def _drop(wiring: Wiring, position: int) -> None:
     """Remove the connection that makes a node a member of a set."""
     destination = wiring.links[position][1]
@@ -199,7 +213,22 @@ def sets(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     if flags.get("query"):
         return set_members(wiring, args, flags)
     words = strings(args)
-    for flag, force in (("addElement", False), ("forceElement", True)):
+    if "isMember" in flags:
+        holder, _ = wiring.names.one(str(flags["isMember"]))
+        for member in _members(wiring, holder, words):
+            if not _memberships(wiring, member, {id(holder)}, False):
+                return False
+        return True
+    if "clear" in flags:
+        holder, _ = wiring.names.one(str(flags["clear"]))
+        for position in _held(wiring, holder):
+            _drop(wiring, position)
+        return wiring.names.name(holder)
+    for flag, force in (
+        ("addElement", False),
+        ("include", False),
+        ("forceElement", True),
+    ):
         if flag in flags:
             holder, _ = wiring.names.one(str(flags[flag]))
             _add(wiring, holder, words, force)
@@ -214,6 +243,31 @@ def sets(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     if flags.get("edit"):
         raise NotImplementedError("sets edit with none of its handled flags")
     return _make(wiring, words, flags)
+
+
+def list_sets(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> list[str] | None:
+    check_flags("listSets", flags, ("object", "type", "allSets"))
+    if flags.get("allSets") or "object" not in flags:
+        # Maya also lists the sets of its session that files do not name
+        raise NotImplementedError("listSets with no object")
+    kind = flags.get("type")
+    if kind not in (None, 1):
+        raise NotImplementedError(f"listSets of type {kind}")
+    names = wiring.names
+    node, _ = names.one(str(flags["object"]))
+    found = []
+    for _, source, destination in wiring.entries(node):
+        if source.node is not node or not makes_member(source, destination):
+            continue
+        holder = destination.node
+        if kind == 1 and not is_a(holder, "shadingEngine"):
+            continue
+        name = names.name(holder)
+        if name not in found:
+            found.append(name)
+    return found or None
 
 
 def shading_node(

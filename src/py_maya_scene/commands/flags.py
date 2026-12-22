@@ -28,6 +28,21 @@ def check_flags(command: str, flags: dict[str, Any], handled: tuple[str, ...]) -
             raise NotImplementedError(f"{command} flag {name}")
 
 
+def pairs(value: Any) -> list[tuple[Any, Any]]:
+    """The pairs given to a flag Maya takes several times, one pair or a
+    list of them."""
+    if value is None:
+        return []
+    items = list(value)
+    if len(items) == 2 and not isinstance(items[0], (list, tuple)):
+        return [(items[0], items[1])]
+    found = []
+    for item in items:
+        first, second = item
+        found.append((first, second))
+    return found
+
+
 def numbers_and_names(args: tuple[Any, ...]) -> tuple[list[float], list[str]]:
     """The numbers that come first, as `move` takes them, then the names."""
     numbers = []

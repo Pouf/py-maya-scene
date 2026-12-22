@@ -5,14 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..ascii.values import (
-    component_data_words,
+    NUMBERS_PER_STATEMENT,
     curve_words,
     edits_words,
     int64_words,
     lattice_words,
     matrix_words,
+    mesh_statements,
     mesh_words,
-    poly_faces_words,
     sparse_words,
     strand_data_words,
     strings_words,
@@ -44,7 +44,6 @@ from ..storage.ma import DT_NAMES, addattr_words
 from ..storage.mb import MbAttribute
 from ..units import ANGLE_NAMES, LINEAR_NAMES, scene_value
 from .common import (
-    NUMBERS_PER_STATEMENT,
     TAG_TYPES,
     Specs,
     check_count,
@@ -424,62 +423,9 @@ class _Writer:
         colour_indices = [set_names["clst"].get(n) for n, _, _, _ in mesh.colour_sets]
         if None in uv_indices or None in colour_indices:
             raise ValueError(f"UV or colour set with no uvst or clst record in {name}")
-        linear = self.units.centimetres
-        statements = []
-
-        def ranged(
-            attribute: str,
-            items: list[list[str]],
-            per: int,
-            extra: str = "",
-            capacity: int | None = None,
-        ) -> None:
-            head = f"-s {len(items)} "
-            if capacity is not None:
-                head += f"-ch {capacity} "
-            for start in range(0, len(items), per):
-                part = items[start : start + per]
-                target = quote(
-                    f".{attribute}{index_text(start, start + len(part) - 1)}"
-                )
-                texts: list[str] = []
-                for item in part:
-                    texts += item
-                size = head if start == 0 else ""
-                statements.append(
-                    " ".join(words) + f" {size}{target}{extra} " + " ".join(texts)
-                )
-
-        points = [
-            [float_literal(v / linear) for v in mesh.points[i : i + 3]]
-            for i in range(0, len(mesh.points), 3)
-        ]
-        ranged("vt", points, NUMBERS_PER_STATEMENT // 3)
-        edges = []
-        for i in range(0, len(mesh.edges), 2):
-            first, second = mesh.edges[i], mesh.edges[i + 1]
-            hard = bool(first & geo.HARD)
-            edges.append([str(first & ~geo.HARD), str(second), "0" if hard else "1"])
-        ranged("ed", edges, NUMBERS_PER_STATEMENT // 3)
-        if mesh.normals:
-            normals = [
-                [float_literal(v) for v in mesh.normals[i : i + 3]]
-                for i in range(0, len(mesh.normals), 3)
-            ]
-            ranged("n", normals, NUMBERS_PER_STATEMENT // 3, ' -type "float3"')
-        faces = poly_faces_words(mesh, uv_indices, colour_indices)
-        ranged("fc", faces, 500, ' -type "polyFaces"', len(mesh.faces))
-        for attribute, label, block in (
-            ("cd", "Edge", mesh.edge_creases),
-            ("cvd", "Vertex", mesh.vertex_creases),
-        ):
-            statements.append(_component_data(words, attribute, label, block))
-        pins: list[geo.ComponentData | None] = list(mesh.pins)
-        for index in range(max(len(uv_indices), 1)):
-            block = pins[index] if index < len(pins) else None
-            statements.append(_component_data(words, f"pd[{index}]", "UV", block))
-        statements.append(_component_data(words, "hfd", "Face", mesh.invisible_faces))
-        return statements
+        return mesh_statements(
+            words, mesh, self.units.centimetres, uv_indices, colour_indices
+        )
 
 
 def _set_indices(group: GroupChunk) -> dict[str, dict[str, int]]:
@@ -493,11 +439,3 @@ def _set_indices(group: GroupChunk) -> dict[str, dict[str, int]]:
                     index = int(name[len(attribute) + 1 : name.index("]")])
                     found[attribute][sc.decode_string(raw)] = index
     return found
-
-
-def _component_data(
-    words: list[str], attribute: str, label: str, block: geo.ComponentData | None
-) -> str:
-    target = quote(f".{attribute}")
-    value = component_data_words(label, block)
-    return " ".join(words + [target, '-type "dataPolyComponent"', value])

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import io
-from typing import Callable, Collection, List, Sequence, cast
+from typing import Any, Callable, Collection, List, Sequence, cast
 
+from ..attribute_paths import root_name
 from ..binary import AnyChunk, Chunk, GroupChunk, read_mb, write_mb
+from ..binary import geometry as geo
 from ..binary.scene_chunks import (
     CHANNEL_BOX_BIT,
     COMPOUND_TAGS,
@@ -17,6 +19,7 @@ from ..binary.scene_chunks import (
     KEYABLE_BIT,
     LOCKED_BIT,
     RENAMING_PREFIX,
+    SIZE_FLAG,
     AddedAttribute,
     Attr,
     Crea,
@@ -38,12 +41,15 @@ from ..binary.scene_chunks import (
     decode_reference_chunk,
     decode_reference_edits,
     decode_relationship,
+    decode_sparse,
     decode_string,
     decode_string_array,
     decode_text,
     encode_attr,
+    encode_components,
     encode_connection,
     encode_crea,
+    encode_data,
     encode_file_info,
     encode_includes,
     encode_instance,
@@ -53,6 +59,7 @@ from ..binary.scene_chunks import (
     encode_reference_chunk,
     encode_reference_edits,
     encode_relationship,
+    encode_sparse,
     encode_string,
     encode_string_array,
     encode_text,
@@ -77,6 +84,7 @@ from .base import (
     AttributeRecord,
     AttributeValue,
     ConnectionRecord,
+    Geometry,
     InstanceRecord,
     NodeRecord,
     Numbers,
@@ -114,6 +122,17 @@ class MbAttribute(AttributeRecord):
             return text.rstrip()
         # Plugin data values are tagged with their data type id
         return f"0x{int.from_bytes(self._chunk.tag, 'big'):08X}"
+
+    def size(self) -> int | None:
+        _, byte, raw = split_attribute(self._chunk.data)
+        if not is_size_record(self._chunk.tag, byte, raw):
+            return None
+        return int.from_bytes(raw, "big")
+
+    def sparse(self) -> list[list[tuple[int, float]]]:
+        if self._chunk.tag != b"DBLE":
+            raise NotImplementedError(f"{self.name} holds no sparse lists")
+        return decode_sparse(split_attribute(self._chunk.data)[2])
 
     def get_value(self) -> AttributeValue:
         _, _, raw = split_attribute(self._chunk.data)
@@ -193,6 +212,22 @@ class MbAttribute(AttributeRecord):
 
     def mentions(self, text: str) -> bool:
         return encode_text(text) in self._chunk.data
+
+
+# What a shape stores of its own geometry, by chunk tag
+def _mesh_data(name: str, tag: bytes) -> bool:
+    """Whether a record of a mesh holds its geometry rather than names."""
+    if tag == b"MESH":
+        return name in ("o", "ci")
+    return root_name(name) == "pt" or ".uvsp" in name or ".clsp" in name
+
+
+_GEOMETRY = {
+    b"MESH": geo.decode_mesh,
+    b"NRBC": geo.decode_nurbs_curve,
+    b"NRBS": geo.decode_nurbs_surface,
+    b"LATT": geo.decode_lattice,
+}
 
 
 class MbNode(NodeRecord):
@@ -322,12 +357,148 @@ class MbNode(NodeRecord):
                 return chunk
         return None
 
+    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+        if value_type == "matrix":
+            tag, raw = b"MATR", encode_data(b"MATR", value)
+        elif value_type == "Int32Array":
+            tag, raw = b"I32#", encode_data(b"I32#", value)
+        elif value_type == "componentList":
+            tag, raw = b"CMP#", encode_components(value)
+        else:
+            raise NotImplementedError(f"storing {value_type} values")
+        byte = flag_byte(False, False, False)
+        self._group.chunks.append(Chunk(tag, join_attribute(name, byte, raw)))
+
+    def aliases(self) -> list[str]:
+        for chunk in self._group.chunks[1:]:
+            if isinstance(chunk, Chunk) and chunk.tag == b"ATAL":
+                return decode_string_array(split_attribute(chunk.data)[2])
+        return []
+
+    def set_aliases(self, pairs: list[str]) -> None:
+        chunks = self._group.chunks
+        for position, chunk in enumerate(chunks):
+            if isinstance(chunk, Chunk) and chunk.tag == b"ATAL":
+                name, flags, _ = split_attribute(chunk.data)
+                record = join_attribute(name, flags, encode_string_array(pairs))
+                chunks[position] = Chunk(b"ATAL", record, chunk.reserved)
+                return
+        byte = flag_byte(False, False, False)
+        chunks.append(
+            Chunk(b"ATAL", join_attribute("aal", byte, encode_string_array(pairs)))
+        )
+
+    def drop_mesh(self) -> None:
+        kept = []
+        for chunk in self._group.chunks:
+            if isinstance(chunk, Chunk) and chunk.tag not in (b"CREA", b"ATTR"):
+                name = split_attribute(chunk.data)[0]
+                if _mesh_data(name, chunk.tag):
+                    continue
+            kept.append(chunk)
+        self._group.chunks = kept
+
+    def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
+        record = join_attribute(name, 0, encode_sparse(elements))
+        self._group.chunks.append(Chunk(b"DBLE", record))
+
+    def add_size(self, name: str, count: int) -> None:
+        byte = flag_byte(False, False, False) | SIZE_FLAG
+        record = join_attribute(name, byte, count.to_bytes(4, "big"))
+        self._group.chunks.append(Chunk(b"FLGS", record))
+
+    def set_geometry(self, geometry: Geometry) -> None:
+        if isinstance(geometry, geo.NurbsCurve):
+            tag, data = b"NRBC", geo.encode_nurbs_curve(geometry)
+        elif isinstance(geometry, geo.NurbsSurface) and geometry.trim == b"N":
+            tag, data = b"NRBS", geo.encode_nurbs_surface(geometry)
+        elif isinstance(geometry, geo.Lattice):
+            tag, data = b"LATT", geo.encode_lattice(geometry)
+        else:
+            raise NotImplementedError(f"storing {type(geometry).__name__} geometry")
+        chunks = self._group.chunks
+        for position, chunk in enumerate(chunks):
+            if isinstance(chunk, Chunk) and chunk.tag == tag:
+                name, flags, _ = split_attribute(chunk.data)
+                if name == "cc":
+                    record = join_attribute(name, flags, data)
+                    chunks[position] = Chunk(tag, record, chunk.reserved)
+                    return
+        byte = flag_byte(False, False, False)
+        chunks.append(Chunk(tag, join_attribute("cc", byte, data)))
+
+    def set_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        chunks = self._group.chunks
+        for position, chunk in enumerate(chunks):
+            if isinstance(chunk, Chunk) and chunk.tag == b"MESH":
+                name, flags, _ = split_attribute(chunk.data)
+                if name in ("o", "ci"):
+                    record = join_attribute(name, flags, geo.encode_mesh(mesh))
+                    chunks[position] = Chunk(b"MESH", record, chunk.reserved)
+                    self._sets_before_geometry(position)
+                    return
+        raise NotImplementedError("a mesh with no stored geometry")
+
+    def _sets_before_geometry(self, mesh: int) -> None:
+        """Move the colour set records after the mesh's own record to before
+        it, as Maya writes them, which a `.ma` made of the file needs."""
+        chunks = self._group.chunks
+        moving = []
+        for chunk in chunks[mesh + 1 :]:
+            if isinstance(chunk, Chunk):
+                name, _, _ = split_attribute(chunk.data)
+                if root_name(name) in ("clst", "ccls"):
+                    moving.append(chunk)
+        for chunk in moving:
+            chunks.remove(chunk)
+        chunks[mesh:mesh] = moving
+
+    def add_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        byte = flag_byte(False, False, False)
+        record = join_attribute("o", byte, geo.encode_mesh(mesh))
+        self._group.chunks.append(Chunk(b"MESH", record))
+
+    def copy_record(self, record: AttributeRecord, name: str) -> None:
+        assert isinstance(record, MbAttribute)  # a record of this storage
+        _, flags, raw = split_attribute(record._chunk.data)
+        self._group.chunks.append(
+            Chunk(record._chunk.tag, join_attribute(name, flags, raw))
+        )
+
+    def copy_records(self, source: NodeRecord) -> None:
+        assert isinstance(source, MbNode)  # a record of this storage
+        for chunk in source._group.chunks[1:]:
+            if isinstance(chunk, Chunk):
+                self._group.chunks.append(Chunk(chunk.tag, chunk.data))
+
+    def geometry(self) -> Geometry | None:
+        for chunk in self._group.chunks[1:]:
+            if not isinstance(chunk, Chunk) or chunk.tag not in _GEOMETRY:
+                continue
+            name, _, raw = split_attribute(chunk.data)
+            if name in ("o", "ci", "cc"):
+                return _GEOMETRY[chunk.tag](raw)
+        return None
+
     def added_attr(self, long_name: str) -> Attr | None:
         chunk = self._attr_chunk(long_name)
         return None if chunk is None else decode_attr(chunk.data)
 
-    def replace_attribute(self, attr: Attr) -> None:
-        chunk = self._attr_chunk(attr.long_name)
+    def rename_records(self, names: Collection[str], new: str) -> None:
+        for chunk in self._group.chunks[1:]:
+            if not isinstance(chunk, Chunk) or chunk.tag in _NOT_VALUES:
+                continue
+            name, flags, raw = split_attribute(chunk.data)
+            root = root_name(name)
+            if root in names:
+                chunk.data = join_attribute(new + name[len(root) :], flags, raw)
+
+    def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
+        chunk = self._attr_chunk(old_long or attr.long_name)
         assert chunk is not None  # an attribute the file adds
         chunk.data = encode_attr(attr)
 
@@ -449,6 +620,14 @@ class MbConnection(ConnectionRecord):
         return encode_text(text) in self._chunk.data
 
 
+# The flag byte Maya writes for `parent -s -nc -r -add`
+_ADDED_PARENT = 2
+
+
+def _is_instance_group(chunk: AnyChunk) -> bool:
+    return isinstance(chunk, GroupChunk) and chunk.form_type == b"PING"
+
+
 class MbInstance(InstanceRecord):
     """`PRNT`, in a root `PING` group."""
 
@@ -522,16 +701,7 @@ class MbScene(SceneStorage):
         self._nodes: list[NodeRecord] = [MbNode(g, self) for g in node_groups]
         self._instances: list[Chunk] = []
         self._instance_anchors: list[NodeRecord | None] = []
-        by_group = {id(cast(MbNode, record)._group): record for record in self._nodes}
-        last: NodeRecord | None = None
-        for group in groups:
-            if id(group) in by_group:
-                last = by_group[id(group)]
-            elif group.form_type == b"PING":
-                for chunk in group.chunks:
-                    if isinstance(chunk, Chunk) and chunk.tag == b"PRNT":
-                        self._instances.append(chunk)
-                        self._instance_anchors.append(last)
+        self._scan_instances()
         # The `CONN` groups, which hold the connections and relationships
         self._link_groups: list[GroupChunk] = []
         for group in groups:
@@ -768,11 +938,61 @@ class MbScene(SceneStorage):
         self._unlink([record._chunk])
         remove_items(self.relationships(), [record])
 
+    def _scan_instances(self) -> None:
+        """The `PRNT` chunks of the root `PING` groups in file order, with
+        the node each comes after."""
+        self._instances = []
+        self._instance_anchors = []
+        by_group = {id(cast(MbNode, record)._group): record for record in self._nodes}
+        last: NodeRecord | None = None
+        for group in self._root.chunks:
+            if id(group) in by_group:
+                last = by_group[id(group)]
+            elif isinstance(group, GroupChunk) and group.form_type == b"PING":
+                for chunk in group.chunks:
+                    if isinstance(chunk, Chunk) and chunk.tag == b"PRNT":
+                        self._instances.append(chunk)
+                        self._instance_anchors.append(last)
+
     def instances(self) -> list[InstanceRecord]:
         return [MbInstance(chunk) for chunk in self._instances]
 
     def instance_anchors(self) -> list[NodeRecord | None]:
         return list(self._instance_anchors)
+
+    def add_instance(self, child: str, parent: str, after: NodeRecord) -> None:
+        self.check_text(child, False)
+        self.check_text(parent, False)
+        assert isinstance(after, MbNode)  # a record of this storage
+        chunks = self._root.chunks
+        position = chunks.index(after._group) + 1
+        while position < len(chunks) and _is_instance_group(chunks[position]):
+            position += 1
+        data = encode_instance(_ADDED_PARENT, child, parent)
+        chunks.insert(position, GroupChunk(b"FOR8", b"PING", [Chunk(b"PRNT", data)]))
+        self._scan_instances()
+
+    def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
+        moving = []
+        for record in records:
+            assert isinstance(record, MbInstance)  # a record of this storage
+            moving.append(record._chunk)
+        leaving = {id(chunk) for chunk in moving}
+        kept: list[AnyChunk] = []
+        for chunk in self._root.chunks:
+            if _is_instance_group(chunk):
+                assert isinstance(chunk, GroupChunk)
+                chunk.chunks = [c for c in chunk.chunks if id(c) not in leaving]
+                if not chunk.chunks:
+                    continue
+            kept.append(chunk)
+        self._root.chunks[:] = kept
+        position, _ = self._after_nodes()
+        groups: list[AnyChunk] = []
+        for chunk in moving:
+            groups.append(GroupChunk(b"FOR8", b"PING", [chunk]))
+        self._root.chunks[position:position] = groups
+        self._scan_instances()
 
     def metadata(self) -> str | None:
         try:
