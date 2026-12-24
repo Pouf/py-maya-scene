@@ -256,9 +256,9 @@ def make_joint(
     selected: list[Node],
     flags: dict[str, Any],
 ) -> Node:
-    """A joint under the selected joint, or the world, at a place in the
-    world, or in its parent with `relative`, its parent's scale driving its
-    inverse scale."""
+    """A joint under the transform of the DAG node selected, or the world,
+    at a place in the world, or in its parent with `relative`. The scale
+    of a parent joint drives its inverse scale."""
     check_flags(
         "joint",
         flags,
@@ -273,12 +273,15 @@ def make_joint(
             "degreeOfFreedom",
         ),
     )
-    parent = selected[0] if len(selected) == 1 and selected[0].type == "joint" else None
+    held = [node for node in selected if node.is_dag]
+    if len(held) > 1 and len(held) == len(selected):
+        raise RuntimeError("Only one transform or joint can be selected for creation")
     if len(selected) > 1:
         raise NotImplementedError("joint with several nodes selected")
-    if selected and parent is None and selected[0].is_dag:
-        # Maya puts the joint under what is selected
-        raise NotImplementedError(f"joint with {selected[0].name} selected, no joint")
+    parent = held[0] if held else None
+    if parent is not None and parent._is_shape:
+        # Under the transform of a shape
+        parent = parent.parent
     scene = names.scene
     name = named(names, flags, in_namespace(names, "joint"))
     made = _create(names, wiring, "joint", name, names.name(parent) if parent else None)
@@ -300,7 +303,7 @@ def make_joint(
     write(wiring(), made, values)
     if flags.get("radius") is not None:
         set_attr(wiring(), (f"{names.name(made)}.radius", float(flags["radius"])), {})
-    if parent is not None:
+    if parent is not None and parent.type == "joint":
         connect_attr(
             scene,
             wiring(),

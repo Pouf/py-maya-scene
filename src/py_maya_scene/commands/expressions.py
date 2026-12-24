@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from ..resolvers.attribute_specs import NUMBER_KINDS
 from .edits import _conversion, _end, _new_name, connect_attr, link, next_name
 from .flags import check_flags, strings
-from .key_edits import _driver
 from .names import in_namespace
 from .node_edits import _free_name
 
@@ -228,7 +227,7 @@ def expression(
         ends[name] = (plug, attribute)
         table = outputs if name in written else inputs
         table.setdefault(name, len(table))
-        if name in written and _driver(wiring, attribute) is not None:
+        if name in written and wiring.into(attribute) is not None:
             controlled.append(
                 "Attribute already controlled by an expression, keyframe, or "
                 f"other connection: {use.token.text}"

@@ -17,6 +17,7 @@ from ..models.rename import _check_free, numbered
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
 from ..resolvers.default_nodes import STARTUP_NODES
+from ..resolvers.file_attributes import maya_year
 from ..storage.ma import (
     AT_CODES,
     AT_NAMES,
@@ -33,8 +34,13 @@ from .attributes import (
     _drivers,
     _enum_fields,
     _limits,
+    _own_limits,
     _plug,
     _resolved,
+    get_attr,
+    locked,
+    mirrored,
+    stands_for,
     within_limits,
 )
 from .connections import CONVERSIONS, Plug, instanced, plug_at
@@ -170,6 +176,13 @@ def _set_value(
     spec = attribute.spec
     if spec is None or spec.kind in ("", "other"):
         raise NotImplementedError(f"setAttr on {name}, of no known kind")
+    stood = mirrored(wiring, attribute)
+    if stood is not None and attribute._is_numeric():
+        # Within the limits of the proxy, the value goes to the plug it
+        # stands for
+        _numbers(attribute, name, values, bool(flags.get("clamp")))
+        _set_value(wiring, stood, name, values, flags)
+        return
     node = attribute.node
     if node.name == "renderLayerManager" and spec.short_name == "crl":
         # Maya takes the number of a render layer only
@@ -243,16 +256,40 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
         )
     if values:
         _set_value(wiring, attribute, name, values, flags)
+    # The plug a proxy stands for holds the lock of both. From Maya 2023 on
+    # the two share whether they are keyable and in the channel box too
+    stood = stands_for(wiring, attribute)
+    shown = [attribute]
+    if stood is not None and maya_year(attribute.node.scene.version) > 2022:
+        shown.append(stood)
     try:
         if "lock" in flags:
-            attribute.locked = bool(flags["lock"])
-        # The channel box wins when both are asked
-        if "keyable" in flags:
-            attribute.keyable = bool(flags["keyable"])
-        if "channelBox" in flags:
-            attribute.channel_box = bool(flags["channelBox"])
+            holder = attribute if stood is None else stood
+            holder.locked = bool(flags["lock"])
+        for one in shown:
+            # The channel box wins when both are asked
+            if "keyable" in flags:
+                one.keyable = bool(flags["keyable"])
+            if "channelBox" in flags:
+                one.channel_box = bool(flags["channelBox"])
     except ValueError as error:
         raise RuntimeError(f"setAttr: {error}") from None
+    if "keyable" in flags:
+        for one in shown:
+            _keep_keyable(one, bool(flags["keyable"]))
+
+
+def _keep_keyable(attribute: Attribute, keyable: bool) -> None:
+    """Maya keeps whether an attribute a node was given is keyable with
+    the attribute itself, in its `addAttr`."""
+    spec = attribute.spec
+    node = attribute.node
+    if spec is None or len(attribute._path) != 1 or attribute._path[0][1] is not None:
+        return
+    added = node._added_attr(spec.short_name)
+    if added is not None and added.has(sc.KEYABLE) != keyable:
+        flags = _with(added, sc.KEYABLE, keyable)
+        node.scene._edit_attribute(node, added._replace(flags=flags))
 
 
 def _free_name(scene: Scene, node: Node, name: str) -> str:
@@ -723,7 +760,7 @@ def disconnect_attr(
             f"There is no connection from '{args[0]}' to '{args[1]}' to disconnect"
         )
     position, element = found
-    if element.locked:
+    if locked(wiring, element):
         raise RuntimeError(
             f"The attribute '{args[1]}' is locked and cannot be disconnected."
         )
@@ -994,7 +1031,7 @@ class Compound:
         return found
 
 
-def _new_attr(flags: dict[str, Any]) -> Attr:
+def _new_attr(flags: dict[str, Any], proxy: bool = False) -> Attr:
     """The attribute `addAttr` makes of its flags, with what Maya adds to
     them: limits for the kinds that have their own, no storage for a
     message, no reading of a multi whose indices do not matter."""
@@ -1005,6 +1042,8 @@ def _new_attr(flags: dict[str, Any]) -> Attr:
     for flag in _ADD_STATES:
         if flag in flags:
             values[_ADD_SHORT[flag]] = ["true" if flags[flag] else "false"]
+    if proxy:
+        values["-uap"] = ["true"]
     if "category" in flags:
         values["-ct"] = strings((flags["category"],))
     name = flags.get("longName", flags.get("shortName"))
@@ -1097,9 +1136,11 @@ def add_attr(
     pending: dict[tuple[int, str], Compound],
     args: tuple[Any, ...],
     flags: dict[str, Any],
-) -> None:
+    proxy: bool = False,
+) -> list[Node]:
+    """Returns the nodes that took the attribute."""
     check_flags("addAttr", flags, _ADD_FLAGS)
-    attr = _new_attr(flags)
+    attr = _new_attr(flags, proxy)
     nodes = [names.one(name) for name in strings(args)]
     if len({id(node) for node, _ in nodes}) < len(nodes):
         # Maya 2022 adds the attribute twice to a node named twice
@@ -1134,6 +1175,68 @@ def add_attr(
             for made in attrs:
                 pending.pop((id(node), made.long_name), None)
             scene._add_attributes(node, attrs)
+    return taken
+
+
+# The limits a proxy takes from the plug it stands for, by `addAttr` flag
+_PROXY_LIMITS = {
+    "hasMinValue": "minValue",
+    "hasMaxValue": "maxValue",
+    "hasSoftMinValue": "softMinValue",
+    "hasSoftMaxValue": "softMaxValue",
+}
+
+
+def add_proxy(
+    scene: Scene,
+    names: Names,
+    wiring: Wiring,
+    pending: dict[tuple[int, str], Compound],
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+) -> None:
+    """`addAttr -proxy`. An attribute with the type, default, limits and
+    enum names of the plug named, which that plug then drives. Maya gives
+    and takes the values of the plug through it."""
+    check_flags("addAttr", flags, ("proxy", "longName", "shortName", "keyable"))
+    plug = str(flags["proxy"])
+    node_name, _, attribute = plug.partition(".")
+    node, _ = names.one(node_name)
+    if not attribute or not has_attribute(node, attribute):
+        raise RuntimeError(
+            f"The {node.type} '{node_name}' has no '{attribute}' attribute."
+        )
+    stood = node.attr(attribute)
+    spec = stood.spec
+    if spec is None or spec.children or stood._is_array():
+        # Maya cannot read back the proxy of a compound it writes
+        raise NotImplementedError(f"addAttr with a proxy of {plug}")
+    if not stood._is_numeric():
+        raise NotImplementedError(f"addAttr with a proxy of {plug}, no number")
+    made: dict[str, Any] = {}
+    for flag in ("longName", "shortName"):
+        if flag in flags:
+            made[flag] = flags[flag]
+    made["keyable"] = bool(flags.get("keyable", True))
+    made["attributeType"] = get_attr(wiring, (plug,), {"type": True})
+    if node._added_attr(spec.short_name) is not None:
+        for has, limit in _PROXY_LIMITS.items():
+            if query_attr(names, (plug,), {has: True}):
+                made[limit] = query_attr(names, (plug,), {limit: True})
+        default = query_attr(names, (plug,), {"defaultValue": True})
+        if default:
+            made["defaultValue"] = default
+        fields = query_attr(names, (plug,), {"enumName": True})
+        if fields:
+            made["enumName"] = fields
+    elif spec.kind == "enum" or any(
+        number is not None for number in _own_limits(stood).values()
+    ):
+        # The limits and names of an attribute of the node type
+        raise NotImplementedError(f"addAttr with a proxy of {plug}")
+    name = made.get("longName", made.get("shortName"))
+    for taken in add_attr(scene, names, pending, args, made, True):
+        connect_attr(scene, wiring, (plug, f"{names.name(taken)}.{name}"), {})
 
 
 _NOT_NUMBERS = frozenset(("message", "matrix", "fltMatrix"))
@@ -1146,6 +1249,7 @@ _ADD_STATE_BITS = {
     "writable": sc.WRITABLE,
     "usedAsColor": sc.USED_AS_COLOR,
     "usedAsFilename": sc.USED_AS_FILENAME,
+    "usedAsProxy": sc.USED_AS_PROXY,
     "multi": sc.MULTI,
     "cachedInternally": sc.CACHED_INTERNALLY,
     "internalSet": sc.INTERNAL_SET,
@@ -1240,7 +1344,7 @@ def _type_names(attr: Attr) -> tuple[str, list[str]]:
 
 def query_attr(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """`addAttr -query`. Numbers are in centimetres, radians and seconds."""
-    check_flags("addAttr", flags, (*_ADD_FLAGS, *_HAS_LIMITS, "exists"))
+    check_flags("addAttr", flags, (*_ADD_FLAGS, *_HAS_LIMITS, "exists", "usedAsProxy"))
     if len(flags) != 1:
         raise NotImplementedError("addAttr query of several flags")
     (flag,) = flags
@@ -1434,7 +1538,7 @@ def delete_attr(
             raise RuntimeError(
                 f"'{path}' is locked and may not have attributes deleted.\n{nothing}"
             )
-        if attribute.locked:
+        if locked(wiring, attribute):
             raise RuntimeError(f"'{text}' is locked and may not be removed.\n{nothing}")
         if added.used_as_filename:
             raise NotImplementedError(f"deleteAttr of {text}, which holds a file name")

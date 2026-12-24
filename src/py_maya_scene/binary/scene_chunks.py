@@ -346,9 +346,18 @@ ROTATE_ORDERS = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
 def rotation_quaternion(xform: Xform) -> tuple[float, float, float, float]:
     """The rotation of an `xform` as a quaternion (x, y, z, w), which `.mb`
     stores after the inverse scale and `.ma` leaves out."""
+    return angles_quaternion(xform.rotate, xform.rotate_order)
+
+
+def angles_quaternion(
+    angles: Sequence[float], order: int
+) -> tuple[float, float, float, float]:
+    """The quaternion (x, y, z, w) of angles in a rotate order, as Maya
+    makes it, a quaternion per axis in turn. Its sign follows the angles, a
+    whole turn more on one axis gives the opposite quaternion."""
     x, y, z, w = 0.0, 0.0, 0.0, 1.0
-    for axis in ROTATE_ORDERS[xform.rotate_order]:
-        angle = xform.rotate["xyz".index(axis)] / 2
+    for axis in ROTATE_ORDERS[order]:
+        angle = angles["xyz".index(axis)] / 2
         s, c = math.sin(angle), math.cos(angle)
         a = (
             s if axis == "x" else 0.0,
@@ -617,6 +626,7 @@ class AddedAttribute(NamedTuple):
     disconnect_behaviour: int = 2
     nice_name: str | None = None
     categories: tuple[str, ...] = ()
+    used_as_proxy: bool = False
 
 
 # `ATTR` type code > `addAttr -at` name and the value kind specs give it
@@ -853,6 +863,7 @@ def added_attribute(attr: Attr) -> AddedAttribute:
         attr.disconnect_behaviour,
         attr.nice_name,
         attr.categories,
+        attr.has(USED_AS_PROXY),
     )
 
 

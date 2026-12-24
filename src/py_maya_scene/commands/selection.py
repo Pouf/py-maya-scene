@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable, Tuple
 from ..data.node_types import DEFAULT_NODES
 from .connections import members_of
 from .flags import check_flags, strings
-from .nodes import _intermediate, is_a
+from .nodes import _intermediate, is_a, is_startup
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -27,6 +27,7 @@ _SELECT_FLAGS = (
     "hierarchy",
     "noExpand",
     "allDagObjects",
+    "all",
 )
 
 
@@ -72,10 +73,114 @@ class Selection:
         self._entries = [(node, "") for node in nodes]
         self._paths = {}
 
+    def follow(self, copies: list[tuple[Node, Node, str]]) -> None:
+        """Select the copies of the nodes that were selected, as `duplicate`
+        and `instance` do, each a node, its copy and the path the copy is
+        selected by when not its first. The selection stays when they copy
+        none of it."""
+        selected = {id(node) for node, component in self.entries() if not component}
+        taken = [copy for copy in copies if id(copy[0]) in selected]
+        if not taken:
+            return
+        self.take(*[copy for _, copy, _ in taken])
+        for _, copy, path in taken:
+            if path:
+                self._paths[id(copy)] = path
+
     def take_paths(self, *named: tuple[Node, str]) -> None:
         """Select only instances, each node by one of its paths."""
         self._entries = [(node, "") for node, _ in named]
         self._paths = {id(node): path for node, path in named}
+
+
+def pick_walk(
+    names: Names, selection: Selection, args: tuple[Any, ...], flags: dict[str, Any]
+) -> list[str] | None:
+    """Select the parent of a node with `up`, its first child with `down`,
+    the next or the previous of its siblings with `right` and `left`, which
+    go round. A node with no parent or no child stays. Given no node, the
+    first node of the world Maya did not make, whatever the direction."""
+    check_flags("pickWalk", flags, ("direction",))
+    direction = flags.get("direction", "right")
+    if direction not in ("up", "down", "left", "right"):
+        raise NotImplementedError(f"pickWalk {direction}")
+    if not strings(args):
+        for node in _world(names):
+            if DEFAULT_NODES.get(node.name) != node.type:
+                selection.take(node)
+                return [names.name(node)]
+        return None
+    walked = []
+    world: list[Node] | None = None
+    for word in strings(args):
+        node, path = names.one(word)
+        if not node.is_dag or "." in word or "->" in path:
+            raise NotImplementedError(f"pickWalk from {word}")
+        found = (node, path)
+        under = path.rpartition("|")[0]
+        # The parent on the path given, an instance has several
+        above = names.one(under)[0] if under else None
+        if direction == "up":
+            if above is not None:
+                found = (above, under)
+        elif direction == "down":
+            if node.children:
+                found = (node.children[0], f"{path}|{node.children[0].name}")
+        else:
+            # The nodes of the world go round too, Maya's cameras first
+            if above is not None:
+                beside = above.children
+            else:
+                if world is None:
+                    world = _world(names)
+                beside = world
+            place = [index for index, child in enumerate(beside) if child is node][0]
+            step = 1 if direction == "right" else -1
+            other = beside[(place + step) % len(beside)]
+            found = (other, f"{under}|{other.name}")
+        if found not in walked:
+            walked.append(found)
+    selection.take_paths(*walked)
+    return [names.name(node, path) for node, path in walked]
+
+
+def _world(names: Names) -> list[Node]:
+    return [node for node in names.nodes if node.is_dag and node.parent is None]
+
+
+class Hilited:
+    """The nodes `hilite` marks, in the order they were, none once a file
+    opens. Maya does not save them."""
+
+    def __init__(self) -> None:
+        self._nodes: list[tuple[Node, str]] = []
+
+    def texts(self, names: Names) -> list[str]:
+        self._nodes = [named for named in self._nodes if id(named[0]) in names.order]
+        return [names.name(node, path) for node, path in self._nodes]
+
+    def run(
+        self,
+        names: Names,
+        args: tuple[Any, ...],
+        flags: dict[str, Any],
+        selection: Selection,
+    ) -> None:
+        """A node Maya hilites leaves the selection."""
+        check_flags("hilite", flags, ("replace", "toggle", "unHilite"))
+        picked = []
+        for word in strings(args):
+            picked += names.pick(word)
+        if flags.get("replace"):
+            self._nodes = []
+        for named in picked:
+            known = [other for other in self._nodes if other[0] is named[0]]
+            if known and (flags.get("unHilite") or flags.get("toggle")):
+                self._nodes.remove(known[0])
+            elif not known and not flags.get("unHilite"):
+                self._nodes.append(named)
+        hilited = {id(node) for node, _ in self._nodes}
+        selection._entries = [e for e in selection.entries() if id(e[0]) not in hilited]
 
 
 def _members(names: Names, wiring: Wiring, node: Node) -> list[Selected]:
@@ -92,14 +197,14 @@ def _gathered(
 ) -> list[Selected]:
     """`entries` with `picked` added in turn. A node named goes last, one
     selected already too, what comes along with it stays where it is."""
-    found = list(entries)
+    found = dict.fromkeys(entries)
     for number, entry in enumerate(picked):
         if entry in found:
             if number in along:
                 continue
-            found.remove(entry)
-        found.append(entry)
-    return found
+            del found[entry]
+        found[entry] = None
+    return list(found)
 
 
 def select(
@@ -120,7 +225,11 @@ def select(
     # The places in `picked` of what comes along with a name, under it or
     # in the set it names
     along: set[int] = set()
-    if flags.get("allDagObjects"):
+    if flags.get("all"):
+        # The nodes Maya does not make itself, those outside the DAG first
+        loose = [n for n in names.nodes if not n.is_dag and not is_startup(n)]
+        picked += [(node, "") for node in loose]
+    if flags.get("allDagObjects") or flags.get("all"):
         top = [
             node
             for node in names.nodes
@@ -173,5 +282,5 @@ def select(
             else:
                 toggled[entry] = None
         selection._entries = list(toggled)
-    elif words or flags.get("allDagObjects"):
+    elif words or flags.get("allDagObjects") or flags.get("all"):
         selection._entries = _gathered([], picked, along)

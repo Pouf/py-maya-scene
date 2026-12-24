@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import os
 import re
-from typing import TYPE_CHECKING, Any, List, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Tuple
 
 from ..binary.scene_chunks import ReferenceEdits
 from .flags import check_flags, strings
 from .nodes import long_name
 
 if TYPE_CHECKING:
-    from ..binary.scene_chunks import ReferenceEdit
+    from ..binary.scene_chunks import ReferenceEdit, ReferenceEdits
+    from ..models.attribute import Attribute
     from ..models.reference import Reference
     from ..models.scene import Scene
+    from .connections import Wiring
     from .names import Names
 
 _PLACEHOLDER = re.compile(r"(?:phl|placeHolderList)\[([0-9]+)\]")
@@ -199,6 +201,144 @@ def _edits(
                     if shown is not None:
                         found.append((_EDIT_COMMANDS[edit.kind], shown))
     return found
+
+
+def _ends(edit: ReferenceEdit) -> list[tuple[str, str | None]]:
+    """The nodes an edit is about, each with its attribute if it names one."""
+    texts = edit.strings
+    if edit.kind == 0:
+        return [(texts[0], None)]
+    if edit.kind in (3, 5):
+        plugs = texts[:2] if edit.kind == 3 else texts[1:2]
+        if edit.kind == 5 and edit.side == 0:
+            plugs = texts[1:3]
+        found: list[tuple[str, str | None]] = []
+        for plug in plugs:
+            node, _, attribute = plug.partition(".")
+            found.append((node, attribute))
+        return found
+    return [(texts[0], texts[1])]
+
+
+def _named_by(target: str, node: str, attribute: str | None) -> bool:
+    """Whether a name a command gives, of a node or a plug, by its path or
+    the end of it, is that of a node of an edit."""
+    wanted, dot, plug = target.partition(".")
+    if dot and plug != attribute:
+        return False
+    if wanted.startswith("|"):
+        return wanted == node
+    return node.lstrip("|") == wanted or node.endswith("|" + wanted)
+
+
+def reference_edit(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+) -> None:
+    """`referenceEdit -removeEdits` drops the edits a file holds for a
+    reference, those of a reference node, of a node or of a plug, of one
+    `editCommand` or of all. A file's references are not loaded, and Maya
+    then counts every edit as successful, so `successfulEdits` picks them
+    and `failedEdits` none."""
+    handled = (
+        "removeEdits",
+        "failedEdits",
+        "successfulEdits",
+        "editCommand",
+        "onReferenceNode",
+    )
+    check_flags("referenceEdit", flags, handled)
+    if not flags.get("removeEdits"):
+        raise NotImplementedError(f"referenceEdit with {sorted(flags)}")
+    scene = names.scene
+    references = {reference.node for reference, _ in file_names(scene)}
+    only = flags.get("onReferenceNode")
+    if only is not None and only not in references:
+        raise RuntimeError("'-orn/-onReferenceNode' requires a valid reference node.")
+    command = flags.get("editCommand")
+    known = set(_EDIT_COMMANDS.values()) - {"lock", "unlock"}
+    if command is not None and command not in known:
+        raise NotImplementedError(f"referenceEdit -editCommand {command}")
+    targets = []
+    for target in strings(args):
+        node_name = target.partition(".")[0]
+        if node_name not in references and names.find(node_name):
+            if command in (None, "connectAttr", "disconnectAttr"):
+                # Maya then drops more than the connections of that plug
+                raise NotImplementedError(f"referenceEdit of {target}, a local node")
+            continue
+        targets.append(target)
+    if not flags.get("successfulEdits"):
+        return
+    changed, loose = _dropped(scene, only, command, targets)
+    if loose:
+        _free_placeholders(names, wiring(), references, loose)
+    for attribute, edits in changed:
+        attribute._store(edits)
+
+
+def _dropped(
+    scene: Scene, only: str | None, command: str | None, targets: list[str]
+) -> tuple[list[tuple[Attribute, ReferenceEdits]], set[str]]:
+    """Take the edits picked out of the edits of the scene. Returns the
+    attributes to store again with their edits, and the placeholders the
+    connection edits taken went through."""
+    changed = []
+    loose: set[str] = set()
+    for attribute, edits in scene.reference_edits():
+        gone = False
+        for section in edits.sections:
+            for group_node, group in section:
+                if only is not None and group_node != only:
+                    continue
+                kept = []
+                for one in group:
+                    wanted = command is None or _EDIT_COMMANDS.get(one.kind) == command
+                    if not (wanted and _picked(one, group_node, targets)):
+                        kept.append(one)
+                        continue
+                    gone = True
+                    if one.kind == 5:
+                        held = one.strings[3:5] if one.side == 0 else one.strings[2:3]
+                        loose.update(held)
+                group[:] = kept
+        if gone:
+            changed.append((attribute, edits))
+    return changed, loose
+
+
+def _free_placeholders(
+    names: Names, wiring: Wiring, references: set[str], loose: set[str]
+) -> None:
+    """The placeholders of the connections dropped lose what they held."""
+    records = []
+    owners = {text.partition(".")[0] for text in loose}
+    for name in sorted(owners & references):
+        node, _ = names.one(name)
+        for position, source, destination in list(wiring.entries(node)):
+            held = False
+            for plug in (source, destination):
+                match = _PLACEHOLDER.fullmatch(plug.attribute)
+                if plug.node is node and match is not None:
+                    held = held or f"{name}.placeHolderList[{match[1]}]" in loose
+            record = wiring.record(position)
+            if held and record is not None:
+                records.append(record)
+                wiring.drop(position)
+    if records:
+        names.scene._disconnect_all(records)
+
+
+def _picked(edit: ReferenceEdit, group_node: str, targets: list[str]) -> bool:
+    for target in targets:
+        if target == group_node:
+            return True
+        for node, attribute in _ends(edit):
+            if _named_by(target, node, attribute):
+                return True
+    return False
 
 
 _QUERY_FLAGS = (

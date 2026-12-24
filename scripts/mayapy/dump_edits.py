@@ -8232,6 +8232,2318 @@ CASES["names"] += [
 ]
 
 
+# Rotations of constraints and of edits with wide turns, sheared parents and rotate orders
+
+
+def turned(name, rotate, order=0, parent=None, **more):
+    """A transform with a rotate order and wide angles, in radians."""
+    flags = {"name": name}
+    if parent is not None:
+        flags["parent"] = parent
+    calls = [create("transform", **flags), set_attr(name + ".rotateOrder", order)]
+    calls.append(set_attr(name + ".rotate", *rotate))
+    for attribute, values in sorted(more.items()):
+        calls.append(set_attr(name + "." + attribute, *values))
+    return calls
+
+
+def rotations(*names):
+    calls = []
+    for name in names:
+        calls.append(("getAttr", [name + ".rotate"], {}))
+        calls.append(
+            ("xform", [name], {"query": True, "matrix": True, "worldSpace": True})
+        )
+    return calls
+
+
+WIDE_TARGETS = (
+    turned("wideGoal", (2.6, -1.9, 4.1), 3, translate=(1, 2, 3))
+    + turned("wideOther", (-3.0, 0.4, 1.2), 5, translate=(-2, 0, 1))
+    + turned("wideBase", (0.7, 2.9, -1.1), 1)
+)
+SHEARED = (
+    turned(
+        "shearHold", (0.5, -0.9, 0.3), 0, scale=(1.5, 0.6, 2.0), shear=(0.2, -0.3, 0.1)
+    )
+    + turned("shearGoal", (1.9, 0.4, -2.2), 2, "shearHold", translate=(1, 0, 2))
+    + turned(
+        "shearBase",
+        (-0.6, 1.2, 0.8),
+        0,
+        scale=(0.7, 1.8, 1.1),
+        shear=(-0.25, 0.15, 0.3),
+    )
+)
+CASES["transforms"] += [
+    (
+        "orient to a wide turn in a rotate order",
+        WIDE_TARGETS
+        + turned("wideDriven", (0.3, -0.2, 0.5), 4, "wideBase")
+        + [("orientConstraint", ["wideGoal", "wideDriven"], {})],
+        rotations("wideDriven"),
+    ),
+    (
+        "orient keeping an offset in a rotate order",
+        WIDE_TARGETS
+        + turned("wideDriven", (0.3, -0.2, 0.5), 4, "wideBase")
+        + [("orientConstraint", ["wideGoal", "wideDriven"], {"maintainOffset": True})],
+        rotations("wideDriven")
+        + [("getAttr", ["wideDriven_orientConstraint1.offset"], {})],
+    ),
+    (
+        "parent constrain keeping an offset in a rotate order",
+        WIDE_TARGETS
+        + turned("wideDriven", (0.3, -0.2, 0.5), 2, "wideBase", translate=(3, 1, -2))
+        + [("parentConstraint", ["wideGoal", "wideDriven"], {"maintainOffset": True})],
+        rotations("wideDriven")
+        + [
+            (
+                "getAttr",
+                ["wideDriven_parentConstraint1.target[0].targetOffsetRotate"],
+                {},
+            ),
+            (
+                "getAttr",
+                ["wideDriven_parentConstraint1.target[0].targetOffsetTranslate"],
+                {},
+            ),
+        ],
+    ),
+    (
+        "orient to two targets turned far apart",
+        WIDE_TARGETS
+        + turned("wideDriven", (0.3, -0.2, 0.5), 0, "wideBase")
+        + [
+            ("orientConstraint", ["wideGoal", "wideDriven"], {"weight": 1.0}),
+            ("orientConstraint", ["wideOther", "wideDriven"], {"weight": 0.4}),
+        ],
+        rotations("wideDriven"),
+    ),
+    (
+        "constrain between sheared parents",
+        SHEARED
+        + turned("shearDriven", (0.2, 0.1, -0.4), 0, "shearBase", translate=(1, 1, 1))
+        + turned("shearOther", (0.2, 0.1, -0.4), 3, "shearBase", translate=(2, 0, 1))
+        + [
+            ("parentConstraint", ["shearGoal", "shearDriven"], {}),
+            ("orientConstraint", ["shearGoal", "shearOther"], {"maintainOffset": True}),
+        ],
+        rotations("shearDriven", "shearOther")
+        + [("getAttr", ["shearOther_orientConstraint1.offset"], {})],
+    ),
+    (
+        "constrain a sheared child keeping its offset",
+        SHEARED
+        + turned("shearDriven", (0.2, 0.1, -0.4), 1, "shearBase", translate=(1, 1, 1))
+        + [
+            ("parentConstraint", ["shearGoal", "shearDriven"], {"maintainOffset": True})
+        ],
+        rotations("shearDriven")
+        + [
+            (
+                "getAttr",
+                ["shearDriven_parentConstraint1.target[0].targetOffsetRotate"],
+                {},
+            )
+        ],
+    ),
+    (
+        "turn by a matrix and by angles past a half turn",
+        turned("wideBase", (0.7, 2.9, -1.1), 1)
+        + turned("byMatrix", (2.8, -2.6, 3.0), 2, "wideBase")
+        + turned("byWorldMatrix", (2.8, -2.6, 3.0), 4, "wideBase")
+        + turned("byRelative", (2.8, -2.6, 3.0), 3, "wideBase")
+        + turned("byObject", (2.8, -2.6, 3.0), 5, "wideBase")
+        + turned("byXform", (2.8, -2.6, 3.0), 1, "wideBase")
+        + turned("byWorld", (2.8, -2.6, 3.0), 2, "wideBase")
+        + turned("byAbsolute", (2.8, -2.6, 3.0), 0, "wideBase")
+        + [
+            (
+                "xform",
+                ["byMatrix"],
+                {"matrix": [0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 0, 1, 2, 3, 1]},
+            ),
+            (
+                "xform",
+                ["byWorldMatrix"],
+                {
+                    "matrix": [0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 0, 1, 2, 3, 1],
+                    "worldSpace": True,
+                },
+            ),
+            ("rotate", [2.5, -2.0, 1.5, "byRelative"], {"relative": True}),
+            (
+                "rotate",
+                [2.5, -2.0, 1.5, "byObject"],
+                {"relative": True, "objectSpace": True},
+            ),
+            ("xform", ["byXform"], {"rotation": (2.5, -2.0, 1.5), "relative": True}),
+            ("rotate", [2.5, -2.0, 1.5, "byWorld"], {"worldSpace": True}),
+            ("xform", ["byAbsolute"], {"rotation": (5.5, -4.0, 0.5)}),
+        ],
+        [
+            ("getAttr", [name + ".rotate"], {})
+            for name in (
+                "byMatrix",
+                "byWorldMatrix",
+                "byRelative",
+                "byObject",
+                "byXform",
+                "byWorld",
+                "byAbsolute",
+            )
+        ],
+    ),
+    (
+        "change the rotate order of a wide turn",
+        turned("orderSame", (2.8, -2.6, 3.0), 2)
+        + turned("orderNew", (2.8, -2.6, 3.0), 2)
+        + turned("orderParent", (0.7, 2.9, -1.1), 1)
+        + turned("orderMoved", (2.8, -2.6, 3.0), 4)
+        + [
+            ("xform", ["orderSame"], {"rotateOrder": "zxy", "preserve": True}),
+            ("xform", ["orderNew"], {"rotateOrder": "yzx", "preserve": True}),
+            parent("orderMoved", "orderParent"),
+        ],
+        [
+            ("getAttr", [name + ".rotate"], {})
+            for name in ("orderSame", "orderNew", "orderMoved")
+        ],
+    ),
+]
+CASES["names"] += [
+    (
+        "keys of a node with several curves",
+        [
+            create("transform", name="manyKeys"),
+            ("setKeyframe", ["manyKeys.rotateY"], {"time": 3, "value": 1}),
+            ("setKeyframe", ["manyKeys.rotateX"], {"time": 7, "value": 2}),
+            ("setKeyframe", ["manyKeys.rotateX"], {"time": 1, "value": 2}),
+            ("setKeyframe", ["manyKeys.translateZ"], {"time": 5, "value": 2}),
+            ("setKeyframe", ["manyKeys.visibility"], {"time": 9, "value": 1}),
+            add("manyKeys", longName="zed", keyable=True),
+            add("manyKeys", longName="abc", keyable=True),
+            ("setKeyframe", ["manyKeys.zed"], {"time": 11, "value": 1}),
+            ("setKeyframe", ["manyKeys.abc"], {"time": 13, "value": 1}),
+            ("setKeyframe", ["manyKeys.scaleX"], {"time": 15, "value": 1}),
+        ],
+        [
+            ("keyframe", ["manyKeys"], {"query": True, "timeChange": True}),
+            ("keyframe", ["manyKeys"], {"query": True, "name": True}),
+            ("keyframe", ["manyKeys"], {"query": True, "keyframeCount": True}),
+            ("keyframe", ["manyKeys.rotate"], {"query": True, "timeChange": True}),
+            ("keyTangent", ["manyKeys"], {"query": True, "inTangentType": True}),
+            ("findKeyframe", ["manyKeys"], {"which": "first"}),
+            ("findKeyframe", ["manyKeys"], {"which": "last"}),
+        ],
+    ),
+    (
+        "a joint under what is selected",
+        [
+            create("transform", name="jointHome"),
+            set_attr("jointHome.translate", 1, 2, 3),
+            set_attr("jointHome.rotate", 0, 90, 0),
+            set_attr("jointHome.scale", 2, 2, 2),
+            create("locator", name="jointLocShape", parent="jointHome"),
+            select("jointHome"),
+            ("joint", [], {"name": "underTransform", "position": (4, 2, 3)}),
+            select("jointLocShape"),
+            ("joint", [], {"name": "underShape"}),
+            select("cubeSet", noExpand=True),
+            ("joint", [], {"name": "withSet"}),
+            select("jointHome", "grpA"),
+            ("joint", [], {"name": "withTwo"}),
+        ],
+        under("jointHome")
+        + [
+            ("ls", ["underTransform", "underShape", "withSet"], {"long": True}),
+            ("xform", ["underTransform"], {"query": True, "translation": True}),
+            (
+                "listConnections",
+                ["underTransform"],
+                {"connections": True, "plugs": True},
+            ),
+            ("getAttr", ["underTransform.jointOrient"], {}),
+        ],
+    ),
+]
+CASES["queries"] += [
+    (
+        "set a proxy attribute within its limits",
+        [
+            add("direct", longName="mirror", proxy="shown.ranged"),
+            set_attr("direct.mirror", 0.015),
+        ],
+        [
+            ("getAttr", ["direct.mirror"], {}),
+            ("getAttr", ["shown.ranged"], {}),
+            ("listConnections", ["shown.ranged"], {"connections": True, "plugs": True}),
+        ],
+    ),
+]
+
+
+# Nodes in animation layers deleted, and targets added to a constraint
+CASES["layers"] += [
+    (
+        "delete a node animation layers drive",
+        [("delete", ["box"], {})],
+        [
+            ("ls", [], {"type": "animCurve"}),
+            ("ls", [], {"type": "animLayer"}),
+            ("ls", ["box*"], {}),
+        ],
+    ),
+]
+CASES["names"] += [
+    (
+        "constrain a node again to add a target",
+        [
+            create("transform", name="firstGoal"),
+            set_attr("firstGoal.translate", 1, 2, 3),
+            create("transform", name="secondGoal"),
+            set_attr("secondGoal.translate", 5, 0, 0),
+            create("transform", name="thirdGoal"),
+            set_attr("thirdGoal.translate", 0, 0, 9),
+            create("transform", name="twice"),
+            ("pointConstraint", ["firstGoal", "twice"], {}),
+            ("pointConstraint", ["secondGoal", "twice"], {"weight": 0.5}),
+            ("pointConstraint", ["thirdGoal", "twice_pointConstraint1"], {}),
+        ],
+        [
+            (
+                "pointConstraint",
+                ["twice_pointConstraint1"],
+                {"query": True, "targetList": True},
+            ),
+            (
+                "pointConstraint",
+                ["twice_pointConstraint1"],
+                {"query": True, "weightAliasList": True},
+            ),
+            ("getAttr", ["twice.translate"], {}),
+            ("getAttr", ["twice_pointConstraint1.restTranslate"], {}),
+            ("ls", [], {"type": "constraint"}),
+            ("listAttr", ["twice_pointConstraint1"], {"userDefined": True}),
+        ],
+    ),
+]
+
+
+def where(*names):
+    """Where transforms are, in their parent and in the world."""
+    calls = []
+    for name in names:
+        for flag in ("translation", "rotation", "scale"):
+            calls.append(("xform", [name], {"query": True, flag: True}))
+            calls.append(
+                ("xform", [name], {"query": True, "worldSpace": True, flag: True})
+            )
+        calls.append(("xform", [name], {"query": True, "matrix": True}))
+        calls.append(
+            ("xform", [name], {"query": True, "worldSpace": True, "matrix": True})
+        )
+    return calls
+
+
+def drives(*plugs):
+    """What drives plugs and their values at a few times."""
+    calls = []
+    for name in plugs:
+        calls.append(("listConnections", [name], {"source": True, "plugs": True}))
+        calls.append(("getAttr", [name], {}))
+        for time in (2.0, 9.5, 21.0):
+            calls.append(("getAttr", [name], {"time": time}))
+    return calls
+
+
+SELECTED_KEYS = [
+    (
+        "keyframe",
+        ["splineCurve"],
+        {"query": True, "selected": True, "valueChange": True},
+    ),
+    (
+        "keyframe",
+        ["splineCurve"],
+        {"query": True, "selected": True, "indexValue": True},
+    ),
+    (
+        "keyframe",
+        ["splineCurve"],
+        {"query": True, "selected": True, "timeChange": True},
+    ),
+    (
+        "keyframe",
+        ["splineCurve"],
+        {"query": True, "selected": True, "keyframeCount": True},
+    ),
+    ("keyframe", ["splineCurve"], {"query": True, "selected": True}),
+    ("keyframe", ["spline"], {"query": True, "selected": True, "name": True}),
+    ("keyframe", [], {"query": True, "selected": True, "name": True}),
+    ("keyframe", [], {"query": True, "selected": True, "valueChange": True}),
+    ("keyframe", [], {"query": True, "selected": True}),
+    ("keyframe", [], {"query": True, "name": True}),
+    ("keyframe", [], {"query": True, "keyframeCount": True}),
+    ("keyTangent", [], {"query": True, "global": True, "inTangentType": True}),
+    ("keyTangent", [], {"query": True, "global": True, "outTangentType": True}),
+    ("keyTangent", [], {"query": True, "global": True, "weightedTangents": True}),
+    ("findKeyframe", ["splineCurve"], {"time": (3,), "which": "next"}),
+    ("findKeyframe", ["splineCurve"], {"time": (3, 3), "which": "previous"}),
+    ("findKeyframe", ["splineCurve"], {"time": (5, 5), "which": "next"}),
+    ("findKeyframe", ["splineCurve"], {"time": (5, 5), "which": "previous"}),
+    ("findKeyframe", ["spline"], {"time": (100,), "which": "next"}),
+    ("findKeyframe", ["spline"], {"time": (-100,), "which": "previous"}),
+    ("findKeyframe", ["spline"], {"time": (3,), "which": "first"}),
+    ("findKeyframe", ["spline"], {"curve": True, "attribute": "translateX"}),
+    ("findKeyframe", ["spline"], {"curve": True}),
+    ("findKeyframe", ["spline"], {"curve": True, "attribute": "translateY"}),
+    ("findKeyframe", ["single"], {"curve": True}),
+]
+
+
+def keyed_flag(*calls):
+    """A visibility keyed twice and a call or more on its curve."""
+    made = [
+        ("setKeyframe", ["spline.visibility"], {"time": 1, "value": 1}),
+        ("setKeyframe", ["spline.visibility"], {"time": 5, "value": 0}),
+        ("setKeyframe", ["spline.visibility"], {"time": 9, "value": 1}),
+    ]
+    return made + list(calls)
+
+
+AUTO = {"inTangentType": "auto", "outTangentType": "auto"}
+SPLINE = {"inTangentType": "spline", "outTangentType": "spline"}
+CASES["curves"] += [
+    ("ask for the selected keys", [], SELECTED_KEYS),
+    (
+        "move the selected keys with none selected",
+        [
+            (
+                "keyframe",
+                [],
+                {"animation": "keys", "absolute": True, "valueChange": 0.0},
+            ),
+            (
+                "keyframe",
+                [],
+                {
+                    "animation": "keys",
+                    "option": "over",
+                    "relative": True,
+                    "timeChange": 2.0,
+                },
+            ),
+            ("keyframe", [], {"absolute": True, "option": "over", "time": (3.01,)}),
+            (
+                "keyframe",
+                ["splineCurve"],
+                {"animation": "keys", "absolute": True, "valueChange": 0.0},
+            ),
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "move the keys of objects by animation",
+        [
+            (
+                "keyframe",
+                ["splineCurve"],
+                {"animation": "objects", "relative": True, "valueChange": 1.0},
+            ),
+            (
+                "keyframe",
+                ["linearCurve"],
+                {"animation": "keysOrObjects", "relative": True, "valueChange": 1.0},
+            ),
+        ],
+        keys("splineCurve", "linearCurve"),
+    ),
+    (
+        "move every key over by option",
+        [
+            (
+                "keyframe",
+                ["splineCurve"],
+                {"option": "over", "relative": True, "timeChange": 1.5},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "move a key over the next by option",
+        [
+            (
+                "keyframe",
+                ["splineCurve"],
+                {
+                    "option": "over",
+                    "relative": True,
+                    "timeChange": 7.0,
+                    "index": (0, 0),
+                },
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "cut a key with no clear",
+        [("cutKey", ["splineCurve"], {"time": (5, 5), "option": "keys"})],
+        keys("splineCurve"),
+    ),
+    (
+        "cut the keys of a plug with no clear",
+        [("cutKey", ["spline.translateX"], {"option": "keys"})],
+        keys("linearCurve") + drives("spline.translateX"),
+    ),
+    (
+        "cut a curve with no flag",
+        [("cutKey", ["linearCurve"], {})],
+        keys("splineCurve") + drives("linear.translateX"),
+    ),
+    (
+        "cut a curve by option",
+        [("cutKey", ["linearCurve"], {"option": "curve"})],
+        keys("splineCurve") + drives("linear.translateX"),
+    ),
+    (
+        "cut a range by option curve",
+        [("cutKey", ["splineCurve"], {"time": (2, 6), "option": "curve"})],
+        keys("splineCurve"),
+    ),
+    (
+        "cut with ranges as text",
+        [
+            ("cutKey", ["splineCurve"], {"time": (":4",), "option": "keys"}),
+            ("cutKey", ["linearCurve"], {"time": ("6:",), "option": "keys"}),
+        ],
+        keys("splineCurve", "linearCurve"),
+    ),
+    (
+        "cut the keys of the selection with none",
+        [("cutKey", [], {"time": (":4",), "option": "keys"})],
+        keys("splineCurve"),
+    ),
+    (
+        "cut the keys of the selection",
+        [
+            ("select", ["spline", "linear"], {}),
+            ("cutKey", [], {"time": (":4",), "option": "keys"}),
+        ],
+        keys("splineCurve", "linearCurve"),
+    ),
+    (
+        "set the tangents of a flag",
+        keyed_flag(("keyTangent", ["spline.visibility"], AUTO)),
+        keys("spline.visibility"),
+    ),
+    (
+        "set the tangents of a flag but its steps",
+        keyed_flag(
+            ("keyTangent", ["spline.visibility"], dict(AUTO, stepAttributes=False))
+        ),
+        keys("spline.visibility"),
+    ),
+    (
+        "set the tangents of a flag and its steps",
+        keyed_flag(
+            ("keyTangent", ["spline.visibility"], dict(SPLINE, stepAttributes=True))
+        ),
+        keys("spline.visibility"),
+    ),
+    (
+        "set the tangents of a flag's curve but its steps",
+        keyed_flag(
+            ("keyTangent", ["spline_visibility"], dict(SPLINE, stepAttributes=False))
+        ),
+        keys("spline.visibility"),
+    ),
+    (
+        "set tangents but steps on a curve of numbers",
+        [
+            ("keyTangent", ["splineCurve"], dict(AUTO, stepAttributes=False)),
+            (
+                "keyTangent",
+                ["linearCurve"],
+                dict(SPLINE, stepAttributes=False, index=(1,)),
+            ),
+            ("keyTangent", ["stepCurve"], dict(AUTO, stepAttributes=False)),
+            ("keyTangent", ["flatCurve"], dict(SPLINE, stepAttributes=True)),
+        ],
+        keys("splineCurve", "linearCurve", "stepCurve", "flatCurve"),
+    ),
+    (
+        "set tangents but steps with none selected",
+        [("keyTangent", [], dict(AUTO, stepAttributes=False))],
+        keys("splineCurve"),
+    ),
+    (
+        "set tangents but steps on the selection",
+        [
+            ("select", ["spline"], {}),
+            ("keyTangent", [], dict(SPLINE, stepAttributes=False)),
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "set the tangents of objects by animation",
+        [
+            (
+                "keyTangent",
+                ["splineCurve"],
+                {
+                    "inTangentType": "linear",
+                    "outTangentType": "linear",
+                    "animation": "objects",
+                },
+            ),
+            (
+                "keyTangent",
+                ["flatCurve"],
+                {"edit": True, "weightedTangents": True, "animation": "objects"},
+            ),
+            (
+                "keyTangent",
+                ["linearCurve"],
+                {
+                    "inTangentType": "flat",
+                    "outTangentType": "flat",
+                    "animation": "keys",
+                },
+            ),
+        ],
+        keys("splineCurve", "flatCurve", "linearCurve"),
+    ),
+    (
+        "change the tangents new keys take",
+        [
+            (
+                "keyTangent",
+                [],
+                {"global": True, "inTangentType": "linear", "outTangentType": "step"},
+            ),
+            ("setKeyframe", ["spline.translateY"], {"time": 3, "value": 2.0}),
+            ("setKeyframe", ["spline.translateY"], {"time": 8, "value": 5.0}),
+        ],
+        keys("spline.translateY")
+        + [
+            ("keyTangent", [], {"query": True, "global": True, "inTangentType": True}),
+            ("keyTangent", [], {"query": True, "global": True, "outTangentType": True}),
+        ],
+    ),
+]
+
+EVERY_SET = [
+    ("listSets", [], {"allSets": True}),
+    ("listSets", [], {"allSets": True, "type": 1}),
+    ("listSets", [], {"allSets": True, "type": 2}),
+    ("listSets", [], {"allSets": True, "extendToShape": True}),
+]
+RELATIVE = [
+    ("namespace", [], {"query": True, "relativeNames": True}),
+    ("ls", [], {"type": "transform"}),
+    ("ls", [], {"type": "transform", "long": True}),
+    ("namespaceInfo", [], {"currentNamespace": True}),
+]
+CASES["names"] += [
+    (
+        "list every set",
+        [],
+        EVERY_SET + [("listSets", [], {"object": "ns:target", "type": 2})],
+    ),
+    ("ask for relative names", [], RELATIVE),
+    (
+        "turn relative names off",
+        [("namespace", [], {"relativeNames": False})],
+        RELATIVE,
+    ),
+    (
+        "turn relative names on",
+        [("namespace", [], {"relativeNames": True})],
+        RELATIVE,
+    ),
+    (
+        "turn relative names on in a namespace",
+        [
+            ("namespace", [], {"setNamespace": "ns"}),
+            ("namespace", [], {"relativeNames": True}),
+        ],
+        RELATIVE
+        + [
+            ("ls", ["target"], {}),
+            ("ls", ["ns:target"], {}),
+            ("ls", [":ns:target"], {}),
+        ],
+    ),
+]
+CASES["queries"] += [
+    (
+        "list every set of the queries",
+        [],
+        EVERY_SET
+        + [
+            ("listSets", [], {"object": "block", "type": 1}),
+            ("listSets", [], {"object": "block", "type": 2}),
+            ("listSets", [], {"object": "blockShape", "type": 2}),
+            ("listSets", [], {"object": "block", "extendToShape": True}),
+        ],
+    ),
+]
+CASES["rig"] += [
+    (
+        "list every set of the rig",
+        [],
+        EVERY_SET
+        + [
+            ("blendShape", ["blobShapes"], {"query": True, "geometry": True}),
+            ("blendShape", ["blobShapes"], {"query": True, "target": True}),
+            ("listSets", [], {"object": "body", "type": 2}),
+            ("listSets", [], {"object": "bodyShape", "type": 2}),
+            ("listSets", [], {"object": "bodyShape", "type": 1}),
+        ],
+    ),
+]
+CUBE_BOXES = [
+    ("polyEvaluate", ["plainCube"], {"boundingBox": True}),
+    ("polyEvaluate", ["plainCube"], {"boundingBox": True, "accurateEvaluation": True}),
+    (
+        "polyEvaluate",
+        ["tweaked", "plainCube"],
+        {"boundingBox": True, "accurateEvaluation": True},
+    ),
+    ("polyEvaluate", ["plainCube"], {"accurateEvaluation": True, "worldArea": True}),
+    ("polyEvaluate", ["plainCube"], {"worldArea": True}),
+    ("polyEvaluate", ["tweaked"], {"accurateEvaluation": True, "area": True}),
+]
+CASES["points"] += [
+    ("measure boxes exactly", [], CUBE_BOXES),
+    (
+        "scale a node in the world about a pivot",
+        [
+            (
+                "scale",
+                [2.0, 2.0, 2.0, "plainCube"],
+                {"relative": True, "worldSpace": True, "pivot": (1.0, 2.0, 3.0)},
+            )
+        ],
+        where("plainCube") + pivots("plainCube"),
+    ),
+    (
+        "scale a node in the world",
+        [("scale", [1.5, 2.0, 0.5, "tweaked"], {"relative": True, "worldSpace": True})],
+        where("tweaked") + pivots("tweaked"),
+    ),
+    (
+        "scale the points of a curve in the world",
+        [
+            (
+                "scale",
+                [1.2, 1.2, 1.2, "wavy.cp[*]"],
+                {"relative": True, "worldSpace": True},
+            )
+        ],
+        CURVE_POINTS + where("wavy"),
+    ),
+    (
+        "center the pivots of a curve on its points",
+        [("xform", ["wavy"], {"centerPivotsOnComponents": True})],
+        pivots("wavy") + where("wavy"),
+    ),
+    (
+        "center the pivots of a mesh on its points",
+        [("xform", ["tweaked"], {"centerPivotsOnComponents": True})],
+        pivots("tweaked") + where("tweaked"),
+    ),
+]
+
+
+LINEAR_BOTH = {"inTangentType": "linear", "outTangentType": "linear"}
+CASES["curves"] += [
+    (
+        "set tangents to the type they have",
+        [("keyTangent", ["splineCurve"], dict(SPLINE))],
+        keys("splineCurve"),
+    ),
+    (
+        "set tangents on the selection",
+        [("select", ["spline"], {}), ("keyTangent", [], dict(LINEAR_BOTH))],
+        keys("splineCurve"),
+    ),
+    (
+        "set tangents on the selection but its steps",
+        [
+            ("select", ["spline"], {}),
+            ("keyTangent", [], dict(LINEAR_BOTH, stepAttributes=False)),
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "set tangents on a curve selected",
+        [("select", ["splineCurve"], {}), ("keyTangent", [], dict(LINEAR_BOTH))],
+        keys("splineCurve"),
+    ),
+    (
+        "set the tangents of a choice but its steps",
+        [
+            ("setKeyframe", ["spline.rotateOrder"], {"time": 1, "value": 1}),
+            ("setKeyframe", ["spline.rotateOrder"], {"time": 5, "value": 3}),
+            ("keyTangent", ["spline.rotateOrder"], dict(SPLINE, stepAttributes=False)),
+        ],
+        keys("spline.rotateOrder"),
+    ),
+    (
+        "set the tangents of a choice",
+        [
+            ("setKeyframe", ["spline.rotateOrder"], {"time": 1, "value": 1}),
+            ("setKeyframe", ["spline.rotateOrder"], {"time": 5, "value": 3}),
+            ("keyTangent", ["spline.rotateOrder"], dict(SPLINE)),
+        ],
+        keys("spline.rotateOrder"),
+    ),
+    (
+        "change the value of a key of a linear curve",
+        [
+            (
+                "keyframe",
+                ["linearCurve"],
+                {"index": (2, 2), "relative": True, "valueChange": 1.0},
+            )
+        ],
+        keys("linearCurve"),
+    ),
+    (
+        "key over a key of a linear curve",
+        [("setKeyframe", ["linear.translateX"], {"time": 9, "value": 7.0})],
+        keys("linearCurve"),
+    ),
+]
+
+
+SESSION_PREFS = [
+    ("help", [], {"query": True, "popupMode": True}),
+    ("displayPref", [], {"query": True, "materialLoadingMode": True}),
+    ("editRenderLayerGlobals", [], {"query": True, "currentRenderLayer": True}),
+    ("ls", [], {"hilite": True}),
+]
+HILITED = [("ls", [], {"hilite": True}), ("ls", [], {"selection": True})]
+COLOURS = [
+    ("colorManagementPrefs", [], {"query": True, "cmEnabled": True}),
+    ("colorManagementPrefs", [], {"query": True, "configFilePath": True}),
+    ("colorManagementPrefs", [], {"query": True, "cmConfigFileEnabled": True}),
+    ("colorManagementPrefs", [], {"query": True, "viewTransformName": True}),
+    ("colorManagementPrefs", [], {"query": True, "renderingSpaceName": True}),
+    ("colorManagementPrefs", [], {"query": True, "outputTransformEnabled": True}),
+    ("colorManagementPrefs", [], {"query": True, "outputTransformName": True}),
+    ("colorManagementPrefs", [], {"query": True, "displayName": True}),
+    ("colorManagementPrefs", [], {"query": True, "viewName": True}),
+    ("ls", [], {"type": "colorManagementGlobals"}),
+    ("getAttr", ["defaultColorMgtGlobals.cmEnabled"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.configFileEnabled"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.configFilePath"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.viewTransformName"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.workingSpaceName"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.outputTransformEnabled"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.outputTransformName"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.displayName"], {}),
+    ("getAttr", ["defaultColorMgtGlobals.viewName"], {}),
+]
+CASES["names"] += [
+    ("ask the session for its preferences", [], SESSION_PREFS),
+    (
+        "set the preferences of the session",
+        [
+            ("help", [], {"popupMode": True}),
+            ("displayPref", [], {"materialLoadingMode": "immediate"}),
+            (
+                "editRenderLayerGlobals",
+                [],
+                {"currentRenderLayer": "defaultRenderLayer"},
+            ),
+        ],
+        SESSION_PREFS,
+    ),
+    (
+        "load materials in parallel",
+        [("displayPref", [], {"materialLoadingMode": "parallel"})],
+        SESSION_PREFS,
+    ),
+    (
+        "load materials in a mode Maya lacks",
+        [("displayPref", [], {"materialLoadingMode": "sometimes"})],
+        # The mode an earlier case left is not asked for
+        SESSION_PREFS[:1] + SESSION_PREFS[2:],
+    ),
+    (
+        "make a missing render layer current",
+        [("editRenderLayerGlobals", [], {"currentRenderLayer": "nope"})],
+        SESSION_PREFS[:1] + SESSION_PREFS[2:],
+    ),
+    ("hilite a node", [("hilite", ["grpA"], {})], HILITED),
+    (
+        "hilite another node in place",
+        [("hilite", ["grpA"], {}), ("hilite", ["grpB"], {"replace": True})],
+        HILITED,
+    ),
+    (
+        "hilite two nodes then drop one",
+        [("hilite", ["grpA", "grpB"], {}), ("hilite", ["grpA"], {"unHilite": True})],
+        HILITED,
+    ),
+    (
+        "toggle the hilite of nodes",
+        [("hilite", ["grpA"], {}), ("hilite", ["grpA", "grpB"], {"toggle": True})],
+        HILITED,
+    ),
+    (
+        "hilite the selection",
+        [("select", ["grpB"], {}), ("hilite", [], {})],
+        HILITED,
+    ),
+    ("hilite with nothing selected", [("hilite", [], {})], HILITED),
+    ("hilite a missing node", [("hilite", ["nope"], {})], HILITED),
+    ("hilite a shape", [("hilite", ["|grpA|cube|cubeShape"], {})], HILITED),
+    (
+        "hilite a node twice",
+        [("hilite", ["grpA"], {}), ("hilite", ["grpB"], {}), ("hilite", ["grpA"], {})],
+        HILITED,
+    ),
+    ("ask how colours are managed", [], COLOURS),
+    (
+        "turn colour management off",
+        [("colorManagementPrefs", [], {"edit": True, "cmEnabled": False})],
+        COLOURS,
+    ),
+    (
+        "turn the output transform on",
+        [("colorManagementPrefs", [], {"edit": True, "outputTransformEnabled": True})],
+        COLOURS,
+    ),
+    (
+        "name the colour spaces",
+        [
+            (
+                "colorManagementPrefs",
+                [],
+                {"edit": True, "renderingSpaceName": "ACEScg"},
+            ),
+            ("colorManagementPrefs", [], {"edit": True, "viewTransformName": "Raw"}),
+        ],
+        COLOURS,
+    ),
+    (
+        "name a colour space Maya lacks",
+        [("colorManagementPrefs", [], {"edit": True, "renderingSpaceName": "nope"})],
+        COLOURS,
+    ),
+    (
+        "point at no colour configuration",
+        [("colorManagementPrefs", [], {"edit": True, "configFilePath": ""})],
+        COLOURS,
+    ),
+]
+
+
+def smooth(*shapes):
+    """How meshes are smoothed for display."""
+    calls = []
+    for shape in shapes:
+        for attribute in (
+            "displaySmoothMesh",
+            "smoothLevel",
+            "useSmoothPreviewForRender",
+            "renderSmoothLevel",
+        ):
+            calls.append(("getAttr", ["%s.%s" % (shape, attribute)], {}))
+        calls.append(
+            ("displaySmoothness", [shape], {"query": True, "polygonObject": True})
+        )
+    return calls
+
+
+FINE = {
+    "divisionsU": 3,
+    "divisionsV": 3,
+    "pointsWire": 16,
+    "pointsShaded": 4,
+    "polygonObject": 3,
+}
+CASES["points"] += [
+    ("ask how meshes are smoothed", [], smooth("plainCubeShape", "tweakedShape")),
+    (
+        "smooth a mesh for display",
+        [("displaySmoothness", ["plainCube"], {"polygonObject": 3})],
+        smooth("plainCubeShape", "tweakedShape"),
+    ),
+    (
+        "smooth meshes for display with every flag",
+        [("displaySmoothness", ["plainCube", "tweaked"], dict(FINE))],
+        smooth("plainCubeShape", "tweakedShape"),
+    ),
+    (
+        "smooth then rough a mesh",
+        [
+            ("displaySmoothness", ["plainCubeShape"], {"polygonObject": 3}),
+            ("displaySmoothness", ["plainCubeShape"], {"polygonObject": 1}),
+        ],
+        smooth("plainCubeShape"),
+    ),
+    (
+        "smooth a mesh halfway",
+        [("displaySmoothness", ["plainCube"], {"polygonObject": 2})],
+        smooth("plainCubeShape"),
+    ),
+    (
+        "smooth the selection for display",
+        [("select", ["tweaked"], {}), ("displaySmoothness", [], {"polygonObject": 3})],
+        smooth("plainCubeShape", "tweakedShape"),
+    ),
+    (
+        "smooth with nothing selected",
+        [("displaySmoothness", [], {"polygonObject": 3})],
+        smooth("plainCubeShape"),
+    ),
+    (
+        "smooth the meshes of a group",
+        [("displaySmoothness", ["cubes"], dict(FINE))],
+        smooth("inAShape", "inBShape", "plainCubeShape"),
+    ),
+    (
+        "smooth a curve for display",
+        [("displaySmoothness", ["wavy"], dict(FINE))],
+        smooth("plainCubeShape"),
+    ),
+    (
+        "smooth a missing node",
+        [("displaySmoothness", ["nope"], {"polygonObject": 3})],
+        smooth("plainCubeShape"),
+    ),
+]
+
+
+SKIN_SMOOTH = [
+    ("getAttr", ["skinnedShape.displaySmoothMesh"], {}),
+    ("getAttr", ["skinnedShapeOrig.displaySmoothMesh"], {}),
+    ("getAttr", ["hiddenShape.displaySmoothMesh"], {}),
+]
+CASES["points"] += [
+    (
+        "smooth a skinned mesh for display",
+        [("displaySmoothness", ["skinned", "hidden"], {"polygonObject": 3})],
+        SKIN_SMOOTH,
+    ),
+    (
+        "smooth the first shape of a skinned mesh",
+        [("displaySmoothness", ["skinnedShapeOrig"], {"polygonObject": 2})],
+        SKIN_SMOOTH,
+    ),
+    (
+        "smooth a mesh past fine",
+        [
+            ("displaySmoothness", ["plainCube"], {"polygonObject": 4}),
+            ("displaySmoothness", ["tweaked"], {"polygonObject": 0}),
+        ],
+        smooth("plainCubeShape", "tweakedShape"),
+    ),
+    (
+        "smooth a mesh with no level",
+        [("displaySmoothness", ["plainCube"], {"divisionsU": 3, "pointsWire": 16})],
+        smooth("plainCubeShape"),
+    ),
+]
+
+
+def lit(*names):
+    """What lights are, with their transforms and what they light."""
+    calls = [
+        ("ls", [], {"lights": True}),
+        ("ls", [], {"selection": True}),
+        ("listConnections", ["defaultLightSet"], {"connections": True, "plugs": True}),
+        ("listConnections", ["lightLinker1"], {"connections": True, "plugs": True}),
+    ]
+    for name in names:
+        calls.append(("nodeType", [name], {}))
+        calls.append(("listRelatives", [name], {"parent": True, "fullPath": True}))
+        for attribute in ("intensity", "color", "emitDiffuse", "emitSpecular"):
+            calls.append(("getAttr", ["%s.%s" % (name, attribute)], {}))
+    return calls
+
+
+CASES["names"] += [
+    (
+        "make a directional light",
+        [("directionalLight", [], {})],
+        lit("directionalLightShape1"),
+    ),
+    (
+        "make directional lights by name",
+        [
+            ("directionalLight", [], {"name": "shot_key"}),
+            ("directionalLight", [], {"name": "shot_key"}),
+            ("directionalLight", [], {"intensity": 1.1}),
+        ],
+        lit("shot_keyShape", "shot_keyShape1", "directionalLightShape1"),
+    ),
+    (
+        "make an ambient light",
+        [
+            ("ambientLight", [], {"name": "shot_amb"}),
+            ("ambientLight", [], {"intensity": 1, "ambientShade": 0}),
+        ],
+        lit("shot_ambShape", "ambientLightShape1")
+        + [
+            ("getAttr", ["shot_ambShape.ambientShade"], {}),
+            ("getAttr", ["ambientLightShape1.ambientShade"], {}),
+        ],
+    ),
+    (
+        "make a spot light",
+        [
+            ("spotLight", [], {"name": "gate__wind_ctrl"}),
+            ("spotLight", [], {"name": "gate", "coneAngle": 30}),
+        ],
+        lit("gate__wind_ctrlShape", "gateShape")
+        + [
+            ("getAttr", ["gate__wind_ctrlShape.coneAngle"], {}),
+            ("getAttr", ["gateShape.coneAngle"], {}),
+        ],
+    ),
+    (
+        "make a point light",
+        [("pointLight", [], {"name": "bulb", "rgb": (1.0, 0.5, 0.25)})],
+        lit("bulbShape"),
+    ),
+    (
+        "ask a light for its values",
+        [("directionalLight", [], {"name": "asked", "intensity": 2.5})],
+        [
+            ("directionalLight", ["asked"], {"query": True, "intensity": True}),
+            ("directionalLight", ["askedShape"], {"query": True, "intensity": True}),
+            ("directionalLight", ["askedShape"], {"query": True, "rgb": True}),
+        ],
+    ),
+    (
+        "change a light",
+        [
+            ("directionalLight", [], {"name": "changed"}),
+            ("directionalLight", ["changedShape"], {"edit": True, "intensity": 3.0}),
+            ("directionalLight", ["changed"], {"edit": True, "rgb": (0.0, 1.0, 0.0)}),
+        ],
+        lit("changedShape"),
+    ),
+    (
+        "make a light under the selection",
+        [("select", ["grpA"], {}), ("directionalLight", [], {"name": "under"})],
+        lit("underShape"),
+    ),
+    (
+        "make a sound",
+        [
+            (
+                "sound",
+                [],
+                {"offset": 12, "file": "$PY_MAYA_SAMPLES/missing.wav", "name": "track"},
+            )
+        ],
+        [
+            ("ls", [], {"type": "audio"}),
+            ("getAttr", ["track.filename"], {}),
+            ("getAttr", ["track.offset"], {}),
+            ("getAttr", ["track.order"], {}),
+            ("sound", ["track"], {"query": True, "file": True}),
+            ("sound", ["track"], {"query": True, "offset": True}),
+            ("sound", ["track"], {"query": True, "length": True}),
+            ("listConnections", ["track"], {"connections": True, "plugs": True}),
+            ("ls", [], {"selection": True}),
+        ],
+    ),
+    (
+        "make sounds with no file",
+        [("sound", [], {"name": "quiet"}), ("sound", [], {}), ("sound", [], {})],
+        [
+            ("ls", [], {"type": "audio"}),
+            ("getAttr", ["quiet.filename"], {}),
+            ("getAttr", ["quiet.offset"], {}),
+        ],
+    ),
+    (
+        "change a sound",
+        [
+            ("sound", [], {"name": "moved", "offset": 3}),
+            (
+                "sound",
+                ["moved"],
+                {"edit": True, "file": "$PY_MAYA_SAMPLES/other.wav", "offset": 20},
+            ),
+        ],
+        [
+            ("getAttr", ["moved.filename"], {}),
+            ("getAttr", ["moved.offset"], {}),
+            ("sound", ["moved"], {"query": True, "offset": True}),
+        ],
+    ),
+    (
+        "ask the session how it evaluates",
+        [],
+        [
+            ("evaluationManager", [], {"query": True, "mode": True}),
+            ("evaluationManager", [], {"query": True, "enabled": True}),
+            ("cycleCheck", [], {"query": True, "evaluation": True}),
+            ("reference", ["grpA"], {"isNodeReferenced": True}),
+            ("reference", ["grpA"], {"query": True, "isNodeReferenced": True}),
+            ("reference", ["nope"], {"isNodeReferenced": True}),
+            ("referenceQuery", ["grpA"], {"isNodeReferenced": True}),
+        ],
+    ),
+    (
+        "change how the session evaluates",
+        [
+            ("evaluationManager", [], {"mode": "off"}),
+            ("cycleCheck", [], {"evaluation": False}),
+        ],
+        [
+            ("evaluationManager", [], {"query": True, "mode": True}),
+            ("cycleCheck", [], {"query": True, "evaluation": True}),
+        ],
+    ),
+    (
+        "evaluate in parallel",
+        [("evaluationManager", [], {"mode": "parallel"})],
+        [("evaluationManager", [], {"query": True, "mode": True})],
+    ),
+    (
+        "evaluate in a mode Maya lacks",
+        [("evaluationManager", [], {"mode": "sometimes"})],
+        [("evaluationManager", [], {"query": True, "mode": True})],
+    ),
+    (
+        "walk up from a node",
+        [("pickWalk", ["|grpA|cube"], {"direction": "up"})],
+        [("ls", [], {"selection": True, "long": True})],
+    ),
+    (
+        "walk around the selection",
+        [
+            ("select", ["|grpA|cube|cubeShape"], {}),
+            ("pickWalk", [], {"direction": "up"}),
+            ("pickWalk", [], {"direction": "up"}),
+            ("pickWalk", [], {"direction": "up"}),
+        ],
+        [("ls", [], {"selection": True, "long": True})],
+    ),
+    (
+        "walk down and across",
+        [
+            ("pickWalk", ["grpA"], {"direction": "down"}),
+            ("pickWalk", [], {"direction": "right"}),
+            ("pickWalk", [], {"direction": "left"}),
+            ("pickWalk", [], {"direction": "left"}),
+        ],
+        [("ls", [], {"selection": True, "long": True})],
+    ),
+    (
+        "select everything",
+        [("select", [], {"all": True})],
+        [("ls", [], {"selection": True, "long": True})],
+    ),
+]
+
+CASES["points"] += [
+    (
+        "measure curves and centers",
+        [],
+        [
+            ("objectCenter", ["plainCube"], {"gl": True}),
+            ("objectCenter", ["plainCube"], {}),
+            ("objectCenter", ["tweaked"], {"gl": True}),
+            ("objectCenter", ["cubes"], {"gl": True}),
+            ("objectCenter", ["wavy"], {"gl": True}),
+            ("objectCenter", ["plainCube"], {"x": True}),
+            ("listHistory", ["skinned"], {"historyAttr": True}),
+            (
+                "listHistory",
+                ["skinned"],
+                {"historyAttr": True, "pruneDagObjects": True},
+            ),
+            ("listHistory", ["skinned"], {"historyAttr": True, "levels": 1}),
+            (
+                "listHistory",
+                ["skinned"],
+                {
+                    "future": False,
+                    "pruneDagObjects": True,
+                    "fastIteration": True,
+                    "leaf": False,
+                },
+            ),
+            ("listHistory", ["skinned"], {"fastIteration": True}),
+        ],
+    ),
+]
+
+SCALED_KEYS = keys("splineCurve", "linearCurve")
+CASES["curves"] += [
+    (
+        "scale keys into a new range",
+        [
+            (
+                "scaleKey",
+                ["splineCurve"],
+                {"time": (1, 24), "newStartTime": 10, "newEndTime": 56},
+            )
+        ],
+        SCALED_KEYS,
+    ),
+    (
+        "scale some keys into a new range",
+        [
+            (
+                "scaleKey",
+                ["splineCurve"],
+                {"time": (5, 14), "newStartTime": 5, "newEndTime": 11},
+            )
+        ],
+        SCALED_KEYS,
+    ),
+    (
+        "scale the keys of nodes into a new range",
+        [
+            (
+                "scaleKey",
+                ["spline", "linear"],
+                {"time": (1, 24), "newStartTime": 1, "newEndTime": 12.5},
+            )
+        ],
+        SCALED_KEYS,
+    ),
+    (
+        "scale keys in time about a pivot",
+        [("scaleKey", ["splineCurve"], {"timeScale": 2.0, "timePivot": 5.0})],
+        SCALED_KEYS,
+    ),
+    (
+        "scale keys in value about a pivot",
+        [("scaleKey", ["linearCurve"], {"valueScale": 0.5, "valuePivot": 4.0})],
+        SCALED_KEYS,
+    ),
+    (
+        "scale keys with every flag",
+        [
+            (
+                "scaleKey",
+                ["splineCurve"],
+                {
+                    "includeUpperBound": True,
+                    "timeScale": 1.0,
+                    "time": ("5:14",),
+                    "valuePivot": 4.0,
+                    "floatScale": 1.0,
+                    "timePivot": 5.0,
+                    "valueScale": -1.0,
+                },
+            )
+        ],
+        SCALED_KEYS,
+    ),
+    (
+        "mirror keys in time",
+        [("scaleKey", ["linearCurve"], {"timeScale": -1.0, "timePivot": 12.0})],
+        SCALED_KEYS,
+    ),
+    (
+        "scale the selected keys with none selected",
+        [
+            (
+                "scaleKey",
+                [],
+                {"timeScale": -1.0, "timePivot": 3.0, "animation": "keys"},
+            ),
+            ("scaleKey", ["splineCurve"], {"timeScale": 2.0, "animation": "keys"}),
+        ],
+        SCALED_KEYS,
+    ),
+    (
+        "delete keys by kind",
+        [("delete", ["spline"], {"channels": True})],
+        keys("linearCurve") + drives("spline.translateX"),
+    ),
+    (
+        "delete static channels",
+        [
+            ("setKeyframe", ["flat.translateY"], {"time": 1, "value": 2.0}),
+            ("setKeyframe", ["flat.translateY"], {"time": 9, "value": 2.0}),
+            ("delete", ["flat"], {"staticChannels": True}),
+        ],
+        drives("flat.translateY", "flat.translateX"),
+    ),
+    (
+        "delete static channels of everything",
+        [
+            ("setKeyframe", ["flat.translateY"], {"time": 1, "value": 2.0}),
+            ("setKeyframe", ["flat.translateY"], {"time": 9, "value": 2.0}),
+            ("delete", [], {"staticChannels": True}),
+        ],
+        drives("flat.translateY", "flat.translateX", "single.translateX"),
+    ),
+    (
+        "delete the curves of a node by time",
+        [("delete", ["spline"], {"timeAnimationCurves": True})],
+        drives("spline.translateX", "linear.translateX"),
+    ),
+    (
+        "delete what drives a plug",
+        [("delete", ["spline.translateX"], {"inputConnectionsAndNodes": True})],
+        drives("spline.translateX") + [("ls", [], {"type": "animCurve"})],
+    ),
+]
+
+EDITS = [
+    ("referenceQuery", ["eRN"], {"editStrings": True}),
+    ("referenceQuery", ["eRN"], {"editStrings": True, "failedEdits": True}),
+    ("referenceQuery", ["eRN"], {"editNodes": True}),
+    ("listConnections", ["localLoc"], {"connections": True, "plugs": True}),
+]
+OFF = {"removeEdits": True, "failedEdits": True, "successfulEdits": True}
+CASES["refedits"] = [
+    ("ask for the edits of a reference", [], EDITS),
+    (
+        "remove the value edits of a plug",
+        [
+            (
+                "referenceEdit",
+                ["|localGrp|e:refCube.translateX"],
+                dict(OFF, editCommand="setAttr"),
+            )
+        ],
+        EDITS,
+    ),
+    (
+        "remove the value edits of a plug by its short name",
+        [("referenceEdit", ["e:refCube.translateX"], dict(OFF, editCommand="setAttr"))],
+        EDITS,
+    ),
+    (
+        "remove the value edits of a node",
+        [("referenceEdit", ["e:refCube"], dict(OFF, editCommand="setAttr"))],
+        EDITS,
+    ),
+    (
+        "remove every edit of a node",
+        [("referenceEdit", ["e:refCube"], dict(OFF))],
+        EDITS,
+    ),
+    (
+        "remove the value edits of a reference",
+        [("referenceEdit", ["eRN"], dict(OFF, editCommand="setAttr"))],
+        EDITS,
+    ),
+    (
+        "remove every edit of a reference",
+        [("referenceEdit", ["eRN"], dict(OFF))],
+        EDITS,
+    ),
+    (
+        "remove a connection edit",
+        [
+            (
+                "referenceEdit",
+                ["localLoc.rotate", "e:refCube.rotate"],
+                dict(OFF, editCommand="connectAttr", onReferenceNode="eRN"),
+            )
+        ],
+        EDITS,
+    ),
+    (
+        "remove the connection edits of a plug",
+        [
+            (
+                "referenceEdit",
+                ["e:refCube.translate"],
+                dict(OFF, editCommand="connectAttr", onReferenceNode="eRN"),
+            )
+        ],
+        EDITS,
+    ),
+    (
+        "remove a disconnection edit",
+        [
+            (
+                "referenceEdit",
+                ["e:polyCube1.output", "e:refCubeShape.inMesh"],
+                dict(OFF, editCommand="disconnectAttr", onReferenceNode="eRN"),
+            )
+        ],
+        EDITS,
+    ),
+    (
+        "remove a parent edit",
+        [
+            (
+                "referenceEdit",
+                ["e:refCube", "localGrp"],
+                dict(OFF, editCommand="parent", onReferenceNode="eRN"),
+            )
+        ],
+        EDITS,
+    ),
+    (
+        "remove the parent edits of a node",
+        [
+            (
+                "referenceEdit",
+                ["e:refCube"],
+                dict(OFF, editCommand="parent", onReferenceNode="eRN"),
+            )
+        ],
+        EDITS,
+    ),
+    (
+        "remove the attribute edits of a node",
+        [
+            ("referenceEdit", ["e:refCube"], dict(OFF, editCommand="addAttr")),
+            ("referenceEdit", ["e:refCube"], dict(OFF, editCommand="deleteAttr")),
+        ],
+        EDITS,
+    ),
+    (
+        "remove the lock edits of a node",
+        [("referenceEdit", ["e:refCubeShape"], dict(OFF, editCommand="lock"))],
+        EDITS,
+    ),
+    (
+        "remove only the failed edits",
+        [("referenceEdit", ["eRN"], {"removeEdits": True, "failedEdits": True})],
+        EDITS,
+    ),
+    (
+        "remove only the successful edits",
+        [
+            (
+                "referenceEdit",
+                ["eRN"],
+                {"removeEdits": True, "failedEdits": False, "successfulEdits": True},
+            )
+        ],
+        EDITS,
+    ),
+    (
+        "remove edits with no flag of which",
+        [("referenceEdit", ["eRN"], {"removeEdits": True})],
+        EDITS,
+    ),
+    (
+        "remove the edits of a missing node",
+        [("referenceEdit", ["e:nope"], dict(OFF, editCommand="setAttr"))],
+        EDITS,
+    ),
+    (
+        "remove the edits of a local node",
+        [("referenceEdit", ["localLoc"], dict(OFF, editCommand="setAttr"))],
+        EDITS,
+    ),
+    (
+        "remove edits on another reference node",
+        [
+            (
+                "referenceEdit",
+                ["e:refCube.translateX"],
+                dict(OFF, editCommand="setAttr", onReferenceNode="nopeRN"),
+            )
+        ],
+        EDITS,
+    ),
+]
+
+
+HISTORY_FLAGS = []
+for word in ("skinned", "latticed", "tweaked", "history"):
+    HISTORY_FLAGS += [
+        ("listHistory", [word], {}),
+        ("listHistory", [word], {"historyAttr": True}),
+        ("listHistory", [word], {"historyAttr": True, "levels": 1}),
+        ("listHistory", [word], {"historyAttr": True, "pruneDagObjects": True}),
+        ("listHistory", [word], {"pruneDagObjects": True}),
+        ("listHistory", [word], {"fastIteration": True}),
+        (
+            "listHistory",
+            [word],
+            {
+                "future": False,
+                "pruneDagObjects": True,
+                "fastIteration": True,
+                "leaf": False,
+            },
+        ),
+        (
+            "listHistory",
+            [word],
+            {"future": False, "pruneDagObjects": True, "leaf": False},
+        ),
+    ]
+CASES["points"] += [("list history with the other flags", [], HISTORY_FLAGS)]
+CASES["names"] += [
+    (
+        "delete the constraints of a node",
+        [("delete", ["grpA"], {"constraints": True})],
+        [
+            ("ls", [], {"type": "constraint"}),
+            ("listConnections", ["grpA"], {"connections": True, "plugs": True}),
+            ("getAttr", ["grpA.translate"], {}),
+            ("getAttr", ["grpA.rotate"], {}),
+            ("ls", ["grpA"], {}),
+        ],
+    ),
+    (
+        "delete the constraints of a node that has none",
+        [("delete", ["grpB"], {"constraints": True})],
+        [("ls", [], {"type": "constraint"}), ("ls", ["grpB"], {})],
+    ),
+    (
+        "walk down from a leaf and across the world",
+        [
+            ("pickWalk", ["|grpA|cube|cubeShape"], {"direction": "down"}),
+            ("pickWalk", ["grpB"], {"direction": "right"}),
+            ("pickWalk", [], {"direction": "right"}),
+            ("pickWalk", ["grpA"], {"direction": "left"}),
+            ("pickWalk", ["grpA", "grpB"], {"direction": "down"}),
+            ("pickWalk", [], {}),
+        ],
+        [("ls", [], {"selection": True, "long": True})],
+    ),
+]
+CASES["curves"] += [
+    (
+        "delete the static channels of a node with one key",
+        [("delete", ["single"], {"staticChannels": True})],
+        drives("single.translateX"),
+    ),
+    (
+        "delete the channels of two nodes",
+        [("delete", ["spline", "linear"], {"channels": True})],
+        drives("spline.translateX", "linear.translateX")
+        + [("ls", [], {"type": "animCurve"})],
+    ),
+    (
+        "delete every channel",
+        [("select", ["flat"], {}), ("delete", [], {"channels": True})],
+        drives("flat.translateX", "linear.translateX"),
+    ),
+]
+
+
+def keyed_camera():
+    """A camera keyed on its transform and its shape, and a driven key."""
+    driven = {"currentDriver": "driver.translateZ"}
+    return [
+        ("camera", [], {"name": "cam"}),
+        ("setKeyframe", ["cam1.translateX"], {"time": 1, "value": 1.0}),
+        ("setKeyframe", ["cam1.translateX"], {"time": 5, "value": 2.0}),
+        ("setKeyframe", ["camShape1.focalLength"], {"time": 1, "value": 30.0}),
+        ("setKeyframe", ["camShape1.focalLength"], {"time": 5, "value": 40.0}),
+        (
+            "setDrivenKeyframe",
+            ["cam1.translateY"],
+            dict(driven, driverValue=0.0, value=0.0),
+        ),
+        (
+            "setDrivenKeyframe",
+            ["cam1.translateY"],
+            dict(driven, driverValue=1.0, value=3.0),
+        ),
+    ]
+
+
+def node_keys(node, *plugs):
+    """What the key commands answer for a node by its name."""
+    calls = [
+        ("keyframe", [node], {"query": True, "name": True}),
+        ("keyframe", [node], {"query": True, "keyframeCount": True}),
+        ("keyTangent", [node], {"query": True, "inTangentType": True}),
+        ("ls", [], {"type": "animCurve"}),
+    ]
+    for plug in plugs:
+        calls.append(("keyframe", [plug], {"query": True, "keyframeCount": True}))
+        calls.append(("listConnections", [plug], {"source": True, "plugs": True}))
+    return calls
+
+
+CAMERA_KEYS = node_keys("cam1", "cam1.translateX", "camShape1.focalLength") + [
+    (
+        "keyframe",
+        ["cam1"],
+        {"query": True, "keyframeCount": True, "attribute": "focalLength"},
+    ),
+    (
+        "keyframe",
+        ["cam1"],
+        {"query": True, "name": True, "attribute": ["focalLength", "translateX"]},
+    ),
+    ("keyframe", ["cam1"], {"query": True, "name": True, "attribute": "nothing"}),
+    (
+        "keyframe",
+        ["cam1"],
+        {"query": True, "keyframeCount": True, "attribute": "visibility"},
+    ),
+    ("keyframe", ["camShape1"], {"query": True, "name": True}),
+    ("findKeyframe", ["cam1"], {"which": "last"}),
+    ("findKeyframe", ["cam1"], {"curve": True}),
+]
+
+
+def left(*nodes):
+    """Whether nodes are there still and what drives the plugs they drove."""
+    calls = [("objExists", [node], {}) for node in nodes]
+    for plug in ("spline.translateY", "linear.translateY", "spline.translateX"):
+        calls.append(("listConnections", [plug], {"source": True, "plugs": True}))
+    calls.append(("ls", [], {"type": "unitConversion"}))
+    calls.append(("ls", [], {"type": "animCurve"}))
+    return calls
+
+
+INPUTS_GONE = ("delete", ["spline.translateY"], {"inputConnectionsAndNodes": True})
+NOT_KEYABLE = set_attr("spline.translateX", keyable=False)
+CASES["curves"] += [
+    ("keys of a camera by its transform", keyed_camera(), CAMERA_KEYS),
+    (
+        "cut the keys of a camera",
+        keyed_camera() + [("cutKey", ["cam1"], {"clear": True})],
+        CAMERA_KEYS,
+    ),
+    (
+        "delete the channels of a camera",
+        keyed_camera() + [("delete", ["cam1"], {"channels": True})],
+        CAMERA_KEYS,
+    ),
+    (
+        "delete the channels of a camera but those of time",
+        keyed_camera()
+        + [("delete", ["cam1"], {"channels": True, "timeAnimationCurves": False})],
+        CAMERA_KEYS,
+    ),
+    (
+        "delete the channels of a camera but the driven keys",
+        keyed_camera()
+        + [("delete", ["cam1"], {"channels": True, "unitlessAnimationCurves": False})],
+        CAMERA_KEYS,
+    ),
+    (
+        "change the keys of a camera by its transform",
+        keyed_camera()
+        + [
+            ("keyTangent", ["cam1"], {"inTangentType": "linear"}),
+            ("scaleKey", ["cam1"], {"valueScale": 2.0}),
+            ("keyframe", ["cam1"], {"relative": True, "valueChange": 1.0}),
+        ],
+        CAMERA_KEYS
+        + keys("cam1_translateX", "camShape1_focalLength", "cam1_translateY"),
+    ),
+    (
+        "key a camera by attribute",
+        [
+            ("camera", [], {"name": "cam"}),
+            ("setKeyframe", ["cam1"], {"attribute": "focalLength", "time": 3}),
+            (
+                "setKeyframe",
+                ["cam1"],
+                {"attribute": ["focalLength", "translateX"], "time": 4},
+            ),
+            ("setKeyframe", ["cam1"], {"attribute": "visibility", "time": 3}),
+            ("setKeyframe", ["cam1"], {"attribute": "nothing", "time": 3}),
+            (
+                "setKeyframe",
+                ["cam1"],
+                {"attribute": ["nothing", "translateY"], "time": 3},
+            ),
+        ],
+        CAMERA_KEYS,
+    ),
+    (
+        "drive a camera and its shape by attribute",
+        [
+            ("camera", [], {"name": "cam"}),
+            (
+                "setDrivenKeyframe",
+                ["cam1"],
+                {"attribute": "visibility", "currentDriver": "driver.translateZ"},
+            ),
+        ],
+        node_keys("cam1", "cam1.visibility", "camShape1.visibility"),
+    ),
+    (
+        "keys of a plug that is not keyable",
+        [NOT_KEYABLE],
+        node_keys("spline", "spline.translateX"),
+    ),
+    (
+        "keys of a plug in the channel box",
+        [NOT_KEYABLE, set_attr("spline.translateX", channelBox=True)],
+        node_keys("spline", "spline.translateX"),
+    ),
+    (
+        "cut the keys of a plug that is not keyable",
+        [NOT_KEYABLE, ("cutKey", ["spline"], {"clear": True})],
+        node_keys("spline", "spline.translateX"),
+    ),
+    (
+        "delete the channels of a plug that is not keyable",
+        [NOT_KEYABLE, ("delete", ["spline"], {"channels": True})],
+        node_keys("spline", "spline.translateX"),
+    ),
+    (
+        "delete what drives a plug, a transform",
+        [
+            create("transform", name="ctrl"),
+            connect("ctrl.translateX", "spline.translateY"),
+            connect("ctrl.translateY", "linear.translateY"),
+            INPUTS_GONE,
+        ],
+        left("ctrl"),
+    ),
+    (
+        "delete what drives a plug, a transform of its own",
+        [
+            create("transform", name="ctrl"),
+            connect("ctrl.translateX", "spline.translateY"),
+            INPUTS_GONE,
+        ],
+        left("ctrl"),
+    ),
+    (
+        "delete what drives a plug, a shared node",
+        [
+            create("multiplyDivide", name="shared"),
+            connect("shared.outputX", "spline.translateY"),
+            connect("shared.outputY", "linear.translateY"),
+            INPUTS_GONE,
+        ],
+        left("shared"),
+    ),
+    (
+        "delete what drives a plug, a node of its own",
+        [
+            create("multiplyDivide", name="lone"),
+            connect("lone.outputX", "spline.translateY"),
+            INPUTS_GONE,
+        ],
+        left("lone"),
+    ),
+    (
+        "delete what drives a plug through a conversion",
+        [
+            create("transform", name="src"),
+            connect("src.rotateX", "spline.translateY"),
+            INPUTS_GONE,
+        ],
+        left("src"),
+    ),
+    (
+        "delete what drives a plug, a shared curve",
+        [
+            connect("splineCurve.output", "linear.translateY"),
+            ("delete", ["spline.translateX"], {"inputConnectionsAndNodes": True}),
+        ],
+        left("splineCurve"),
+    ),
+    (
+        "delete what drives a plug, a driven key",
+        [
+            (
+                "setDrivenKeyframe",
+                ["spline.translateY"],
+                {
+                    "currentDriver": "driver.translateZ",
+                    "driverValue": 0.0,
+                    "value": 0.0,
+                },
+            ),
+            INPUTS_GONE,
+        ],
+        left("driver"),
+    ),
+    (
+        "delete what drives a plug, a node with inputs",
+        [
+            create("multiplyDivide", name="first"),
+            create("plusMinusAverage", name="second"),
+            connect("second.output1D", "first.input1X"),
+            connect("first.outputX", "spline.translateY"),
+            INPUTS_GONE,
+        ],
+        left("first", "second"),
+    ),
+    (
+        "delete what drives a plug, a keyed node",
+        [
+            create("multiplyDivide", name="first"),
+            ("setKeyframe", ["first.input1X"], {"time": 1, "value": 1.0}),
+            connect("first.outputX", "spline.translateY"),
+            INPUTS_GONE,
+        ],
+        left("first"),
+    ),
+    (
+        "delete what drives a node",
+        [("delete", ["spline"], {"inputConnectionsAndNodes": True})],
+        left("spline"),
+    ),
+    (
+        "delete what drives a free plug",
+        [("delete", ["spline.translateZ"], {"inputConnectionsAndNodes": True})],
+        left("spline"),
+    ),
+    (
+        "scale keys into a range of one time",
+        [
+            (
+                "scaleKey",
+                ["spline"],
+                {"time": (5, 5), "newStartTime": 2, "newEndTime": 8},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "scale keys from a time on",
+        [
+            (
+                "scaleKey",
+                ["spline"],
+                {"time": ("5:",), "newStartTime": 30, "newEndTime": 40},
+            )
+        ],
+        keys("splineCurve"),
+    ),
+    (
+        "scale the value of the last key",
+        [("scaleKey", ["linear"], {"time": (24, 24), "valueScale": 2.0})],
+        keys("linearCurve"),
+    ),
+    (
+        "new keys take the tangents of the session",
+        [
+            (
+                "keyTangent",
+                [],
+                {"global": True, "inTangentType": "linear", "outTangentType": "linear"},
+            ),
+            (
+                "keyTangent",
+                [],
+                {
+                    "query": True,
+                    "global": True,
+                    "inTangentType": True,
+                    "outTangentType": True,
+                },
+            ),
+            (
+                "setDrivenKeyframe",
+                ["flat.translateY"],
+                {
+                    "currentDriver": "driver.translateZ",
+                    "driverValue": 0.0,
+                    "value": 0.0,
+                },
+            ),
+            (
+                "setDrivenKeyframe",
+                ["flat.translateY"],
+                {
+                    "currentDriver": "driver.translateZ",
+                    "driverValue": 1.0,
+                    "value": 3.0,
+                },
+            ),
+            connect("spline.translateX", "flat.translateZ"),
+            ("bakeResults", ["flat.translateZ"], {"time": (1, 3)}),
+            (
+                "keyTangent",
+                [],
+                {"global": True, "inTangentType": "auto", "outTangentType": "auto"},
+            ),
+        ],
+        keys("flat.translateY", "flat.translateZ"),
+    ),
+    (
+        "find keys by attribute",
+        [],
+        [
+            (
+                "findKeyframe",
+                ["spline"],
+                {"attribute": ["translateX", "translateY"], "which": "last"},
+            ),
+            ("findKeyframe", ["spline"], {"attribute": "tx", "which": "first"}),
+            ("findKeyframe", ["spline"], {"attribute": "translateX", "curve": True}),
+        ],
+    ),
+]
+CASES["names"] += [
+    (
+        "walk from an instance",
+        [
+            create("transform", name="g1"),
+            create("transform", name="g2"),
+            create("transform", name="before", parent="g2"),
+            create("transform", name="box", parent="g1"),
+            create("transform", name="after", parent="g1"),
+            ("parent", ["|g1|box", "g2"], {"addObject": True}),
+            ("pickWalk", ["|g2|box"], {"direction": "up"}),
+            ("pickWalk", ["|g2|box"], {"direction": "left"}),
+            ("pickWalk", ["|g1|box"], {"direction": "right"}),
+            ("pickWalk", ["|g2|box"], {"direction": "down"}),
+        ],
+        [("ls", [], {"selection": True, "long": True})],
+    ),
+]
+
+
+def states(*plugs):
+    """The states and the value of plugs."""
+    calls = []
+    for plug in plugs:
+        for flag in ("lock", "keyable", "channelBox", "settable"):
+            calls.append(("getAttr", [plug], {flag: True}))
+        calls.append(("getAttr", [plug], {}))
+    return calls
+
+
+MIRROR = add("direct", longName="mirror", proxy="shown.ranged")
+MIRRORED = states("direct.mirror", "shown.ranged")
+CASES["queries"] += [
+    (
+        "add a proxy to two nodes, one that has the name",
+        [
+            create("transform", name="one"),
+            create("transform", name="two"),
+            add("two", longName="size"),
+            ("addAttr", ["one", "two"], {"longName": "size", "proxy": "shown.ranged"}),
+        ],
+        [
+            ("listConnections", ["one.size"], {"source": True, "plugs": True}),
+            ("listConnections", ["two.size"], {"source": True, "plugs": True}),
+            ("addAttr", ["one.size"], {"query": True, "usedAsProxy": True}),
+            ("addAttr", ["two.size"], {"query": True, "usedAsProxy": True}),
+        ],
+    ),
+    (
+        "lock a proxy attribute",
+        [
+            MIRROR,
+            set_attr("direct.mirror", lock=True),
+            set_attr("direct.mirror", 1.5),
+            set_attr("shown.ranged", 1.25),
+        ],
+        MIRRORED,
+    ),
+    (
+        "lock the plug of a proxy",
+        [MIRROR, set_attr("shown.ranged", lock=True), set_attr("direct.mirror", 1.5)],
+        MIRRORED,
+    ),
+    (
+        "unlock a proxy whose plug is locked",
+        [
+            MIRROR,
+            set_attr("shown.ranged", lock=True),
+            set_attr("direct.mirror", lock=False),
+            set_attr("direct.mirror", 1.5),
+        ],
+        MIRRORED,
+    ),
+    (
+        "lock a proxy with a value",
+        [MIRROR, set_attr("direct.mirror", 1.5, lock=True)],
+        MIRRORED,
+    ),
+    (
+        "make a proxy not keyable",
+        [MIRROR, set_attr("direct.mirror", keyable=False)],
+        MIRRORED,
+    ),
+    (
+        "make the plug of a proxy not keyable",
+        [MIRROR, set_attr("shown.ranged", keyable=False)],
+        MIRRORED,
+    ),
+    (
+        "show a proxy in the channel box",
+        [MIRROR, set_attr("direct.mirror", channelBox=True)],
+        MIRRORED,
+    ),
+]
+
+
+def lone_driven(*inputs):
+    """Driven keys of one plug at the driver values given."""
+    edits = []
+    for number in inputs:
+        edits.append(
+            (
+                "setDrivenKeyframe",
+                ["spline.translateY"],
+                {
+                    "currentDriver": "driver.translateZ",
+                    "driverValue": number,
+                    "value": 1.0 + number,
+                },
+            )
+        )
+    return edits
+
+
+CASES["curves"] += [
+    (
+        "ask for a lone driven key past 0",
+        lone_driven(3.0),
+        node_keys("spline", "spline.translateY"),
+    ),
+    (
+        "ask for a lone driven key at 0",
+        lone_driven(0.0),
+        node_keys("spline", "spline.translateY"),
+    ),
+    (
+        "ask for a lone driven key before 0",
+        lone_driven(-2.0),
+        node_keys("spline", "spline.translateY"),
+    ),
+    (
+        "ask for two driven keys past 0",
+        lone_driven(3.0, 5.0),
+        node_keys("spline", "spline.translateY"),
+    ),
+]
+SELECTED = [("ls", [], {"selection": True, "long": True})]
+CASES["points"] += [
+    (
+        "duplicate one of the nodes selected",
+        [("select", ["cubes", "plainCube"], {}), ("duplicate", ["cubes"], {})],
+        SELECTED,
+    ),
+    (
+        "duplicate a node that is not selected",
+        [("select", ["plainCube"], {}), ("duplicate", ["cubes"], {})],
+        SELECTED,
+    ),
+    (
+        "duplicate two nodes, one selected",
+        [
+            ("select", ["plainCube", "cubes"], {}),
+            ("duplicate", ["cubes", "|cubes|inA"], {}),
+        ],
+        SELECTED,
+    ),
+    (
+        "duplicate the nodes selected",
+        [("select", ["cubes", "|cubes|inA"], {}), ("duplicate", [], {})],
+        SELECTED,
+    ),
+    (
+        "instance one of the nodes selected",
+        [("select", ["cubes", "plainCube"], {}), ("instance", ["cubes"], {})],
+        SELECTED,
+    ),
+]
+CASES["names"] += [
+    (
+        "make lights in namespaces the scene lacks",
+        [
+            ("directionalLight", [], {"name": "fresh:sun"}),
+            ("pointLight", [], {"name": "fresh:deep:lamp"}),
+        ],
+        [
+            ("ls", [], {"type": "light", "long": True}),
+            ("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True}),
+            ("ls", [], {"selection": True, "long": True}),
+        ],
+    ),
+]
+CASES["queries"] += [
+    (
+        "ask for names Maya cannot read",
+        [],
+        [
+            ("getAttr", ["direct.bad name!"], {}),
+            ("getAttr", ["direct.bad-name"], {}),
+            ("getAttr", ["direct.nothing"], {}),
+            ("listConnections", ["direct.bad name"], {}),
+            ("listSets", [], {"object": "nothing"}),
+            ("listSets", [], {"object": "persp"}),
+        ],
+    ),
+]
+CASES["underworld"] = [
+    (
+        "sets of a curve on a surface",
+        [],
+        [
+            ("listSets", [], {"object": "b|planeShape->|curve1|curve1Shape"}),
+            ("listSets", [], {"object": "b|planeShape->|curve1"}),
+            ("listSets", [], {"object": "b|planeShape"}),
+        ],
+    ),
+    (
+        "sets of a curve on a surface taken out of its set",
+        [("sets", ["b|planeShape"], {"remove": "initialShadingGroup"})],
+        [
+            ("listSets", [], {"object": "b|planeShape->|curve1|curve1Shape"}),
+            ("listSets", [], {"object": "b|planeShape"}),
+        ],
+    ),
+]
+
+
+def through_compound(*edits):
+    """Edits on a plug a connection drives through its parent."""
+    return [
+        create("transform", name="ctrl"),
+        connect("ctrl.scale", "spline.scale"),
+    ] + list(edits)
+
+
+CASES["curves"] += [
+    (
+        "bake a plug driven through its compound",
+        through_compound(("bakeResults", ["spline.scaleX"], {"time": (1, 3)})),
+        drives("spline.scaleX") + [("ls", [], {"type": "animCurve"})],
+    ),
+    (
+        "key a plug driven through its compound",
+        through_compound(("setKeyframe", ["spline.scaleX"], {"time": 1, "value": 2.0})),
+        drives("spline.scaleX") + [("ls", [], {"type": "animCurve"})],
+    ),
+    (
+        "delete the channels of a curve",
+        [("delete", ["splineCurve"], {"channels": True})],
+        drives("spline.translateX") + [("ls", [], {"type": "animCurve"})],
+    ),
+]
+CASES["points"] += [
+    (
+        "instance a shape that is selected",
+        [("select", ["plainCubeShape"], {}), ("instance", [], {})],
+        SELECTED,
+    ),
+    (
+        "duplicate a shape that is selected",
+        [("select", ["plainCubeShape"], {}), ("duplicate", [], {})],
+        SELECTED,
+    ),
+    (
+        "smooth a mesh and see what is selected",
+        [("select", ["cubes"], {}), ("deltaMush", ["plainCubeShape"], {})],
+        SELECTED,
+    ),
+]
+CASES["names"] += [
+    (
+        "ask for the sets of names Maya cannot tell",
+        [],
+        [
+            ("listSets", [], {"object": "cube"}),
+            ("listSets", [], {"object": "bad name!"}),
+            ("listSets", [], {"object": "grpA|cube"}),
+        ],
+    ),
+]
+CASES["underworld"] += [
+    (
+        "walk from a curve on a surface",
+        [("pickWalk", ["b|planeShape->|curve1"], {"direction": "up"})],
+        [("ls", [], {"selection": True, "long": True})],
+    ),
+]
+
+
+def other_kind(*edits):
+    """Three driven keys next to the keys over time of a node, then edits."""
+    return lone_driven(-2.0, 3.0, 5.0) + list(edits)
+
+
+OTHER_KIND = keys("splineCurve", "spline_translateY") + [
+    (
+        "keyframe",
+        ["spline_translateY"],
+        {"query": True, "time": (2, 8), "keyframeCount": True},
+    ),
+    (
+        "keyframe",
+        ["spline_translateY"],
+        {"query": True, "float": (2, 8), "keyframeCount": True},
+    ),
+    (
+        "keyframe",
+        ["splineCurve"],
+        {"query": True, "float": (2, 8), "keyframeCount": True},
+    ),
+    (
+        "keyframe",
+        ["splineCurve"],
+        {"query": True, "time": (2, 8), "keyframeCount": True},
+    ),
+    ("keyframe", ["spline"], {"query": True, "time": (2, 8), "keyframeCount": True}),
+    ("keyframe", ["spline"], {"query": True, "float": (2, 8), "keyframeCount": True}),
+    (
+        "keyframe",
+        ["spline"],
+        {"query": True, "float": (2, 8), "time": (2, 8), "keyframeCount": True},
+    ),
+    (
+        "keyTangent",
+        ["spline_translateY"],
+        {"query": True, "time": (2, 8), "outTangentType": True},
+    ),
+]
+CASES["curves"] += [
+    ("pick keys by a range of the other kind", other_kind(), OTHER_KIND),
+    (
+        "change keys by a range of the other kind",
+        other_kind(
+            (
+                "keyTangent",
+                ["spline_translateY"],
+                {"outTangentType": "flat", "time": (2, 8)},
+            ),
+            (
+                "keyTangent",
+                ["splineCurve"],
+                {"outTangentType": "flat", "float": (2, 8)},
+            ),
+            ("keyTangent", ["spline"], {"outTangentType": "linear", "time": (2, 8)}),
+            ("cutKey", ["spline_translateY"], {"time": (2, 8), "clear": True}),
+            ("cutKey", ["splineCurve"], {"float": (2, 8), "clear": True}),
+            (
+                "keyframe",
+                ["spline_translateY"],
+                {"time": (2, 8), "relative": True, "valueChange": 1.0},
+            ),
+            ("scaleKey", ["spline_translateY"], {"time": (2, 8), "valueScale": 2.0}),
+        ),
+        OTHER_KIND,
+    ),
+]
+CASES["names"] += [
+    (
+        "walk with nothing selected",
+        [
+            ("select", [], {"clear": True}),
+            ("pickWalk", [], {"direction": "left"}),
+        ],
+        SELECTED,
+    ),
+    (
+        "walk down with nothing selected",
+        [
+            ("select", [], {"clear": True}),
+            ("pickWalk", [], {"direction": "down"}),
+            ("pickWalk", [], {"direction": "down"}),
+        ],
+        SELECTED,
+    ),
+]
+
+
 def record(calls, command, args, flags):
     """Call the command and keep its answer."""
     call = {"command": command, "args": list(args), "flags": flags}

@@ -4,14 +4,12 @@ connections Maya makes. Measured in Maya 2022 and 2025 on `rig`."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from .connections import instanced
 from .constraints import (
     _Target,
-    _turn,
     evaluate,
-    offset_angles,
     orientation,
 )
 from .display import _create
@@ -27,14 +25,11 @@ from .flags import check_flags, strings
 from .node_edits import delete
 from .rig import _constraint_under, _sources
 from .transforms import (
-    IDENTITY,
     Placement,
     _composed,
-    _matrix,
     _parent_side,
     inverse,
     maya_angles,
-    multiply,
     point,
     rotation,
 )
@@ -156,29 +151,31 @@ def constrain(
             targets.append(target)
     driven, _ = names.one(words[-1])
     if any(target is driven for target in targets):
+        if driven.type == command:
+            # Maya takes a constraint named twice for a target of its own
+            raise NotImplementedError(f"{command} of {driven.name} onto itself")
         raise RuntimeError("Object cannot be constrained to itself.")
     if flags.get("edit"):
         return [_edit(wiring(), command, targets, driven, flags)]
     if "->" in driven.path:
         raise RuntimeError("Invalid Object.")
-    if flags.get("maintainOffset") and "opm" in driven._specs():
-        if _matrix(wiring(), driven, "offsetParentMatrix") != list(IDENTITY):
-            # Maya takes the offset from the rotation of that matrix and of
-            # the parent apart, which a sheared parent tells from their product
-            raise NotImplementedError(
-                f"{command} keeping the offset of {driven.name}, which has an "
-                "offset parent matrix"
-            )
-    if driven.type == command:
-        # Maya then adds the targets to that constraint
-        raise NotImplementedError(f"{command} onto the constraint {driven.name}")
+    # Given a constraint of its type, or a node that has one, the command
+    # adds the targets to it
+    existing = driven if driven.type == command else None
+    if existing is None:
+        for child in names.scene._child_nodes(driven):
+            if child.type == command:
+                existing = child
+    if existing is not None:
+        for node in targets:
+            if not node.is_transform or node.type == "joint":
+                raise NotImplementedError(f"{command} of {node.name}")
+        return [_more_targets(names, wiring, command, existing, targets, flags)]
     for node in (driven, *targets):
         if not node.is_transform or node.type == "joint":
             raise NotImplementedError(f"{command} of {node.name}")
     if (command == "poleVectorConstraint") != (driven.type == "ikHandle"):
         raise NotImplementedError(f"{command} of the {driven.type} {driven.name}")
-    if any(child.type == command for child in names.scene._child_nodes(driven)):
-        raise NotImplementedError(f"{command} of {driven.name}, constrained already")
     return [_make(names, wiring, command, targets, driven, flags)]
 
 
@@ -267,44 +264,97 @@ def _build(
     if command == "poleVectorConstraint":
         _start_joint(names, wiring(), node, driven)
     for index, target in enumerate(targets):
-        target_name = names.name(target)
-        long_name = f"{_leaf(target_name)}W{index}"
-        add_attr(
-            scene,
-            names,
-            {},
-            (name,),
-            {
-                "disconnectBehaviour": 0,
-                "cachedInternally": True,
-                "keyable": True,
-                "shortName": f"w{index}",
-                "longName": long_name,
-                "defaultValue": 1,
-                "minValue": 0,
-                "attributeType": "double",
-            },
-        )
-        if weight != 1.0:
-            set_attr(wiring(), (f"{name}.w{index}", weight), {})
-        for source, destination in _TARGET_PLUGS[command]:
-            plug = f"{name}.target[{index}].{destination}"
-            connect_attr(scene, wiring(), (f"{target_name}.{source}", plug), {})
-        plug = f"{name}.target[{index}].targetWeight"
-        connect_attr(scene, wiring(), (f"{name}.w{index}", plug), {})
+        _add_target(names, wiring, command, name, index, target, weight)
     if command == "aimConstraint":
         _aim_settings(names, wiring(), node, flags)
     _offsets(wiring(), node, driven, placed, command, flags)
+    _set_rest(wiring(), node)
+    return name
+
+
+def _set_rest(wiring: Wiring, node: Node) -> None:
+    """Store what a constraint gives now as its rest values."""
     # A scale constraint keeps no rest values
-    found = {} if command == "scaleConstraint" else evaluate(wiring(), node)
+    found = {} if node.type == "scaleConstraint" else evaluate(wiring, node)
+    scene = node.scene
+    name = wiring.names.name(node)
     linear = scene.units.size("linear")
     angle = scene.units.size("angle")
     if "ct" in found:
         rest = [value / linear for value in found["ct"]]
-        set_attr(wiring(), (f"{name}.restTranslate", *rest), {})
+        set_attr(wiring, (f"{name}.restTranslate", *rest), {})
     if "cr" in found:
         rest = [value / angle for value in found["cr"]]
-        set_attr(wiring(), (f"{name}.restRotate", *rest), {})
+        set_attr(wiring, (f"{name}.restRotate", *rest), {})
+
+
+def _add_target(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    command: str,
+    name: str,
+    index: int,
+    target: Node,
+    weight: float,
+) -> None:
+    """Give a constraint a target at an index, with the weight attribute
+    Maya names after it."""
+    scene = names.scene
+    target_name = names.name(target)
+    add_attr(
+        scene,
+        names,
+        {},
+        (name,),
+        {
+            "disconnectBehaviour": 0,
+            "cachedInternally": True,
+            "keyable": True,
+            "shortName": f"w{index}",
+            "longName": f"{_leaf(target_name)}W{index}",
+            "defaultValue": 1,
+            "minValue": 0,
+            "attributeType": "double",
+        },
+    )
+    if weight != 1.0:
+        set_attr(wiring(), (f"{name}.w{index}", weight), {})
+    for source, destination in _TARGET_PLUGS[command]:
+        plug = f"{name}.target[{index}].{destination}"
+        connect_attr(scene, wiring(), (f"{target_name}.{source}", plug), {})
+    plug = f"{name}.target[{index}].targetWeight"
+    connect_attr(scene, wiring(), (f"{name}.w{index}", plug), {})
+
+
+def _more_targets(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    command: str,
+    node: Node,
+    targets: list[Node],
+    flags: dict[str, Any],
+) -> str:
+    """Add targets to the constraint a node has already, as Maya does when
+    the command is given that node or the constraint itself."""
+    for flag in flags:
+        if flag != "weight":
+            raise NotImplementedError(
+                f"{command} with {flag} on {node.name}, constrained already"
+            )
+    had = _sources(wiring(), node, "tg.tpm")
+    if sorted(had) != list(range(len(had))):
+        raise NotImplementedError(f"{command} on {node.name}, with targets left out")
+    for target in targets:
+        if target in had.values():
+            raise NotImplementedError(
+                f"{command} of {target.name}, a target of {node.name} already"
+            )
+    weight = float(flags.get("weight", 1.0))
+    name = names.name(node)
+    for place, target in enumerate(targets):
+        _add_target(names, wiring, command, name, len(had) + place, target, weight)
+    # Maya takes the rest values again
+    _set_rest(wiring(), node)
     return name
 
 
@@ -390,6 +440,16 @@ def _hide(wiring: Wiring, node: Node, attribute: str) -> None:
         set_attr(wiring, (f"{name}.{attribute}{axis}",), {"keyable": False})
 
 
+def _kept_rotation(
+    own: Sequence[float], turn: list[float], order: int, angle: float
+) -> list[float]:
+    """The offset that keeps the rotation `own` of a node when a constraint
+    gives `turn`, its rotation then `turn` undone, composed as Maya
+    composes rotations, in the scene's unit."""
+    back = maya_angles(inverse(turn), order)
+    return [v / angle for v in _composed(list(own), back, order)]
+
+
 def _offsets(
     wiring: Wiring,
     node: Node,
@@ -411,7 +471,8 @@ def _offsets(
         return
     # The parent matrix the constraint reads, offset parent matrix included
     above = _parent_side(wiring, driven, driven.paths[0])
-    turn = multiply(rotation(values["rotate"], placed.order), _turn(above))
+    order = placed.order
+    inward = inverse(above)
     if command == "parentConstraint":
         sums = [
             a + b + c
@@ -424,9 +485,11 @@ def _offsets(
         position = point(sums, above)
         for index in _sources(wiring, node, "tg.tpm"):
             target = _Target(wiring, node, index)
-            offset = offset_angles(multiply(turn, inverse(target.turn())))
+            offset = _kept_rotation(
+                values["rotate"], target.turn_into(inward), order, angle
+            )
             plug = f"{name}.target[{index}].targetOffsetRotate"
-            set_attr(wiring, (plug, *[v / angle for v in offset]), {})
+            set_attr(wiring, (plug, *offset), {})
             frame = target.frame_turn()
             moved = [a - b for a, b in zip(position, target.position())]
             local = point(moved, inverse(frame))
@@ -435,18 +498,15 @@ def _offsets(
         return
     found = evaluate(wiring, node)
     if command == "aimConstraint":
-        # The rotation from the aim to where the node is, composed as Maya
-        # composes rotations
-        order = placed.order
-        back = maya_angles(inverse(rotation(found["cr"], order)), order)
-        offset = [v / angle for v in _composed(list(values["rotate"]), back, order)]
+        aimed = rotation(found["cr"], order)
+        offset = _kept_rotation(values["rotate"], aimed, order, angle)
         set_attr(wiring, (f"{name}.offset", *offset), {})
         return
     if command == "pointConstraint":
         offset = [(a - b) / linear for a, b in zip(values["translate"], found["ct"])]
     elif command == "orientConstraint":
-        world = orientation(wiring, node)
-        offset = [v / angle for v in offset_angles(multiply(turn, inverse(world)))]
+        turned = orientation(wiring, node, inward)
+        offset = _kept_rotation(values["rotate"], turned, order, angle)
     else:
         offset = [a / b for a, b in zip(values["scale"], found["cs"])]
     set_attr(wiring, (f"{name}.offset", *offset), {})

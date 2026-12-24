@@ -24,6 +24,7 @@ from .nodes import (
 )
 
 if TYPE_CHECKING:
+    from ..models.attribute import Attribute
     from ..models.node import Node
     from ..storage.base import ConnectionRecord, RelationshipRecord
     from .names import Named, Names
@@ -234,6 +235,21 @@ class Wiring:
         for _, source, destination in self.entries(node):
             if destination.node is node and destination.attribute in attributes:
                 return source
+        return None
+
+    def into(self, attribute: Attribute) -> tuple[int, Plug] | None:
+        """The connection into exactly this plug, its place and the plug
+        that drives it."""
+        node = attribute.node
+        for position, source, destination in self.entries(node):
+            if destination.node is not node:
+                continue
+            try:
+                driven = node.attr(instanced(destination))
+            except ValueError:  # a name no attribute can have
+                continue
+            if driven._path == attribute._path:
+                return position, source
         return None
 
     def record(self, position: int) -> ConnectionRecord | None:

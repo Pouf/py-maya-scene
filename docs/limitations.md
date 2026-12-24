@@ -128,11 +128,13 @@ on every fixture. Not everything Maya knows is in a file:
   curve, a plug or a node one curve drives, `keyframe -eval` one time.
 - `setKeyframe` keys plugs, not every keyable plug of a node, and refuses
   `-insert`, which fixes the tangents around the key Maya's way. `cutKey`
-  needs `-clear`, Maya keeps the keys in its clipboard otherwise.
+  does not keep the keys it cuts, which Maya puts in its clipboard, and
+  refuses `-option` but `keys`. No key is ever selected, `selectKey` is
+  not handled.
   `keyTangent` refuses weights, and angles on weighted curves, where Maya
   changes the other tangent of a locked key its own way, and weighting a
-  curve that has fixed tangents. `keyframe -edit` refuses keys moved past
-  others. A `playbackOptions` value the file does not set raises, Maya then
+  curve that has fixed tangents. `keyframe` refuses keys moved past others without `-option over`,
+  and onto another key. `keyTangent -global` refuses `weightedTangents`. A `playbackOptions` value the file does not set raises, Maya then
   answers from its preferences.
 - `listHistory` follows connections through what Maya says affects what
   for common node types, measured with `cmds.affects`, and through any
@@ -151,16 +153,21 @@ on every fixture. Not everything Maya knows is in a file:
   the commands still answer the stored values. After an edit that moves
   a constraint's target, Maya may list the constraint's connections in
   another order.
-- A constraint that keeps its offset refuses a node with an offset
-  parent matrix.
-- `setAttr` refuses a plug a constraint drives, `delete` a node that
-  animation layers drive, `joint` a selection that is no joint.
+- `setAttr` refuses a plug a constraint drives.
 - `hide` and `showHidden` refuse a node whose visibility is animated,
-  `camera` a name Maya has to change, a constraint command a constraint
-  of its own type as the node to constrain. `keyframe -query` refuses a
-  node or compound several curves drive, whose order depends on the Maya
-  version. The default display layer does not list the holders Maya
-  keeps under a shape with curves on it.
+  `camera` a name Maya has to change. A constraint command given a node
+  that has a constraint of its type adds its targets with `-weight`
+  only, another flag is refused. `keyframe -query` of a node or compound
+  several curves drive is refused for Maya 2023 and 2024, whose order
+  was not measured. The default display layer does not list the holders
+  Maya keeps under a shape with curves on it.
+- A parent constraint with `useDecompositionTarget` is refused. A no
+  flip blend of several targets reads what the constraint gave last from
+  the file, as Maya does once it opens it.
+  The angles a constraint gives follow the rotation the file stored
+  last, a file Maya never evaluated gives those nearest zero.
+- `addAttr -proxy` refuses a compound, a multi, an attribute that is no
+  number, and an enum or limited attribute of the node type.
 - `instance` refuses a transform with no child, `-leaf` and `-smartTransform`, a node that is an
   instance or under a shape, a node whose children have components in a
   set, and an instance after which Maya lists the paths of a child in
@@ -177,12 +184,40 @@ on every fixture. Not everything Maya knows is in a file:
   does not write, and freezing part of the values while the others are
   not at rest, which Maya moves into the pivots its own way. `curve`
   makes open curves.
-- `namespace -relativeNames` is not handled, and the namespaces no node is
-  in and the current one last for the session, as in Maya.
+- `namespace -relativeNames` cannot be turned on, and the namespaces no
+  node is in and the current one last for the session, as in Maya.
 - The commands about Maya's session answer as a batch session that read
   the file: `optionVar` starts with no preference, `pluginInfo` knows the
   plugins the file requires, `undoInfo`, `refresh` and `dgdirty` change
-  nothing.
+  nothing, `help -popupMode` and `displayPref -materialLoadingMode` keep
+  what they are given.
+- `referenceEdit` only removes edits, and refuses a local node or plug
+  as the target of connection edits, of which Maya drops more than those
+  of the plug, and `-editCommand lock`. `scaleKey` refuses a time scale
+  but 1 and -1, tangents with a slope of their own and weighted curves
+  when keys move, `-includeUpperBound` off and an open `-time` range
+  with new times. `delete -inputConnectionsAndNodes` refuses a node that
+  is no transform, and a driving node that nodes outside the DAG drive,
+  which Maya keeps where a plain delete may not. The plug keeps the value
+  it had, so a driver whose output is not known is refused as for
+  `disconnectAttr`. The key commands refuse a node named alone that a
+  curve drives on a plug of no known kind, `-shape` off, and a driven
+  key curve of one key above 0 named with no range, which Maya passes
+  over. `duplicate -parentOnly` refuses a node named with a node above
+  it. `setKeyframe` refuses a plug driven through its compound, `pickWalk`
+  a node under a shape, and a constraint command a constraint named as
+  its own target. `listSets` does not know the animation layers a node
+  is in.
+  `evaluationManager` knows
+  the mode `off`. `sound`, `convertUnit`, `upAxis`, `arclen`,
+  `polyEvaluate -uvsInShell` and `listHistory -groupLevels` are not
+  handled. `pickWalk` walks DAG nodes.
+- `colorManagementPrefs` reads `defaultColorMgtGlobals`. It turns colour
+  management and the output transform on or off, and refuses a name of a
+  space, a view or a configuration that is not the one in place, which
+  Maya checks against its colour configuration. `editRenderLayerGlobals`
+  knows the default render layer only. `displaySmoothness` refuses curves
+  and surfaces.
 - Rig queries read what the nodes store. Skin weights come from the
   weight lists, constraint, IK and blend shape queries from connections,
   edits and creation of rigs are not handled.
@@ -267,8 +302,10 @@ not, with `NotImplementedError`:
   shape or under an instanced node, its `skipNotify` flag, and a name that
   starts with `|` given with a parent, which Maya numbers.
 - `delete` that takes along a constraint or the history of a shape, which
-  leave values and a shape Maya computed, of a reference node, of an instanced node, of a node a reference edit names, and its
-  flags (`constructionHistory`, `channels`...).
+  leave values and a shape Maya computed, of a reference node, of an
+  instanced node, of a node a reference edit names, `-staticChannels` of
+  a curve with a tangent of its own, and the flags the commands page does
+  not list.
 - `parent` of a node outside the DAG, which Maya takes for the members of
   a set, of an instanced node, of a node above an instanced node whose
   other parent stays, and a move after which Maya, which lists the paths
@@ -284,9 +321,11 @@ not, with `NotImplementedError`:
   of an instanced node, which Maya selects by its path.
 - `sets` of components and plugs, `sets -renderable` of members, and a set
   made with no name. A plugin shape given to a shading group.
-- `rotate -relative -worldSpace`, `scale -worldSpace`, `xform
-  -worldSpace -scale`, relative world `xform` edits of the rotation, scale
-  and shear. `group` of nodes that do not inherit their parent's transform,
+- `rotate -relative -worldSpace`, `scale -worldSpace` but relative by
+  one factor, `xform -worldSpace -scale`, relative world `xform` edits of
+  the rotation, scale and shear. `move`, `rotate` and `scale` of
+  components. `polyEvaluate -accurateEvaluation` but of a bounding box
+  or an area. `group` of nodes that do not inherit their parent's transform,
   which Maya moves, and of joints. `xform -query` of a set or a pattern, which Maya takes the
   members of, and of a node whose world matrix has no scale on an axis.
 - `addAttr -query` of a path below an attribute of the node type, which
@@ -336,8 +375,9 @@ was passed until the file is read again, the plug is not stored.
   several child joints, bind methods but the closest distance, blend shape
   in-between targets, colour and UV set edits of sets that hold data a
   copy or a delete would rewrite, `undo`, `renameAttr` of an attribute the
-  file does not add, `listSets -allSets`
-  and `-type` 2, and `filePathEditor`. `listHistory` through animation
+  file does not add, `listSets` with no object,
+  of a deformer's set or in a scene with sets of other types, as
+  animation layers, and `filePathEditor`. `listHistory` through animation
   layers, which Maya walks with rules of its own for each flag. Layer blend
   nodes other than the additive ones of numbers, and override layers.
   `bakeResults` of plugs a curve or a layer drives, with no range, that

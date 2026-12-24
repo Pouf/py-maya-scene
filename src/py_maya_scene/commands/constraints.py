@@ -7,19 +7,22 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
+from ..binary.scene_chunks import angles_quaternion
 from .attributes import _internal, _resolved
 from .transforms import (
     Matrix,
+    Quaternion,
     _composed,
     _matrix,
     _transposed,
     decompose,
-    euler,
     inverse,
     maya_angles,
     multiply,
+    nearest_angles,
     point,
     quaternion_matrix,
+    quaternion_product,
     rotation,
     scaling,
 )
@@ -95,38 +98,87 @@ def _turn(matrix: Matrix) -> Matrix:
     return decompose(matrix)[2]
 
 
-def _quaternion(matrix: Matrix) -> tuple[float, float, float, float]:
-    """The quaternion of a rotation matrix with orthonormal rows, x y z w."""
-    m = matrix
-    trace = m[0] + m[5] + m[10]
-    if trace > 0:
-        s = math.sqrt(trace + 1.0) * 2
-        return ((m[6] - m[9]) / s, (m[8] - m[2]) / s, (m[1] - m[4]) / s, s / 4)
-    if m[0] > m[5] and m[0] > m[10]:
-        s = math.sqrt(1.0 + m[0] - m[5] - m[10]) * 2
-        return (s / 4, (m[4] + m[1]) / s, (m[8] + m[2]) / s, (m[6] - m[9]) / s)
-    if m[5] > m[10]:
-        s = math.sqrt(1.0 + m[5] - m[0] - m[10]) * 2
-        return ((m[4] + m[1]) / s, s / 4, (m[9] + m[6]) / s, (m[8] - m[2]) / s)
-    s = math.sqrt(1.0 + m[10] - m[0] - m[5]) * 2
-    return ((m[8] + m[2]) / s, (m[9] + m[6]) / s, s / 4, (m[1] - m[4]) / s)
+def _slerp(start: Quaternion, end: Quaternion, share: float, spin: int) -> Quaternion:
+    """Maya's interpolation between two rotations, `spin` 0 the short way
+    and -1 the long way round."""
+    dot = sum(a * b for a, b in zip(start, end))
+    if dot < 0:
+        dot = -dot
+        end = (-end[0], -end[1], -end[2], -end[3])
+    if 1.0 - dot <= 1e-05:
+        to_start, to_end = 1.0 - share, share
+    else:
+        angle = math.acos(min(1.0, dot))
+        sine = math.sin(angle)
+        turned = (spin * math.pi + angle) * share
+        to_start = math.sin(angle - turned) / sine
+        to_end = math.sin(turned) / sine
+    return (
+        to_start * start[0] + to_end * end[0],
+        to_start * start[1] + to_end * end[1],
+        to_start * start[2] + to_end * end[2],
+        to_start * start[3] + to_end * end[3],
+    )
 
 
-def _blend(turns: list[tuple[float, Matrix]]) -> Matrix:
-    """Rotations averaged by weight as Maya does, the weighted sum of their
-    quaternions, each on the side of the first, normalized."""
-    first = _quaternion(turns[0][1])
+def _walked(turns: list[tuple[float, Quaternion]], spin: int) -> Quaternion:
+    """Rotations blended one after the other, each by its share of the
+    weights."""
+    total = sum(weight for weight, _ in turns)
+    found = turns[0][1]
+    for weight, quaternion in turns[1:]:
+        found = _slerp(found, quaternion, weight / total, spin)
+    return found
+
+
+def _averaged(turns: list[tuple[float, Quaternion]]) -> Quaternion:
+    """The weighted sum of quaternions. Maya leaves each the sign its
+    angles give it, so a target a whole turn further pulls the other way."""
     total = [0.0, 0.0, 0.0, 0.0]
-    for weight, turn in turns:
-        quaternion = _quaternion(turn)
-        if sum(a * b for a, b in zip(quaternion, first)) < 0:
-            quaternion = tuple(-value for value in quaternion)
+    for weight, quaternion in turns:
         for axis in range(4):
             total[axis] += weight * quaternion[axis]
-    length = math.sqrt(sum(value * value for value in total))
+    return (total[0], total[1], total[2], total[3])
+
+
+def _pointing(quaternion: Quaternion) -> list[float]:
+    """Where a rotation sends the diagonal, which tells two rotations apart."""
+    return point([1.0, 1.0, 1.0], quaternion_matrix(_unit(list(quaternion))))
+
+
+def _apart(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    lengths = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+    return math.acos(max(-1.0, min(1.0, dot / lengths)))
+
+
+def _blend(wiring: Wiring, node: Node, turns: list[tuple[float, Quaternion]]) -> Matrix:
+    """The rotations of targets blended by weight as `interpType` tells."""
+    how = int(_number(wiring, node, "int"))
+    if how in (0, 4) and len(_targets(wiring, node)) < 2:
+        how = 1
+    elif how == 4:
+        # The way a no flip blend took last
+        how = int(_number(wiring, node, "inc"))
+        if how > 3:
+            how = 0
+    if how == 2:
+        found = _walked(turns, 0)
+    elif how == 3:
+        found = _walked(turns, -1)
+    elif how == 0:
+        # No flip takes the way nearer the rotation the constraint gave last
+        last = _pointing(angles_quaternion(_three(wiring, node, "lr"), 0))
+        found = _walked(turns, -1)
+        short = _walked(turns, 0)
+        if _apart(_pointing(short), last) < _apart(_pointing(found), last):
+            found = short
+    else:
+        found = _averaged(turns)
+    length = math.sqrt(sum(value * value for value in found))
     if not length:
         raise NotImplementedError("constraint targets that turn opposite ways")
-    return quaternion_matrix([value / length for value in total])
+    return quaternion_matrix([value / length for value in found])
 
 
 class _Target:
@@ -139,28 +191,49 @@ class _Target:
         self.node = node
         self.name = name
         self.wiring = wiring
+        # What was read of the target, kept for the evaluation
+        self._read: dict[str, list[float]] = {}
 
     def three(self, attribute: str) -> list[float]:
-        return _three(self.wiring, self.node, f"{self.name}.{attribute}")
+        if attribute not in self._read:
+            plug = f"{self.name}.{attribute}"
+            self._read[attribute] = _three(self.wiring, self.node, plug)
+        return self._read[attribute]
 
     def position(self) -> list[float]:
         """The rotate pivot of the target in the world."""
         parts = [self.three("tt"), self.three("trp"), self.three("trt")]
         return point([sum(values) for values in zip(*parts)], self.frame)
 
-    def turn(self) -> Matrix:
-        """The rotation of the target in the world."""
-        order = int(_number(self.wiring, self.node, f"{self.name}.tro"))
-        own = rotation(self.three("tr"), order)
+    def order(self) -> int:
+        return int(_number(self.wiring, self.node, f"{self.name}.tro"))
+
+    def turn_into(self, inward: Matrix) -> Matrix:
+        """The rotation of the target where the driven node is, `inward` the
+        inverse parent matrix of that node. Maya takes the rotation of the
+        target's parent matrix times that matrix, which under a sheared
+        parent is not the rotations of the two in turn."""
+        own = rotation(self.three("tr"), self.order())
         if "tjo" in self.node._specs():
             own = multiply(own, rotation(self.three("tjo")))
-        return multiply(own, _turn(self.frame))
+        return multiply(own, _turn(multiply(self.frame, inward)))
+
+    def quaternion_into(self, inward: Matrix) -> Quaternion:
+        """The rotation of `turn_into` as the quaternion Maya blends, made
+        of the angles of the target, of its joint orient and of the angles
+        Maya gives the matrix above it."""
+        found = angles_quaternion(self.three("tr"), self.order())
+        if "tjo" in self.node._specs():
+            joint = angles_quaternion(self.three("tjo"), 0)
+            found = quaternion_product(found, joint)
+        above = maya_angles(_turn(multiply(self.frame, inward)), 0)
+        return quaternion_product(found, angles_quaternion(above, 0))
 
     def frame_turn(self) -> Matrix:
         """The scale and rotation of the target in the world, the frame a
         parent constraint keeps its offset in."""
-        order = int(_number(self.wiring, self.node, f"{self.name}.tro"))
-        own = multiply(scaling(*self.three("ts")), rotation(self.three("tr"), order))
+        turn = rotation(self.three("tr"), self.order())
+        own = multiply(scaling(*self.three("ts")), turn)
         frame = multiply(own, self.frame)
         frame[12:15] = [0.0, 0.0, 0.0]
         return frame
@@ -169,17 +242,6 @@ class _Target:
         """The scale of the target in the world, axis by axis."""
         lengths = _lengths(self.frame)
         return [a * b for a, b in zip(self.three("ts"), lengths)]
-
-
-def offset_angles(matrix: Matrix) -> list[float]:
-    """The angles of an offset rotation in x, y, z order, of the two sets
-    that give it the one nearer no rotation, as Maya stores offsets."""
-    first = euler(matrix, 0)
-    other = [first[0] + math.pi, math.pi - first[1], first[2] + math.pi]
-    other = [math.remainder(angle, 2 * math.pi) for angle in other]
-    if sum(a * a for a in other) < sum(a * a for a in first):
-        return other
-    return first
 
 
 def _lengths(matrix: Matrix) -> list[float]:
@@ -200,11 +262,16 @@ def _weighted(wiring: Wiring, node: Node) -> Iterator[_Target]:
 def _mean(
     targets: list[_Target], positions: list[list[float]], total: float
 ) -> list[float]:
-    """The positions of targets averaged by their weights, `total` their sum."""
-    return [
-        sum(t.weight * p[axis] for t, p in zip(targets, positions)) / total
-        for axis in range(3)
-    ]
+    """The positions of targets averaged by their weights, `total` their
+    sum. Maya multiplies the weighted sum by one over the total."""
+    share = 1.0 / total
+    found = []
+    for axis in range(3):
+        added = 0.0
+        for target, position in zip(targets, positions):
+            added += target.weight * position[axis]
+        found.append(added * share)
+    return found
 
 
 def evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
@@ -252,20 +319,7 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
         moved = _three(wiring, node, "crt")
         found["ct"] = [local[axis] - pivot[axis] - moved[axis] for axis in range(3)]
     if kind in ("orientConstraint", "parentConstraint"):
-        turns = []
-        for target in targets:
-            turn = target.turn()
-            if kind == "parentConstraint":
-                turn = multiply(rotation(target.three("tor")), turn)
-            turns.append((target.weight, turn))
-        world = _blend(turns)
-        if kind == "orientConstraint":
-            world = multiply(rotation(_three(wiring, node, "o")), world)
-        local = multiply(world, inverse(_turn(parent)))
-        if "cjo" in node._specs():
-            local = multiply(local, inverse(rotation(_three(wiring, node, "cjo"))))
-        order = int(_number(wiring, node, "cro"))
-        found["cr"] = euler(local, order)
+        found["cr"] = _rotation(wiring, node, targets, inward)
     if kind == "aimConstraint":
         found["cr"] = aim_angles(wiring, node, targets, inward)
     if kind == "scaleConstraint":
@@ -289,6 +343,52 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
     return found
 
 
+def _rotation(
+    wiring: Wiring, node: Node, targets: list[_Target], inward: Matrix
+) -> list[float]:
+    """The rotation an orient or a parent constraint gives, `inward` the
+    inverse parent matrix of the driven node."""
+    parent = node.type == "parentConstraint"
+    order = int(_number(wiring, node, "cro"))
+    turns = []
+    for target in targets:
+        quaternion = target.quaternion_into(inward)
+        if parent:
+            # An offset turns in the rotate order of the driven node
+            before = angles_quaternion(target.three("tor"), order)
+            quaternion = quaternion_product(before, quaternion)
+        turns.append((target.weight, quaternion))
+    local = _blend(wiring, node, turns)
+    if "cjo" in node._specs():
+        local = multiply(local, inverse(rotation(_three(wiring, node, "cjo"))))
+    if parent and "udt" in node._specs() and _number(wiring, node, "udt"):
+        raise NotImplementedError(f"{node.name} with a decomposition target")
+    # One target in the rotate order of the driven node gives the angles
+    # nearest its own, so a target turned 400 degrees gives 400
+    single = len(targets) == 1 and targets[0].order() == order
+    if single and (parent or _drives_rotation(wiring, node)):
+        angles = nearest_angles(local, targets[0].three("tr"), order)
+    else:
+        angles = maya_angles(local, order)
+    if not parent:
+        offset = _three(wiring, node, "o")
+        if _number(wiring, node, "uooc"):
+            angles = [a + b for a, b in zip(angles, offset)]
+        elif any(offset):
+            angles = _composed(offset, angles, order)
+    return angles
+
+
+def _drives_rotation(wiring: Wiring, node: Node) -> bool:
+    """Whether the rotation an orient constraint gives is connected, whole
+    or its three angles."""
+    driving = set()
+    for _, source, _ in wiring.entries(node):
+        if source.node is node:
+            driving.add(source.attribute)
+    return "cr" in driving or {"crx", "cry", "crz"} <= driving
+
+
 def _offset_position(target: _Target, position: list[float]) -> list[float]:
     """Where the driven node goes for one target of a parent constraint, its
     offset turned and scaled with the target."""
@@ -299,15 +399,15 @@ def _offset_position(target: _Target, position: list[float]) -> list[float]:
     return [a + b for a, b in zip(position, moved)]
 
 
-def orientation(wiring: Wiring, node: Node) -> Matrix:
-    """The rotation in the world the targets of an orient constraint give,
-    its offset left out."""
-    turns = []
-    for target in _weighted(wiring, node):
-        turns.append((target.weight, target.turn()))
-    if not turns:
+def orientation(wiring: Wiring, node: Node, inward: Matrix) -> Matrix:
+    """The rotation the targets of an orient constraint give where the
+    driven node is, its offset left out. `inward` is the inverse parent
+    matrix of the driven node."""
+    targets = list(_weighted(wiring, node))
+    if not targets:
         raise NotImplementedError(f"{node.name} with no target weighted")
-    return _blend(turns)
+    turns = [(target.weight, target.quaternion_into(inward)) for target in targets]
+    return _blend(wiring, node, turns)
 
 
 def _cross(a: list[float], b: list[float]) -> list[float]:

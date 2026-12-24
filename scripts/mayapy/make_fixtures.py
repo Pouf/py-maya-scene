@@ -17,6 +17,7 @@ from __future__ import print_function, unicode_literals
 
 import io
 import os
+import random
 import sys
 
 import maya.standalone
@@ -1090,6 +1091,62 @@ cmds.setKeyframe(box + ".tz", time=5, value=3, animLayer=lower)
 cmds.animLayer(upper, edit=True, weight=0.5)
 cmds.animLayer(lower, edit=True, mute=True, lock=True)
 save("layers")
+
+# constraints: orient and parent constraints on nodes turned wide, in every
+# rotate order, with offsets, two targets, targets under turned parents,
+# sheared parents on either side and an offset parent matrix. The rotations
+# Maya gives and the last rotation each constraint stores
+cmds.file(new=True, force=True)
+fixed = random.Random(23)
+
+
+def spread(wide):
+    return [fixed.uniform(-wide, wide) for _ in range(3)]
+
+
+def turned(name, wide, parent=None, order=0, sheared=False):
+    if parent:
+        node = cmds.createNode("transform", name=name, parent=parent)
+    else:
+        node = cmds.createNode("transform", name=name)
+    cmds.setAttr(node + ".rotateOrder", order)
+    cmds.setAttr(node + ".rotate", *spread(wide))
+    cmds.setAttr(node + ".translate", *spread(5))
+    if sheared:
+        cmds.setAttr(node + ".scale", *[fixed.uniform(0.5, 2) for _ in range(3)])
+        cmds.setAttr(node + ".shear", *spread(0.4))
+    return node
+
+
+for index in range(48):
+    kind = (cmds.parentConstraint, cmds.orientConstraint)[index % 2]
+    order = int(fixed.random() * 6)
+    above = turned("above%d" % index, 170, sheared=index % 6 == 4)
+    driven = turned("driven%d" % index, 60, above, order)
+    if index % 12 == 10:
+        frame = turned("frame%d" % index, 90)
+        matrix = cmds.xform(frame, query=True, matrix=True)
+        cmds.setAttr(driven + ".offsetParentMatrix", matrix, type="matrix")
+        cmds.delete(frame)
+    holder = None
+    if index % 4 == 3:
+        holder = turned("holder%d" % index, 170, sheared=index % 8 == 3)
+    wide = 300 if index % 16 < 8 else 100
+    order = int(fixed.random() * 6)
+    targets = [turned("target%d_0" % index, wide, holder, order)]
+    if index % 8 >= 6:
+        # A second target turned near the first, as rigs blend them
+        near = turned("target%d_1" % index, 0, holder, order)
+        first = cmds.getAttr(targets[0] + ".rotate")[0]
+        cmds.setAttr(near + ".rotate", *[a + b for a, b in zip(first, spread(40))])
+        targets.append(near)
+    made = kind(*(targets + [driven]), maintainOffset=index % 4 >= 2)[0]
+    if len(targets) == 2:
+        aliases = kind(made, query=True, weightAliasList=True)
+        cmds.setAttr(made + "." + aliases[1], round(fixed.uniform(0.2, 2.0), 2))
+    # Maya stores the rotation it gave last once it has given one
+    cmds.getAttr(driven + ".rotate")
+save("constraints")
 
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match

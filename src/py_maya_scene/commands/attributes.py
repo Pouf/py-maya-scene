@@ -521,6 +521,13 @@ def _shown(wiring: Wiring, attribute: Attribute, seen: Seen) -> Any:
     kind = spec.kind if spec is not None else None
     if kind == "message":
         raise RuntimeError("Message attributes have no data values.")
+    if attribute.node.type.endswith("Constraint"):
+        # What a constraint gives, read on the constraint itself
+        from .constraints import computes, output
+
+        if computes(attribute):
+            found = output(wiring, attribute)
+            return [found] if isinstance(found, tuple) else found
     if attribute._is_array():
         if spec is not None and _KEPT_IDS.get(attribute.node.type) == spec.short_name:
             # Maya shows the ids it keeps as empty elements, as it computes them
@@ -681,7 +688,15 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
         finally:
             wiring.time = None
     if flags.get("lock"):
-        return attribute.locked
+        return locked(wiring, attribute)
+    # A proxy answers for the plug it stands for. Maya 2022 tells whether
+    # the proxy itself is keyable or in the channel box
+    followed = bool(flags.get("settable"))
+    if flags.get("keyable") or flags.get("channelBox"):
+        followed = followed or maya_year(attribute.node.scene.version) > 2022
+    stood = stands_for(wiring, attribute) if followed else None
+    if stood is not None:
+        attribute = stood
     if flags.get("keyable"):
         return attribute.keyable
     if flags.get("channelBox"):
@@ -759,6 +774,46 @@ def _held_size(wiring: Wiring, attribute: Attribute) -> int | None:
             if kept[0] == name:
                 return len(kept[1]) // 2
     return 0
+
+
+def mirrored(wiring: Wiring, attribute: Attribute) -> Attribute | None:
+    """The plug a proxy attribute stands for, the one that drives it, None
+    for another attribute."""
+    spec = attribute.spec
+    if spec is None:
+        return None
+    if not _is_proxy(attribute):
+        return None
+    found = wiring.into(attribute)
+    if found is None:
+        return None
+    return found[1].node.attr(instanced(found[1]))
+
+
+def _is_proxy(attribute: Attribute) -> bool:
+    spec = attribute.spec
+    if spec is None:
+        return False
+    added = attribute.node._added(spec.short_name)
+    return added is not None and added.used_as_proxy
+
+
+def stands_for(wiring: Wiring, attribute: Attribute) -> Attribute | None:
+    """The plug at the end of the proxies an attribute goes through, None
+    for an attribute that is no proxy."""
+    found = None
+    stood = mirrored(wiring, attribute)
+    while stood is not None:
+        found = stood
+        stood = mirrored(wiring, stood)
+    return found
+
+
+def locked(wiring: Wiring, attribute: Attribute) -> bool:
+    """Whether a plug is locked. A proxy shares the lock of the plug it
+    stands for, which holds it."""
+    stood = stands_for(wiring, attribute)
+    return attribute.locked if stood is None else stood.locked
 
 
 def _settable(wiring: Wiring, attribute: Attribute) -> bool:
@@ -920,7 +975,7 @@ def list_attr(
     flags: dict[str, Any],
     wiring: Callable[[], Wiring],
 ) -> list[str] | None:
-    """`wiring` is read for plugs and for `multi` only."""
+    """`wiring` is read for plugs, for `multi` and for locks only."""
     check_flags("listAttr", flags, _LIST_FLAGS)
     words = strings(args)
     if any("." in word for word in words):
@@ -973,10 +1028,14 @@ def list_attr(
                     continue
             if flags.get("keyable") and not attribute.keyable:
                 continue
-            if flags.get("locked") and not attribute.locked:
-                continue
-            if flags.get("unlocked") and attribute.locked:
-                continue
+            if flags.get("locked") or flags.get("unlocked"):
+                state = attribute.locked
+                if _is_proxy(attribute):
+                    state = locked(wiring(), attribute)
+                if flags.get("locked") and not state:
+                    continue
+                if flags.get("unlocked") and state:
+                    continue
             if flags.get("channelBox") and not attribute.channel_box:
                 continue
             if flags.get("scalar") and not _scalar(attribute):

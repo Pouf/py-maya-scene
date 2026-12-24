@@ -13,6 +13,7 @@ from ..resolvers.file_attributes import maya_year, type_chain
 from ..resolvers.type_details import creation
 from .attributes import _drivers
 from .connections import CONVERSIONS, instanced
+from .curves import curves_of
 from .edits import _kept, connect_attr, disconnect_attr, legal_name, next_name
 from .flags import check_flags, strings
 from .names import in_namespace
@@ -151,6 +152,102 @@ def _new_node(
     return scene._create_node(node_type, name, parent, bool(flags.get("shared")))
 
 
+def _keying(wiring: Wiring, node: Node, flags: dict[str, Any]) -> list[Node]:
+    """The animation curves `delete -channels` takes for a node, those the
+    key commands mean by its name. `staticChannels` keeps to the curves
+    whose keys all hold one value. `timeAnimationCurves` off leaves the
+    curves of time, `unitlessAnimationCurves` off the driven keys."""
+    found: list[Node] = []
+    if is_a(node, "animCurve"):
+        # Maya deletes nothing for a curve named itself
+        return found
+    for curve in curves_of(wiring, [wiring.names.name(node)], ordered=False):
+        if curve.timed and flags.get("timeAnimationCurves") is False:
+            continue
+        if not curve.timed and flags.get("unitlessAnimationCurves") is False:
+            continue
+        if flags.get("staticChannels"):
+            for pair in curve.types:
+                if "fixed" in pair:
+                    raise NotImplementedError(
+                        f"delete -staticChannels with {curve.name}"
+                    )
+            if len(set(curve.values)) > 1:
+                continue
+        if curve.node not in found:
+            found.append(curve.node)
+    return found
+
+
+def _input_gone(
+    wiring: Wiring, plug: Attribute, word: str
+) -> tuple[str | None, Node | None]:
+    """What `delete -inputConnectionsAndNodes` does for the plug `word`
+    names, the plug to disconnect from it and the node to delete, None
+    where there is none. The node that drives the plug goes when it is
+    outside the DAG and drives nothing else. A conversion on the way goes
+    with the connection."""
+    found = wiring.into(plug)
+    if found is None:
+        return None, None
+    driver = found[1]
+    through = driver.node.type in CONVERSIONS
+    if through:
+        sources, _ = wiring.ends(driver.node)
+        if len(sources) != 1:
+            raise NotImplementedError(f"delete of what drives {word}")
+        driver = sources[0]
+    node = driver.node
+    outputs = 0
+    for _, source, _ in wiring.entries(node):
+        if source.node is node:
+            outputs += 1
+    if node.is_dag or outputs > 1:
+        return wiring.name(driver), None
+    for _, source, destination in wiring.entries(node):
+        if destination.node is node and not source.node.is_dag:
+            # Maya keeps what drives that node, a plain delete may not
+            raise NotImplementedError(
+                f"delete of what drives {word}, the driven {node.name}"
+            )
+    return (wiring.name(driver) if through else None), node
+
+
+def _constraining(wiring: Wiring, node: Node) -> list[Node]:
+    """The constraints that drive a node."""
+    found: list[Node] = []
+    for _, source, destination in wiring.entries(node):
+        other = source.node
+        if destination.node is node and other not in found:
+            if is_a(other, "constraint"):
+                found.append(other)
+    return found
+
+
+def _named_alone(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[Named]:
+    """What `delete` takes for a node named alone, the node or by a flag
+    its constraints or its curves."""
+    names = wiring.names
+    picked = names.picked(word)
+    found: list[Named] = []
+    if flags.get("constraints"):
+        for node, _ in picked:
+            for other in _constraining(wiring, node):
+                found += names.picked(names.name(other))
+    elif flags.get("channels") or flags.get("staticChannels"):
+        for node, _ in picked:
+            for curve in _keying(wiring, node, flags):
+                found += names.picked(names.name(curve))
+    elif flags.get("inputConnectionsAndNodes"):
+        # Maya leaves a transform and what drives it as they are
+        for node, _ in picked:
+            if not node.is_transform:
+                raise NotImplementedError(f"delete of what drives {word}")
+    else:
+        found = picked
+    return found
+
+
 def _no_history(wiring: Wiring, args: tuple[Any, ...]) -> None:
     """`delete -constructionHistory` of nodes whose shapes have no history,
     which changes nothing. Shapes with history are refused, Maya bakes what
@@ -267,6 +364,15 @@ class _Removal:
             if destination.attribute.partition(".")[0].partition("[")[0] == "tg":
                 targets += 1
         chain = type_chain(node.type, scene.version)
+        if "animBlendNodeBase" in chain:
+            # The blend node of an animation layer goes with the plug it
+            # drives, its link to the layer aside, and its curves after it
+            for position, source, _ in self.wiring.entries(node):
+                if position in self.cut or source.node is not node:
+                    continue
+                if source.attribute not in ("msg", "message"):
+                    return False
+            return lost_output
         if "objectSet" in chain:
             # A set goes with its last member
             return made.input_lost != "-" and not members
@@ -368,28 +474,44 @@ def _plan(
 def delete(
     scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> None:
-    check_flags("delete", flags, ("constructionHistory",))
+    handled = (
+        "constructionHistory",
+        "channels",
+        "staticChannels",
+        "timeAnimationCurves",
+        "unitlessAnimationCurves",
+        "inputConnectionsAndNodes",
+        "constraints",
+    )
+    check_flags("delete", flags, handled)
     names = wiring.names
     if flags.get("constructionHistory"):
         _no_history(wiring, args)
         return
     targets: list[Named] = []
+    cuts: list[tuple[str, str]] = []
     for word in strings(args):
         node_name, dot, attribute = word.partition(".")
         if not dot:
-            targets += names.picked(word)
+            targets += _named_alone(wiring, word, flags)
+            continue
+        if flags.get("inputConnectionsAndNodes"):
+            node, _ = names.one(node_name)
+            source, gone = _input_gone(wiring, node.attr(attribute), word)
+            if source is not None:
+                cuts.append((source, word))
+            if gone is not None:
+                targets += names.picked(names.name(gone))
             continue
         # Maya deletes no plug, and raises nothing for one that exists
         if not any(has_attribute(node, attribute) for node, _ in names.find(node_name)):
             raise ValueError(f"No object matches name: {word}")
-    for node, _ in targets:
-        for _, source, destination in wiring.entries(node):
-            if destination.node is node and is_a(source.node, "animBlendNodeBase"):
-                # Maya deletes the blend nodes and their curves along
-                raise NotImplementedError(
-                    f"delete of {node.name}, which animation layers drive"
-                )
     plan = _plan(scene, wiring, targets)
+    if cuts:
+        # Refused first, then the connections go, which changes the plan
+        for cut in cuts:
+            disconnect(scene, wiring, cut, {})
+        plan = _plan(scene, wiring, targets)
     if plan is None:
         return
     bypassed = False

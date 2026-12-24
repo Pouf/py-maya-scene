@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 
 from ..binary.scene_chunks import float32
 from ..resolvers.attribute_specs import NUMBER_KINDS
+from ..resolvers.file_attributes import maya_year
+from ..resolvers.type_details import attribute_order
 from ..units import frames_per_second
 from .animx import Key, auto_tangent, evaluate, flat_tangent
 from .flags import check_flags, strings
@@ -28,8 +30,10 @@ from .nodes import (
 )
 
 if TYPE_CHECKING:
+    from ..models.attribute import Attribute
     from ..models.node import Node
     from .connections import Wiring
+    from .names import Names
 
 # The tangent types of `kit`, `kot` and `tan`, measured in Maya 2022 and 2025
 TANGENT_TYPES = {
@@ -137,11 +141,7 @@ class Curve:
     def _tangent(self, index: int, inward: bool) -> tuple[float, float]:
         kind = self.types[index][0 if inward else 1]
         time, value = self.times[index], self.values[index]
-        count = len(self.times)
-        previous = (self.times[index - 1], self.values[index - 1]) if index else None
-        following = None
-        if index + 1 < count:
-            following = (self.times[index + 1], self.values[index + 1])
+        previous, following = self._neighbours(index)
         side = 0 if inward else 1
         if kind == "fixed" or self._given[index][side]:
             return self._stored[index][side]
@@ -168,6 +168,23 @@ class Curve:
         elif kind == "plateau" and not _inside(time, value, previous, following, slope):
             slope = 0.0
         return self._sloped(inward, time, previous, following, slope)
+
+    def _neighbours(
+        self, index: int
+    ) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
+        """The keys before and after a key, None at an end of the curve."""
+        previous = (self.times[index - 1], self.values[index - 1]) if index else None
+        following = None
+        if index + 1 < len(self.times):
+            following = (self.times[index + 1], self.values[index + 1])
+        return previous, following
+
+    def flat(self, index: int, inward: bool) -> tuple[float, float]:
+        """A flat tangent of a key, as long as its type makes it."""
+        previous, following = self._neighbours(index)
+        return flat_tangent(
+            inward, self.times[index], previous, following, self.weighted
+        )
 
     def _sloped(
         self,
@@ -282,10 +299,90 @@ def _inside(
     return True
 
 
-def curves_of(wiring: Wiring, words: list[str], unlocked: bool = False) -> list[Curve]:
-    """The curves named, or driving the plugs or the one animated plug of
-    the nodes named. `unlocked` leaves out the curves of locked plugs,
-    as `keyframe` does."""
+def _with_shapes(node: Node) -> list[Node]:
+    """A node, and under a transform the shapes right below it, the
+    intermediate ones too, whose plugs the key commands take with its own."""
+    found = [node]
+    if node.is_transform:
+        for child in node.children:
+            if child._is_shape:
+                found.append(child)
+    return found
+
+
+def _leaves(attribute: Attribute) -> list[Attribute]:
+    """A plug, or the children of a compound, which hold its keys."""
+    spec = attribute.spec
+    if spec is None or not spec.children:
+        return [attribute]
+    node = attribute.node
+    return [node.attr(f"{attribute.name}.{child}") for child in spec.children]
+
+
+def plugs_of(
+    names: Names, words: list[str], flags: dict[str, Any], twice: bool = False
+) -> list[Attribute]:
+    """The plugs a key command names. With `attribute`, the plugs of those
+    names on each node and on the shapes right under it, a name none of
+    them has left out as Maya does. `twice` gives a plug only a shape has
+    two times, as `setKeyframe` counts it."""
+    given = flags.get("attribute")
+    attributes = [given] if isinstance(given, str) else list(given or [])
+    found: list[Attribute] = []
+    for word in words:
+        node_name, dot, attribute = word.partition(".")
+        node, _ = names.one(node_name)
+        if dot:
+            found += _leaves(node.attr(attribute))
+            continue
+        if not attributes:
+            raise NotImplementedError(f"keys of every keyable plug of {word}")
+        for name in attributes:
+            own = has_attribute(node, str(name))
+            for holder in _with_shapes(node):
+                if not has_attribute(holder, str(name)):
+                    continue
+                plugs = _leaves(holder.attr(str(name)))
+                found += plugs
+                if twice and not own:
+                    found += plugs
+    return found
+
+
+def curves_named(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any], unlocked: bool = False
+) -> list[Curve]:
+    """The curves the words of a key command name, with `attribute` those
+    of the plugs of that name."""
+    words = strings(args)
+    if flags.get("attribute") is not None:
+        names = wiring.names
+        words = []
+        for plug in plugs_of(names, strings(args), flags):
+            words.append(_plug_name(names, plug))
+    found = curves_of(wiring, words, unlocked)
+    if flags.get("float") is None and flags.get("index") is None:
+        for curve in found:
+            if not curve.timed and len(curve.inputs) == 1 and curve.inputs[0] > 0:
+                # Maya passes over such a curve unless a range names its key
+                raise NotImplementedError(
+                    f"the keys of {curve.name}, one driven key past 0"
+                )
+    return found
+
+
+def _plug_name(names: Names, plug: Attribute) -> str:
+    return f"{names.name(plug.node)}.{plug.name}"
+
+
+def curves_of(
+    wiring: Wiring, words: list[str], unlocked: bool = False, ordered: bool = True
+) -> list[Curve]:
+    """The curves named, or driving the plugs named. A node named alone
+    means its keyable plugs, and under a transform those of its shapes
+    after them. `unlocked` leaves out the curves of locked plugs, as
+    `keyframe` does. Without `ordered` the curves of a node come in any
+    order."""
     names = wiring.names
     found = []
     for word in words:
@@ -308,30 +405,92 @@ def curves_of(wiring: Wiring, words: list[str], unlocked: bool = False) -> list[
             # The keys of a compound are those of its children
             for child in spec.children if spec is not None else ():
                 wanted.add(long_name(node, child))
-        driving = []
-        for _, source, destination in wiring.entries(node):
-            if destination.node is not node:
-                continue
-            if dot and long_name(node, destination.attribute) not in wanted:
-                continue
-            if is_a(source.node, "animBlendNodeBase"):
-                # Maya then answers for the curve of one of the layers
-                raise NotImplementedError(f"keys of {word}, in animation layers")
-            if unlocked and node.attr(destination.attribute).locked:
-                continue
-            if is_a(source.node, "animCurve"):
-                driving.append(source.node)
-        if len(driving) > 1:
-            raise NotImplementedError(f"keys of {word}, which several curves drive")
-        for curve_node in driving:
-            found.append(Curve(curve_node))
+        holders = [node] if dot else _with_shapes(node)
+        for holder in holders:
+            driving = _driving(wiring, holder, word, wanted if dot else None, unlocked)
+            if len(driving) > 1 and ordered:
+                year = maya_year(holder.scene.version)
+                if 2022 < year < 2025:
+                    raise NotImplementedError(
+                        f"keys of {word}, which several curves drive"
+                    )
+                if year >= 2025:
+                    # Maya 2025 lists the curves in the order of the attributes
+                    order = _places(holder)
+                    driving.sort(key=lambda pair: _place(order, pair[0]))
+                else:
+                    driving = _by_compound(holder, driving)
+            for _, curve_node in driving:
+                found.append(Curve(curve_node))
     return found
+
+
+def _by_compound(node: Node, driving: list[tuple[str, Node]]) -> list[tuple[str, Node]]:
+    """Curves in the order Maya 2022 lists them, the order they were
+    connected in, those of the children of one compound together where the
+    first of them came."""
+    first: dict[str, int] = {}
+    places = []
+    for place, (attribute, _) in enumerate(driving):
+        top = node.attr(attribute)._path[0][0]
+        places.append(first.setdefault(top, place))
+    order = sorted(range(len(driving)), key=lambda index: places[index])
+    return [driving[index] for index in order]
+
+
+def _driving(
+    wiring: Wiring, node: Node, word: str, wanted: set[str] | None, unlocked: bool
+) -> list[tuple[str, Node]]:
+    """The curves into a node with the plugs they drive, those of the
+    plugs `wanted`, or with None of its keyable plugs."""
+    driving = []
+    for _, source, destination in wiring.entries(node):
+        if destination.node is not node:
+            continue
+        blended = is_a(source.node, "animBlendNodeBase")
+        if not blended and not is_a(source.node, "animCurve"):
+            continue
+        if wanted is not None:
+            if long_name(node, destination.attribute) not in wanted:
+                continue
+        plug = node.attr(destination.attribute)
+        if wanted is None:
+            if plug.spec is None:
+                # A plug of a plugin, whether it is keyable is not known
+                raise NotImplementedError(f"keys of {word}, with {plug}")
+            if not plug.keyable:
+                continue
+        if blended:
+            # Maya then answers for the curve of one of the layers
+            raise NotImplementedError(f"keys of {word}, in animation layers")
+        if unlocked and plug.locked:
+            continue
+        driving.append((destination.attribute, source.node))
+    return driving
+
+
+def _places(node: Node) -> dict[str, int]:
+    """The place of each attribute of a node in Maya's order by short
+    name, the attributes added to the node last, in the order added."""
+    names = list(attribute_order(node.type, node.scene.version))
+    names += list(node._added_names.values())
+    places: dict[str, int] = {}
+    for place, name in enumerate(names):
+        places.setdefault(name, place)
+    return places
+
+
+def _place(places: dict[str, int], attribute: str) -> tuple[int, str]:
+    leaf = attribute.rpartition(".")[2].partition("[")[0]
+    return places.get(leaf, len(places)), attribute
 
 
 def _range(flags: dict[str, Any], name: str) -> tuple[float, float] | None:
     given = flags.get(name)
     if given is None:
         return None
+    if isinstance(given, (list, tuple)) and len(given) == 1:
+        given = given[0]
     if isinstance(given, (int, float)):
         return float(given), float(given)
     if isinstance(given, str) or len(given) != 2:
@@ -342,7 +501,11 @@ def _range(flags: dict[str, Any], name: str) -> tuple[float, float] | None:
 def _picked(curve: Curve, flags: dict[str, Any]) -> list[int]:
     """The keys the `time`, `float` and `index` flags keep."""
     kept = list(range(len(curve.inputs)))
-    span = _range(flags, "time") if curve.timed else _range(flags, "float")
+    own, other = ("time", "float") if curve.timed else ("float", "time")
+    span = _range(flags, own)
+    if span is None and flags.get(other) is not None and not flags.get("eval"):
+        # A range of the other kind picks no key of the curve
+        return []
     if span is not None and not flags.get("eval"):
         kept = [i for i in kept if span[0] <= curve.inputs[i] <= span[1]]
     index = flags.get("index")
@@ -366,15 +529,18 @@ _KEYFRAME_FLAGS = (
     "index",
     "absolute",
     "name",
+    "selected",
+    "attribute",
 )
 
 
 def keyframe_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-    """`keyframe -query` of curves, in the scene's units."""
+    """`keyframe -query` of curves, in the scene's units. No key is ever
+    selected, Maya keeps that selection in its session."""
     check_flags("keyframe", flags, _KEYFRAME_FLAGS)
-    if not flags.get("query"):
-        raise NotImplementedError("keyframe edits")
-    curves = curves_of(wiring, strings(args), True)
+    if flags.get("selected"):
+        return 0 if flags.get("keyframeCount") else None
+    curves = curves_named(wiring, args, flags, True)
     if flags.get("keyframeCount"):
         return sum(len(_picked(curve, flags)) for curve in curves)
     if flags.get("name"):
@@ -442,7 +608,7 @@ def key_tangent_query(
     asked = [
         flag
         for flag in flags
-        if flag not in ("query", "time", "float", "index", "absolute")
+        if flag not in ("query", "time", "float", "index", "absolute", "attribute")
     ]
     both = sorted(asked) == ["inTangentType", "outTangentType"]
     if len(asked) != 1 and not both:
@@ -450,7 +616,7 @@ def key_tangent_query(
     # Maya gives the in and the out tangent type of each key in turn
     asked = ["inTangentType", "outTangentType"] if both else asked
     found: list[Any] = []
-    for curve in curves_of(wiring, strings(args)):
+    for curve in curves_named(wiring, args, flags):
         if asked == ["weightedTangents"]:
             found.append(curve.weighted)
             continue
@@ -484,32 +650,49 @@ def _tangent_answer(curve: Curve, index: int, flag: str) -> Any:
     return math.sqrt(frames * frames + value * value) / 3.0
 
 
-def find_keyframe(
-    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> float:
+def stored_time(names: Names) -> float:
+    """The current time, the one the file was saved at."""
+    time = names.one("time1")[0].attr("o")
+    if not time._exact_records():
+        raise NotImplementedError("the current time, which the file does not store")
+    return float(time.value)
+
+
+def find_keyframe(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """The time of the first, last, next or previous key, next and previous
-    from the current time. Curves of no time answer 0."""
-    check_flags("findKeyframe", flags, ("which",))
+    from `time` or the current time. Curves of no time answer 0. With
+    `curve`, the names of the curves instead."""
+    check_flags("findKeyframe", flags, ("which", "time", "curve", "attribute"))
+    curves = curves_named(wiring, args, flags)
+    if flags.get("curve"):
+        if "which" in flags or "time" in flags:
+            raise NotImplementedError(f"findKeyframe -curve with {sorted(flags)}")
+        return [curve.name for curve in curves] or None
     which = flags.get("which")
     if which not in ("first", "last", "next", "previous"):
         raise NotImplementedError(f"findKeyframe -which {which}")
-    curves = curves_of(wiring, strings(args))
-    if len(curves) != 1:
-        raise NotImplementedError("findKeyframe of several curves")
-    curve = curves[0]
-    if not curve.timed or not curve.inputs:
+    if not curves:
+        if which != "last":
+            raise NotImplementedError(f"findKeyframe -which {which} of no curve")
+        # Maya then answers the current time
+        return stored_time(wiring.names)
+    # The keys of every curve named count as one list of times
+    times = set()
+    for curve in curves:
+        if curve.timed:
+            times.update(curve.inputs)
+    inputs = sorted(times)
+    if not inputs:
         return 0.0
     if which == "first":
-        return curve.inputs[0]
+        return inputs[0]
     if which == "last":
-        return curve.inputs[-1]
-    time = wiring.names.one("time1")[0].attr("o")
-    if not time._exact_records():
-        raise NotImplementedError("findKeyframe at a time the file does not store")
-    now = time.value
+        return inputs[-1]
+    span = _range(flags, "time")
+    now = span[0] if span is not None else stored_time(wiring.names)
     # Past the last key or before the first, Maya stops at the end
     if which == "next":
-        later = [value for value in curve.inputs if value > now]
-        return later[0] if later else curve.inputs[-1]
-    earlier = [value for value in curve.inputs if value < now]
-    return earlier[-1] if earlier else curve.inputs[0]
+        later = [value for value in inputs if value > now]
+        return later[0] if later else inputs[-1]
+    earlier = [value for value in inputs if value < now]
+    return earlier[-1] if earlier else inputs[0]

@@ -65,7 +65,7 @@ def test_every_scene_has_answers() -> None:
     scenes = []
     for version in ("maya2022", "maya2025"):
         scenes += sorted(p.with_suffix("") for p in (SAMPLES / version).glob("*.mb"))
-    assert len(scenes) == 56
+    assert len(scenes) == 58
     answered = [
         p.with_name(p.name.replace(".commands.json", "")) for p in COMMAND_FILES
     ]
@@ -140,8 +140,10 @@ def _of_set(scene: py_maya_scene.Scene, call: dict[str, Any]) -> bool:
 
 
 # Numbers Maya computes from several others, which may differ from ours in
-# their last bits: matrices, places in the world, and what moving a node sets
+# their last bits: matrices, places in the world and what moving a node sets
 COMPUTED = re.compile(r"atrix\b|atrix\[")
+# The plugs a constraint drives, computed too in a scene that has some
+DRIVEN = re.compile(r"\.(translate|rotate|scale)[XYZ]?\"")
 MOVING = (
     "move",
     "rotate",
@@ -191,8 +193,21 @@ def _tolerance(call: dict[str, Any]) -> float:
     return 1e-9
 
 
+def _constrained(scene: py_maya_scene.Scene) -> bool:
+    return bool(scene.cmds.ls(type="constraint"))
+
+
+def _given(call: dict[str, Any], constrained: bool) -> float:
+    """The tolerance for what a constraint gives a node of a scene with
+    constraints."""
+    if constrained and call["command"] == "getAttr":
+        if DRIVEN.search(json.dumps(call["args"])):
+            return 1e-9
+    return 0.0
+
+
 def _computed(call: dict[str, Any]) -> bool:
-    if call["command"] in ("xform", "joint") + SINGLE:
+    if call["command"] in ("xform", "joint", "objectCenter") + SINGLE:
         return True
     if call["flags"].get("eval") or call["flags"].get("time") is not None:
         # Values of curves between keys
@@ -265,6 +280,7 @@ def _replay_calls(
     different: list[str],
 ) -> None:
     listed: set[str] = set()
+    constrained = _constrained(scene)
     for call in calls:
         if (
             call["command"] == "ls"
@@ -297,7 +313,9 @@ def _replay_calls(
         kind, got = _answer(scene, call)
         if kind == "todo":
             counts["todo"] += 1
-        elif _agrees(call, kind, got, folder, _of_set(scene, call)):
+        elif _agrees(
+            call, kind, got, folder, _of_set(scene, call), _given(call, constrained)
+        ):
             counts["same"] += 1
         else:
             different.append(f"{text[:300]} gave {kind} {json.dumps(got)[:300]}")
@@ -474,8 +492,26 @@ EDIT_FILES = sorted(SAMPLES.glob("*/*.edits.json"))
 # a node under a moved parent by changing its values, and makes instances.
 # `setKeyframe -insert` fixes the tangents around the new key its own way, and
 # so does a weight given to one tangent of a locked key for the other one
+# Cases Maya 2022 answers from its session, where it keeps the tangent of
+# a key that becomes the first after `cutKey` until it reads the file again
+SESSION_2022 = {
+    "curves": ["cut with ranges as text", "cut the keys of the selection"],
+}
 REFUSED = {
-    "curves": ["set a weight", "insert a key on a stepped curve"],
+    "curves": [
+        "set a weight",
+        "insert a key on a stepped curve",
+        "cut a curve by option",
+        "cut a range by option curve",
+        "scale keys in time about a pivot",
+        "delete what drives a plug, a shared node",
+        "delete what drives a plug, a node of its own",
+        "delete what drives a plug, a node with inputs",
+        "delete what drives a plug, a keyed node",
+        "scale keys from a time on",
+        "ask for a lone driven key past 0",
+        "key a plug driven through its compound",
+    ],
     "layers": [],
     "rig": [
         "scaleConstraint staged then turned 1",
@@ -504,8 +540,13 @@ REFUSED = {
         "remove the only parent of a shape",
         "remove an instance made of a transform",
         "reorder next to an instance",
+        "scale a node in the world",
+        "scale the points of a curve in the world",
+        "smooth a curve for display",
     ],
     "instances": [],
+    "refedits": ["remove a connection edit", "remove the lock edits of a node"],
+    "underworld": ["walk from a curve on a surface"],
     "names": [
         "connect a name of two",
         "create an unknown type",
@@ -517,6 +558,15 @@ REFUSED = {
         "parent keeping the place under a moved group",
         "parent an instance",
         "move a driven node",
+        "turn relative names on",
+        "turn relative names on in a namespace",
+        "name the colour spaces",
+        "name a colour space Maya lacks",
+        "make a sound",
+        "make sounds with no file",
+        "change a sound",
+        "evaluate in parallel",
+        "evaluate in a mode Maya lacks",
     ],
     "queries": [
         "keyed",
@@ -534,18 +584,7 @@ REFUSED = {
         "parent to the world keeping the place",
         "expression on a missing object",
         "list every settable attribute",
-        "list all sets",
-        "add a proxy attribute",
-        "add a proxy attribute not keyable",
-        "add a proxy attribute with a short name",
-        "add a proxy of an enum",
         "add a proxy of a compound",
-        "add a proxy of a built-in attribute",
-        "add a proxy of a connected attribute",
-        "add a proxy of a missing attribute",
-        "add a proxy of a proxy",
-        "set a proxy attribute",
-        "set the attribute a proxy mirrors",
     ],
     "transforms": [
         "parent a joint keeping the place",
@@ -556,9 +595,7 @@ REFUSED = {
         "rotate a child relative in world space",
         "scale a child in world space",
         "scale relative in world space about a pivot",
-        "scale a child relative in world space about a pivot",
         "scale relative in world space",
-        "constrain a node with an offset parent matrix",
     ],
     "units": [
         "animated",
@@ -631,6 +668,7 @@ def _differing(
             members = members or any(
                 _is_set(scene, name) for name in call["args"] if isinstance(name, str)
             )
+    constrained = _constrained(scene)
     for call in calls:
         kind, got = _answer(scene, call)
         if kind == "todo":
@@ -639,7 +677,8 @@ def _differing(
             call, got = _read_again(call, got)
         selected = members and call["flags"].get("selection")
         unordered = _of_set(scene, call) or bool(selected)
-        if not _agrees(call, kind, got, folder, unordered, close):
+        near = max(close, _given(call, constrained))
+        if not _agrees(call, kind, got, folder, unordered, near):
             text = json.dumps(call)[:300]
             different.append(f"{stage}: {text} gave {kind} {json.dumps(got)[:300]}")
     return different
@@ -669,13 +708,22 @@ SELECTING = ("listRelatives", "listConnections", "listAttr", "lockNode", "filter
 
 def _of_session(call: dict[str, Any]) -> bool:
     """Whether a query reads the selection, the undo queue, the locked
-    names or the namespaces no node is in and the current one, which Maya
-    does not save."""
+    names, the tangents of new keys, what is hilited, the preferences of
+    its windows or the namespaces no node is in and the current one, which
+    Maya does not save."""
     if call["command"] == "ls" and (
         call["flags"].get("selection") or call["flags"].get("orderedSelection")
     ):
         return True
     if call["command"] == "undoInfo":
+        return True
+    if call["command"] == "keyTangent" and call["flags"].get("global"):
+        return True
+    if call["command"] in ("help", "displayPref", "displaySmoothness"):
+        return True
+    if call["command"] in ("evaluationManager", "cycleCheck"):
+        return True
+    if call["command"] == "ls" and call["flags"].get("hilite"):
         return True
     if call["command"] == "lockNode" and call["flags"].get("lockName"):
         return True
@@ -698,7 +746,12 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
     os.environ["PY_MAYA_SAMPLES"] = folder
     try:
         with tempfile.TemporaryDirectory() as temp:
+            skipped: list[str] = []
+            if path.parent.name == "maya2022":
+                skipped = SESSION_2022.get(path.name.replace(".edits.json", ""), [])
             for number, case in enumerate(json.loads(path.read_text(encoding="ascii"))):
+                if case["name"] in skipped:
+                    continue
                 case = case["formats"][extension] if "formats" in case else case
                 scene = py_maya_scene.parse(source)
                 calls = case["edits"] + case["queries"]

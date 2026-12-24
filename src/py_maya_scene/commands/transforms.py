@@ -9,7 +9,7 @@ centimetres, as Maya gives them.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, List, Sequence
+from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
 
 from ..binary import scene_chunks as sc
 from ..dag_paths import parent_path
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .connections import Wiring
 
 Matrix = List[float]
+Quaternion = Tuple[float, float, float, float]
 
 IDENTITY: Matrix = [float(row == column) for row in range(4) for column in range(4)]
 # `rotateOrder` > the axes in the order a rotation applies them
@@ -195,6 +196,18 @@ def decompose(matrix: Sequence[float]) -> tuple[list[float], list[float], Matrix
     turn = list(IDENTITY)
     turn[0:3], turn[4:7], turn[8:11] = first, second, third
     return [sx, sy, sz], [along / sy, xz / sz, yz / sz], turn
+
+
+def quaternion_product(first: Quaternion, then: Quaternion) -> Quaternion:
+    """One rotation then another as quaternions, x y z w, signs kept."""
+    ax, ay, az, aw = then
+    bx, by, bz, bw = first
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
 
 
 def quaternion_matrix(quaternion: Sequence[float]) -> Matrix:
@@ -499,6 +512,13 @@ def _composed(before: list[float], after: list[float], order: int) -> list[float
     within a half turn of it."""
     near = [a + b for a, b in zip(before, after)]
     turn = multiply(rotation(before, order), rotation(after, order))
+    return nearest_angles(turn, near, order)
+
+
+def nearest_angles(turn: Matrix, near: Sequence[float], order: int) -> list[float]:
+    """The angles of a rotation, of the two sets that give it the one
+    nearer the angles `near`, each angle moved by whole turns to within a
+    half turn of them."""
     first, other = _angle_sets(turn, order)
 
     def moved(angles: list[float]) -> list[float]:
@@ -545,7 +565,7 @@ def split(matrix: Sequence[float], order: int) -> dict[str, list[float]]:
     scale, shear, turn = decompose(matrix)
     return {
         "translate": list(matrix[12:15]),
-        "rotate": euler(turn, order),
+        "rotate": maya_angles(turn, order),
         "scale": scale,
         "shear": shear,
     }
@@ -664,11 +684,12 @@ def xform(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     if wiring.driver(node, "ro", "rotateOrder") is not None:
         free = False
     # Maya leaves a rotate order that is locked or connected
-    if "rotateOrder" in flags and free:
-        order = ORDER_NAMES.index(str(flags["rotateOrder"]))
+    order = ORDER_NAMES.index(str(flags.get("rotateOrder", "xyz")))
+    # The order it has already changes nothing, angles past a turn stay
+    if "rotateOrder" in flags and free and order != placed.order:
         # The node keeps its orientation, with `preserve` or not
         turn = rotation(placed.values["rotate"], placed.order)
-        write(wiring, node, {"rotate": euler(turn, order)})
+        write(wiring, node, {"rotate": maya_angles(turn, order)})
         set_attr(wiring, (f"{names.name(node)}.rotateOrder", order), {})
         placed = Placement(wiring, node)
     above = _above(wiring, placed, path) if world else list(IDENTITY)
@@ -696,13 +717,16 @@ def xform(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
             write(wiring, node, {"translate": point(given, inverse(above))})
     if "rotation" in flags:
         given = [float(number) * angle for number in flags["rotation"]]
-        turn = rotation(given, placed.order)
+        angles = given
         if relative:
-            # As a relative `rotate`, the angles in the node's rotate order
-            turn = multiply(rotation(placed.values["rotate"], placed.order), turn)
+            # As a relative `rotate`, the angles in the node's rotate order,
+            # and of those that give the rotation the ones nearest the sum
+            angles = _composed(list(placed.values["rotate"]), given, placed.order)
         elif world:
+            turn = rotation(given, placed.order)
             turn = multiply(turn, inverse(_turning(placed, above)))
-        write(wiring, node, {"rotate": euler(turn, placed.order)})
+            angles = maya_angles(turn, placed.order)
+        write(wiring, node, {"rotate": angles})
     if "scale" in flags:
         if world:
             raise NotImplementedError("xform edit of the scale in world space")
@@ -880,6 +904,8 @@ def _moved(wiring: Wiring, words: list[str]) -> list[tuple[Node, str]]:
     for no node."""
     found = []
     for word in words:
+        if "." in word and wiring.names.pick(word.partition(".")[0]):
+            raise NotImplementedError(f"{word}, points to move")
         for named in wiring.names.pick(word):
             if named not in found:
                 found.append(named)
@@ -1030,7 +1056,9 @@ def turn_or_scale(
         raise NotImplementedError(f"{command} of some axes with {sorted(flags)}")
     if not axes and len(numbers) != 3:
         raise NotImplementedError(f"{command} with {len(numbers)} numbers")
-    if world and (relative or command == "scale"):
+    even = command == "scale" and relative and len(set(numbers)) == 1
+    if world and (relative or command == "scale") and not even:
+        # Maya leaves a node as it is when the factors differ
         raise NotImplementedError(f"{command} in world space with {sorted(flags)}")
     factor = wiring.names.scene.units.size("angle") if command == "rotate" else 1.0
     length = wiring.names.scene.units.size("linear")
@@ -1075,7 +1103,13 @@ def turn_or_scale(
                 write(wiring, node, {"rotate": given})
                 _put_back(wiring, kept)
                 continue
-            write(wiring, node, {"rotate": euler(turn, placed.order)})
+            if relative:
+                # Of the angles that give the rotation, those nearest the sum
+                near = [a + b for a, b in zip(placed.values["rotate"], given)]
+                angles = nearest_angles(turn, near, placed.order)
+            else:
+                angles = maya_angles(turn, placed.order)
+            write(wiring, node, {"rotate": angles})
         if pinned is not None:
             _pin(wiring, node, command, *pinned)
         _put_back(wiring, kept)

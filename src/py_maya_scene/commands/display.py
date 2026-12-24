@@ -18,7 +18,7 @@ from .flags import check_flags, strings
 from .geometry import center
 from .node_edits import create_node
 from .node_edits import parent as reparent
-from .nodes import is_a, is_startup
+from .nodes import _intermediate, is_a, is_startup
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -127,6 +127,53 @@ def _show(wiring: Wiring, nodes: list[Node], shown: bool) -> None:
             free.append(node)
     for node in free:
         node.attr("visibility").value = shown
+
+
+def _meshes_under(node: Node) -> list[Node]:
+    """The meshes at or under a node that Maya smooths for display, the
+    intermediate ones left out."""
+    if not node._is_shape:
+        found = []
+        for child in node.children:
+            found += _meshes_under(child)
+        return found
+    if node.type in ("nurbsCurve", "nurbsSurface"):
+        raise NotImplementedError(f"displaySmoothness of the {node.type} {node.name}")
+    if node.type != "mesh" or _intermediate(node):
+        return []
+    return [node]
+
+
+def display_smoothness(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+    levels: dict[Node, int],
+) -> Any:
+    """`polygonObject` 1 to 3 shows meshes rough to fine, through their
+    `displaySmoothMesh`. The other flags are for surfaces. `levels` keeps
+    the level each mesh was given, which Maya answers a query with."""
+    surfaces = ("divisionsU", "divisionsV", "pointsWire", "pointsShaded")
+    check_flags("displaySmoothness", flags, ("query", "polygonObject", *surfaces))
+    meshes: list[Node] = []
+    for word in strings(args):
+        for node, _ in names.pick(word):
+            meshes += _meshes_under(node)
+    if flags.get("query"):
+        if not flags.get("polygonObject") or len(flags) != 2:
+            raise NotImplementedError(f"displaySmoothness query of {sorted(flags)}")
+        # Maya answers 0 for a mesh given no level since the file opened,
+        # whatever the file holds
+        return [levels.get(mesh, 0) for mesh in meshes]
+    if flags.get("polygonObject") is None:
+        return None
+    level = max(0, min(3, int(flags["polygonObject"])))
+    for mesh in meshes:
+        plug = f"{names.name(mesh)}.displaySmoothMesh"
+        set_attr(wiring(), (plug, max(level - 1, 0)), {})
+        levels[mesh] = level
+    return None
 
 
 def reorder(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> None:

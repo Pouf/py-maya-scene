@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from .edits import _free_name
 from .flags import check_flags, strings
+from .names import in_namespace
 from .scenes import namespaces
 
 if TYPE_CHECKING:
@@ -27,6 +28,8 @@ _FLAGS = (
     "deleteNamespaceContent",
     "moveNamespace",
     "force",
+    "query",
+    "relativeNames",
 )
 
 
@@ -64,6 +67,21 @@ def _rename_into(scene: Scene, nodes: list[Node], old: str, new: str) -> None:
         node.rename(name, shapes=False)
 
 
+def _add(names: Names, full: str) -> None:
+    """A nested name makes each namespace on the way."""
+    parts = full.split(":")
+    for count in range(1, len(parts) + 1):
+        names.empty_namespaces.add(":".join(parts[:count]))
+
+
+def make_for(names: Names, name: str) -> None:
+    """Make the namespace a new name is in, for the commands that make
+    one the scene lacks."""
+    space = in_namespace(names, name).rpartition(":")[0].lstrip(":")
+    if space:
+        _add(names, space)
+
+
 def namespace(
     scene: Scene,
     names: Names,
@@ -75,6 +93,15 @@ def namespace(
     check_flags("namespace", flags, _FLAGS)
     if strings(args):
         raise NotImplementedError("namespace of a name with no flag")
+    if "relativeNames" in flags:
+        # Names stay absolute, relative ones change what every command gives
+        if flags.get("query"):
+            return False
+        if flags["relativeNames"]:
+            raise NotImplementedError("namespace -relativeNames")
+        return None
+    if flags.get("query"):
+        raise NotImplementedError(f"namespace query of {sorted(flags)}")
     known = namespaces(names)
     if flags.get("addNamespace") is not None:
         parent = names.namespace
@@ -92,10 +119,7 @@ def namespace(
             raise RuntimeError(
                 f"A namespace of the given name '{name}' already exists."
             )
-        # A nested name makes each namespace on the way
-        parts = full.split(":")
-        for count in range(1, len(parts) + 1):
-            names.empty_namespaces.add(":".join(parts[:count]))
+        _add(names, full)
         return full
     if flags.get("setNamespace") is not None:
         given = str(flags["setNamespace"])

@@ -1272,6 +1272,7 @@ class MaNode(NodeRecord):
                     2 if behaviour is None else int(behaviour),
                     arguments.text("-nn"),
                     tuple(arguments.values.get("-ct", ())),
+                    arguments.state("-uap", False),
                 )
             )
         return found

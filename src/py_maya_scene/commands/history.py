@@ -25,6 +25,9 @@ _FLAGS = (
     "allConnections",
     "leaf",
     "interestLevel",
+    # These two change nothing in the histories measured
+    "historyAttr",
+    "fastIteration",
 )
 
 

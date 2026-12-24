@@ -7,16 +7,19 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.type_details import creation
+from .attributes import get_attr
 from .connections import instanced
 from .connections import sets as set_members
-from .edits import _new_name, _unwire, connect_attr
+from .edits import _new_name, _unwire, connect_attr, set_attr
 from .flags import check_flags, strings
+from .history import _start
 from .node_edits import create_node
 from .nodes import _intermediate, is_a, makes_member
 
 if TYPE_CHECKING:
     from ..models.node import Node
     from .connections import Wiring
+    from .names import Names
 
 # Makes a node as `createNode` does, from its arguments and flags
 Create = Callable[[Tuple[Any, ...], Dict[str, Any]], Optional["Node"]]
@@ -245,29 +248,161 @@ def sets(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     return _make(wiring, words, flags)
 
 
-def list_sets(
-    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> list[str] | None:
-    check_flags("listSets", flags, ("object", "type", "allSets"))
-    if flags.get("allSets") or "object" not in flags:
-        # Maya also lists the sets of its session that files do not name
-        raise NotImplementedError("listSets with no object")
-    kind = flags.get("type")
-    if kind not in (None, 1):
-        raise NotImplementedError(f"listSets of type {kind}")
-    names = wiring.names
-    node, _ = names.one(str(flags["object"]))
+# The sets of Maya's session that `ls` hides, by the default set made
+# right before them
+_HIDDEN_SETS = {
+    "defaultObjectSet": (
+        "defaultLastHiddenSet",
+        "defaultHideFaceDataSet",
+        "defaultCreaseDataSet",
+    ),
+    "initialParticleSE": ("internal_standInSE", "internal_soloSE"),
+}
+
+
+def _all_sets(names: Names) -> list[str]:
+    """Every set, the last made first, with the sets of Maya's session
+    that `ls` hides. Maya gives them all whatever `type` asks."""
     found = []
-    for _, source, destination in wiring.entries(node):
-        if source.node is not node or not makes_member(source, destination):
+    for node in reversed(names.nodes):
+        if not is_a(node, "objectSet"):
             continue
+        if node.type not in ("objectSet", "shadingEngine"):
+            raise NotImplementedError(f"listSets with the {node.type} {node.name}")
+        found += [*_HIDDEN_SETS.get(node.name, ()), names.name(node)]
+    return found
+
+
+def list_sets(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+) -> list[str] | None:
+    """`wiring` is read for the sets of an object only."""
+    check_flags("listSets", flags, ("object", "type", "allSets", "extendToShape"))
+    if flags.get("allSets"):
+        return _all_sets(names)
+    if "object" not in flags:
+        raise NotImplementedError(f"listSets with {sorted(flags)}")
+    kind = flags.get("type")
+    if kind not in (None, 1, 2):
+        raise NotImplementedError(f"listSets of type {kind}")
+    word = str(flags["object"])
+    try:
+        node, path = names.one(word)
+    except TypeError:
+        raise TypeError(f"Invalid object name: {word}") from None
+    except ValueError as error:
+        # Maya raises a type error for a name that finds no one node
+        raise TypeError(str(error)) from None
+    if "->" in path:
+        # A node under a shape is in the sets of that shape
+        node, _ = names.one(path.partition("->")[0])
+    found = _sets_of(wiring(), node, kind)
+    if flags.get("extendToShape"):
+        if not node.is_transform:
+            raise NotImplementedError(f"listSets -extendToShape of {node.name}")
+        # Then the sets of its shape, of the node again when it has none
+        found += _sets_of(wiring(), _start(node, True), kind)
+    return found or None
+
+
+def _sets_of(wiring: Wiring, node: Node, kind: Any) -> list[str]:
+    """The sets a node is in, of every kind, the shading groups with 1, the
+    sets of deformers with 2. Those the whole node is in come first, then
+    those its components are in, by object group."""
+    names = wiring.names
+    found: list[str] = []
+    members = []
+    for position, source, destination in wiring.entries(node):
+        if source.node is node and makes_member(source, destination):
+            group = source.attribute.rpartition(".og[")[2].rstrip("]")
+            order = int(group) + 1 if group.isdigit() else 0
+            members.append((order, position, destination))
+    for _, _, destination in sorted(members, key=lambda member: member[:2]):
         holder = destination.node
         if kind == 1 and not is_a(holder, "shadingEngine"):
+            continue
+        if kind == 2:
+            # The sets of deformers, which a set no deformer uses is not
+            if wiring.driver(holder, "ub", "usedBy") is not None or any(
+                d.node is holder and d.attribute.startswith("ub[")
+                for _, _, d in wiring.entries(holder)
+            ):
+                raise NotImplementedError(
+                    f"listSets with the deformer set {holder.name}"
+                )
             continue
         name = names.name(holder)
         if name not in found:
             found.append(name)
-    return found or None
+    return found
+
+
+# The attribute of a light each flag of the light commands sets
+_LIGHT_FLAGS = {
+    "intensity": "intensity",
+    "rgb": "color",
+    "ambientShade": "ambientShade",
+    "coneAngle": "coneAngle",
+}
+
+
+def _light_flags(command: str, flags: dict[str, Any]) -> list[str]:
+    """The flags of a light command that name a value, checked."""
+    check_flags(command, flags, ("name", "query", "edit", *_LIGHT_FLAGS))
+    return [flag for flag in _LIGHT_FLAGS if flags.get(flag) is not None]
+
+
+def make_light(
+    command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> tuple[Node, Node]:
+    """`directionalLight` and the like, named after their node type, make
+    a light as `shadingNode -asLight` does. Returns its shape and its
+    transform, which takes the name given."""
+    given = _light_flags(command, flags)
+    if strings(args):
+        raise NotImplementedError(f"{command} of {strings(args)}")
+    holder, shape = shading_node(wiring, (command,), {"asLight": True})
+    _set_light(wiring, shape, given, flags)
+    return shape, holder
+
+
+def light_values(
+    command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> Any:
+    """A light command with `query` or `edit`, which reads or sets the
+    values of a light. An edit answers an empty string."""
+    given = _light_flags(command, flags)
+    names = wiring.names
+    (word,) = strings(args)
+    node, _ = names.one(word)
+    shape = node
+    if node.type != command:
+        shapes = [child for child in node.children if child.type == command]
+        if len(shapes) != 1:
+            raise NotImplementedError(f"{command} of {word}")
+        shape = shapes[0]
+    if flags.get("edit"):
+        _set_light(wiring, shape, given, flags)
+        return ""
+    if len(given) != 1:
+        raise NotImplementedError(f"{command} query of {sorted(flags)}")
+    value = get_attr(wiring, (f"{names.name(shape)}.{_LIGHT_FLAGS[given[0]]}",), {})
+    return list(value[0]) if given[0] == "rgb" else value
+
+
+def _set_light(
+    wiring: Wiring, shape: Node, given: list[str], flags: dict[str, Any]
+) -> None:
+    name = wiring.names.name(shape)
+    for flag in given:
+        plug = f"{name}.{_LIGHT_FLAGS[flag]}"
+        if flag == "rgb":
+            set_attr(wiring, (plug, *flags[flag]), {})
+        else:
+            set_attr(wiring, (plug, flags[flag]), {})
 
 
 def shading_node(

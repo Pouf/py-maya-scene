@@ -774,7 +774,18 @@ Measured by renaming nodes in Maya and saving:
   and a plug with no such attribute fails with "The transform 'shown' has
   no 'nope' attribute.". A proxy of a compound gets children named after
   it and the child, which Maya then fails to read back from its own `.ma`
-  ("Cannot set as proxy attribute multi attribute"). Not handled yet.
+  ("Cannot set as proxy attribute multi attribute"). `getAttr -settable`
+  follows the plug named too, false when that plug is connected. Maya
+  2022 answers `getAttr -keyable` from the proxy's own flag. Given
+  several nodes, only those that take the attribute get the proxy and its
+  connection.
+- A proxy and the plug it stands for share one lock, which Maya writes on
+  that plug. Locking either locks both, and `setAttr`, `setKeyframe`,
+  `deleteAttr` and `listAttr -locked` take the proxy for locked. From
+  Maya 2023 on they also share whether they are keyable and in the
+  channel box, Maya 2022 keeps those for each.
+- Maya keeps whether an attribute a node was given is keyable in its
+  `addAttr`. `setAttr -keyable` off takes the `-k true` out of it.
 - When a transform is renamed or duplicated, Maya renames its shapes in
   turn, and a shape whose new name a child of the transform already has
   takes the next free number: `ctlShape5`, `ctlShape9` and `ctlOther`
@@ -973,6 +984,9 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   its whole path under the shape (`a|planeShape->|curve1`).
 - `listRelatives` gives bare names unless `-path` or `-fullPath` is set, even
   when several nodes share them.
+- `ls` orders names with their digits read as numbers, `above2` before
+  `above10`, and `driven0_parentConstraint1` between `driven0` and
+  `driven1`.
 - `ls` with a name, a pattern or a type lists by name, the newest first among
   the nodes of one name. A pattern of several levels (`*|*Shape`) sorts by
   the names of each level, and several types come type after type. A
@@ -1514,7 +1528,8 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   slow, spline, or stepnext.", the out-tangent message also lists step.
 - `keyframe -query` of a compound plug gives the keys of its children.
   With several curves Maya 2025 lists them in the order of the
-  attributes, Maya 2022 in the order they were connected.
+  attributes, Maya 2022 in the order they were connected, the children
+  of one compound together where the first of them was connected.
 - A component is named by the transform of its shape when the transform
   has no other child but intermediate shapes, `block.f[0:2]`, and by the
   shape otherwise, `blockShape.f[0:2]`, in `sets -query` and in the
@@ -1533,14 +1548,67 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
 - `setKeyframe` with no `-value` keys the value the plug has now, at
   the current time, whatever the time of the key. With `-insert` it
   keys the value of the curve at that time.
-- A constraint made with `-maintainOffset` on a node with an offset
-  parent matrix takes its rotation offset from the rotation of that
-  matrix then the rotation of the parent, each taken apart, which is not
-  the rotation of their product under a sheared or unevenly scaled
-  parent.
+- An orient or parent constraint turns a target into the space of the
+  driven node by the rotation of one matrix, the target's parent matrix
+  times the inverse parent matrix of the driven node, scale and shear
+  taken out. Under a sheared or unevenly scaled parent that is not the
+  rotations of the two matrices in turn. The orient `offset` and the
+  parent `targetOffsetRotate` turn in the rotate order of the driven
+  node. Positions average as the weighted sum times one over the total
+  weight.
+- Each target of an orient or parent constraint gives a quaternion, the
+  one of its own angles, then of its joint orient, then of the angles
+  Maya gives the matrix above it, with a parent constraint's
+  `targetOffsetRotate` first. Its sign follows the angles, a whole turn
+  more on an axis gives the opposite quaternion, so a target at 400
+  degrees pulls another way than one at 40. `interpType` tells how the
+  targets with a weight blend. Average, the default, sums the
+  quaternions by weight and normalizes. Shortest and longest start from
+  the first target and go to each next one by its share of the total
+  weight, the short or the long way round. No flip takes of those two
+  the one nearer the rotation in `lastTargetRotate`, read in xyz order,
+  and cache the way `interpCache` names. With one target no flip and
+  cache are average.
+- Of the angles that give that rotation, a constraint with one weighted
+  target in the rotate order of the driven node outputs those nearest
+  the target's own, each within a half turn of them, so a target at 400
+  degrees gives 400. An orient constraint does so only when its rotation
+  is connected whole, the compound or the three angles. Otherwise the
+  output is the set whose angles add up to less. An orient constraint
+  composes its `offset` with that, or adds it angle by angle with
+  `useOldOffsetCalculation`, and keeps the rotation before the offset in
+  `lastTargetRotate`. `-maintainOffset` stores the node's rotation
+  composed with the targets' rotation undone, in that rotate order.
+  Measured on 472 random constraints in Maya 2022 and 2025. A no flip
+  blend depends on what the constraint gave last, which Maya keeps in
+  the file, so Maya itself may answer otherwise once it opens the file
+  again, 7 of 40 such constraints did.
+- A constraint command given a node that has a constraint of its type,
+  or that constraint, adds its targets to it, each with a weight
+  attribute named after the target and its index, and takes the rest
+  values again.
+- An edit that turns a node stores, of the angles that give the
+  rotation, the set that adds up to less in absolute value: `xform
+  -matrix`, `xform -rotation -worldSpace`, `rotate -worldSpace`, `parent`
+  keeping the place, `xform -rotateOrder` to another order. A relative
+  `rotate` or `xform -rotation -relative` stores the set nearest the old
+  angles plus the given ones. `xform -rotation` stores the angles given,
+  and `xform -rotateOrder` to the order the node has changes nothing.
+  Measured on 160 random nodes.
 - `listConnections` of a name with a `|`, a `:` or a first digit in its
   attribute raises `TypeError` too. `joint` puts the new joint under
-  the node selected, a joint or not.
+  the transform of the DAG node selected, a joint or not, and connects
+  the scale of a parent joint only. A set or another node selected
+  changes nothing, two DAG nodes raise `RuntimeError` "Only one
+  transform or joint can be selected for creation".
+- `keyframe`, `keyTangent` and `findKeyframe` of a node or a compound
+  several curves drive take the curves in the order of the attributes
+  in Maya 2025, added attributes last, and in the order they were
+  connected in Maya 2022, also once the file is read again. Maya 2022
+  keeps the children of a compound together, `translateY` keyed after
+  `visibility` comes right after a `translateX` keyed before it, and
+  `listConnections` lists the node's connections that way too.
+  `findKeyframe` reads the keys of all of them as one list of times.
 - `keyframe -query` leaves out the curve of a locked plug, by plug and
   by node, and counts none of its keys. `cutKey` leaves it too.
   `keyTangent -query`, `findKeyframe` and `getAttr -time` still read
@@ -1556,6 +1624,81 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
 - `xform -rotateOrder` leaves a rotate order that is locked or
   connected, and the rotation with it. `aliasAttr` names a multi with
   an element per instance with its index, `worldMatrix[0]`.
+- `listSets -allSets` lists every set, the last made first, whatever
+  `-type` asks, with five sets of the session that `ls` hides,
+  `defaultLastHiddenSet`, `defaultHideFaceDataSet` and
+  `defaultCreaseDataSet` before `defaultObjectSet`, `internal_standInSE`
+  and `internal_soloSE` before `initialParticleSE`. `-type 2` keeps the
+  sets of deformers. With no object and no flag Maya answers by format.
+  `listSets -object` lists the sets the whole node is in, then those its
+  components are in by object group. `-extendToShape` adds the sets of
+  the node's shape, of the node again when it has none.
+- `namespace -relativeNames` is off by default. On, names lose the
+  current namespace and those of the root take a leading colon,
+  `:grpA` and `target` in `ns`.
+- `scale -relative -worldSpace` by one factor for the three axes scales
+  as in object space. With factors that differ Maya leaves the node as
+  it is. On components it scales the points about the node's scale
+  pivot. `xform -centerPivotsOnComponents` centers the pivots on the box
+  of the points of the shapes, the control points of a curve.
+  `polyEvaluate -accurateEvaluation -boundingBox` takes each point to
+  the world, rounds it to a 32 bit float, and boxes those, of several
+  meshes together. Areas are the same with it.
+- `referenceEdit -removeEdits` drops edits only with `-successfulEdits`,
+  which while a reference is not loaded are all of them, `-failedEdits`
+  alone drops none. It takes a reference node for all its edits, a node
+  for those that name it, its children left out, or a plug, by a full
+  path or the end of one, and `-editCommand` keeps to one kind, where
+  `setAttr` leaves the locks. A connection edit goes with what its
+  placeholder held. A name that matches nothing raises nothing, a wrong
+  `-onReferenceNode` raises `RuntimeError`.
+- `directionalLight`, `ambientLight`, `pointLight` and `spotLight` make a
+  light as `shadingNode -asLight` does, name the transform and let the
+  shape follow, answer the shape and select the transform, never under
+  what is selected. An edit answers an empty string.
+- `scaleKey -newStartTime -newEndTime` takes the keys of the `-time` range
+  to the new one, `-valueScale` scales values about `-valuePivot`,
+  `-timeScale -1` mirrors keys about `-timePivot`. Another time scale
+  lands keys a tick aside of where the numbers say. It answers how many
+  curves changed. A `-time` range of one time sends its keys to the new
+  start. When no key moves, only the keys scaled and their neighbours get
+  their tangents worked out again.
+- `delete -channels` deletes the curves of a node, those the key commands
+  mean by its name, and `-staticChannels` those of them whose keys all
+  hold one value. `-timeAnimationCurves` off keeps the curves of time,
+  `-unitlessAnimationCurves` off the driven keys. `-constraints` deletes
+  the constraints that drive a node. The plugs keep the values they had
+  then. With no node and nothing selected they delete nothing.
+- `delete -inputConnectionsAndNodes` breaks the connection into a plug.
+  The node that drove it goes too when it is outside the DAG and drives
+  nothing else, and only that node, what drives it stays. A conversion
+  node on the way goes with the connection. A transform named alone is
+  left as it is.
+- `pickWalk` goes round the children of a parent, and the nodes of the
+  world with Maya's cameras first, `right` by default. A node with no
+  parent or no child stays. An instance walks from the path it is named
+  by. Given no node with nothing selected, it selects the first node of
+  the world that Maya did not make, whatever the direction, and answers
+  nothing in a scene with none. `select -all` takes the nodes outside
+  the DAG
+  that Maya does not make itself, then those of the world.
+- `listHistory -historyAttr` and `-fastIteration` list what the command
+  lists without them, `-groupLevels` may leave a node out.
+  `objectCenter` is the center of the world bounding box. The evaluation
+  manager is off in a batch session, and `cycleCheck -evaluation` too.
+- `displaySmoothness -polygonObject` 1 to 3 sets `displaySmoothMesh` of
+  the meshes at or under the nodes to 0, 1 or 2, hidden ones too,
+  intermediate ones never. 0 does as 1 and more than 3 as 3. Its query
+  answers the level given in the session, 0 for a mesh given none,
+  whatever the file holds.
+- `colorManagementPrefs` reads and writes `defaultColorMgtGlobals`,
+  `renderingSpaceName` its `workingSpaceName` and `cmConfigFileEnabled`
+  its `configFileEnabled`. An empty `configFilePath` changes nothing, a
+  space or a view Maya's configuration lacks raises `RuntimeError`.
+- `hilite` marks nodes, which leave the selection, `ls -hilite` lists
+  them in the order they were marked. A batch session starts with `help
+  -popupMode` on and `displayPref -materialLoadingMode` `immediate`, and
+  leaves out a mode it does not know.
 - `setAttr` on a plug a constraint drives raises nothing and gives the
   value until the constraint computes again. `delete` of a node that
   animation layers drive deletes the blend nodes and their curves
@@ -1709,8 +1852,68 @@ last bit when it gets Maya's tangents.
   answers how many plugs got a key, none for a locked plug.
   `setDrivenKeyframe` makes an `animCurveU*` curve the driver drives, through
   a unit conversion for an angle, its inputs in the driver's scene units.
-- `cutKey -clear` answers 0. A curve left with no key goes, and the plug it
-  drove goes back to the value it holds, its default when it holds none.
+- `cutKey -clear` answers 0, `cutKey` how many curves lost keys, which
+  Maya then keeps in its clipboard. A curve left with no key goes, and the
+  plug it drove goes back to the value it holds, its default when it holds
+  none. A range of keys may be text with a colon, open on a side that
+  names no number, `":4"` or `"6:"`.
+- No key is selected once a file opens. `keyframe -query -selected`
+  answers nothing, 0 with `-keyframeCount`, and `-animation keys` changes
+  nothing. `keyframe` and `cutKey` given no node with nothing selected
+  raise `TypeError` "Error retrieving default arguments", `keyTangent`
+  answers 0. `keyframe -option over` lets a key pass others.
+- `keyTangent` leaves the curves of boolean and enum plugs with
+  `-stepAttributes` off. `keyTangent -global` holds the tangent types
+  new keys take, auto for both and not weighted in a batch session.
+  `setKeyframe`, `setDrivenKeyframe` and `bakeResults` follow it,
+  `setKeyframe -insert` does not. A query of both types answers the in
+  type then the out type.
+- A node named alone to `keyframe`, `cutKey`, `keyTangent`, `scaleKey`,
+  `findKeyframe` or `delete -channels` means the curves of its keyable
+  plugs. A plug that is not keyable, or shown in the channel box only, is
+  left out. Under a transform come the keyable plugs of every shape right
+  below it, intermediate ones too, never those of child transforms.
+  `-attribute` names a plug on the node and on each of those shapes,
+  keyable or not, and a name none of them has is left out with no error.
+  A compound stands for its children. `setKeyframe -attribute` counts a
+  plug only a shape has twice in what it returns. `findKeyframe -which
+  last` of a node with no curve answers the current time.
+- `setKeyframe` steps the keys of boolean and enum plugs.
+  `setDrivenKeyframe` and `bakeResults` give them the tangents of any
+  other plug.
+- Maya passes over a driven key curve that has one key at a driver value
+  above 0 when a key command names no `-float` or `-index` range.
+  `keyframe -query` answers nothing for it and the edits change nothing,
+  by its node, its plug or its own name. One key at 0 or below, or two
+  keys, are found. `delete -channels` deletes the curve all the same.
+- A range of the other kind picks no key of a curve, `-time` on a driven
+  key curve or `-float` on a curve over time, in queries and in edits.
+  Given both, each curve reads its own.
+- `duplicate` and `instance` select the copies of the nodes named that
+  were selected, and leave the selection when none was. A node named
+  with a node above it is copied once, with that node. A shape that was
+  selected is selected again by its path under the transform `instance`
+  makes. `deltaMush` selects the deformer it makes, `blendShape` leaves
+  the selection.
+- `bakeResults` passes over a plug driven through its compound, a
+  `scaleX` whose `scale` is connected, as over a plug nothing drives.
+  `setKeyframe` keys it. `delete -channels` of a curve named itself
+  deletes nothing.
+- The light commands make the namespace of the name they are given when
+  the scene lacks it.
+- `listSets -object` raises `TypeError` for a name no node has ("No
+  object matches name"), a name several nodes have ("More than one
+  object matches name") and a name Maya cannot read ("Invalid object
+  name"). A node under a shape, a curve on a surface or its transform,
+  is in the sets of that shape.
+- A plug name with a character names cannot have, a space or a dash,
+  raises `TypeError` "Object box.bad name is invalid", where a missing
+  attribute raises `ValueError`.
+- After an edit Maya works out again the tangents of the keys changed
+  and of their neighbours, every tangent of the curve after `cutKey` in
+  Maya 2025. A linear tangent with no key on its side then lies flat, 1
+  and 0, where a file read gives 0 and 0.
+- `findKeyframe -time` looks from that time, `-curve` names the curves.
 - `keyTangent` given an angle makes the tangent fixed, and the other one of
   a locked key too, at the same angle. `keyframe -edit` and `keyTangent
   -edit` answer how many curves changed, `setInfinity` an empty string.
@@ -1765,7 +1968,8 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
 
 Measured in Maya 2022 and 2025 on `points`.
 
-- `joint` makes a joint under the selected joint, or the world, at a place
+- `joint` makes a joint under the transform of the node selected, or the
+  world, at a place
   in the world, or in its parent with `-relative`, named `joint1` or
   `name`, its parent's `scale` driving its `inverseScale`, and selects it.
   `-orientation` sets its `jointOrient`.
@@ -1855,7 +2059,8 @@ Measured in Maya 2022 and 2025 on `rig`.
   deepest first, then the base layer, and `-findCurveForPlug` the curve
   under the lowest blend node for the base layer, the second input's for
   another.
-- `bakeResults` keys each plug at every sample of the range with the value
+- `bakeResults` leaves out a plug nothing drives. It keys each other plug
+  at every sample of the range with the value
   Maya gives it then, auto tangents, on a curve named as `setKeyframe`
   names it, which takes the place of the connection that drove the plug,
   and returns how many plugs it baked. `keyframe -timeChange -valueChange`

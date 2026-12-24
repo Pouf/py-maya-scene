@@ -58,6 +58,12 @@ class Commands:
         self._preferences = session.Preferences()
         self._plugins = session.Plugins(scene)
         self._auto_keyframe = session.AutoKeyframe()
+        self._new_tangents = key_edits.NewTangents()
+        self._interface = session.Interface()
+        self._evaluation = session.Evaluation()
+        self._hilited = selection.Hilited()
+        # The level `displaySmoothness` gave each mesh, kept for the session
+        self._smoothness: dict[Node, int] = {}
         self._names: Names | None = None
         self._wiring: connections.Wiring | None = None
         # The count of the scene's wholesale renames the wiring was read at
@@ -106,8 +112,10 @@ class Commands:
         `textures` are the nodes of Maya's default shader and texture lists."""
         flags = long_flags("ls", flags)
         if flags.pop("hilite", False):
-            # Nothing is hilited once a file opens
-            return []
+            found = self._hilited.texts(self._node_names())
+            if found and (args or flags):
+                raise NotImplementedError("ls of what is hilited with more")
+            return found
         # The selection keeps its order
         ordered = flags.pop("orderedSelection", False)
         if flags.pop("selection", False) or ordered:
@@ -178,6 +186,11 @@ class Commands:
             edits.edit_attr(self._scene, names, args, flags)
             return None
         args = self._or_selected(args)
+        if "proxy" in flags:
+            edits.add_proxy(
+                self._scene, names, self._connections(), self._compounds, args, flags
+            )
+            return None
         edits.add_attr(self._scene, names, self._compounds, args, flags)
         return None
 
@@ -368,13 +381,14 @@ class Commands:
         matrix or rotate order, in the world with `worldSpace`. Matrices are
         in centimetres, as Maya gives them."""
         flags = long_flags("xform", flags)
-        if flags.get("centerPivots") and not flags.get("query"):
+        on_points = bool(flags.get("centerPivotsOnComponents"))
+        if (flags.get("centerPivots") or on_points) and not flags.get("query"):
             if len(flags) > 1:
                 raise NotImplementedError("xform centerPivots with other flags")
             (name,) = strings(args)
             node, path = self._node_names().one(name)
             wiring = self._connections()
-            pivots = geometry.centered_pivots(wiring, node, path)
+            pivots = geometry.centered_pivots(wiring, node, path, on_points)
             return transforms.xform(wiring, (name,), pivots)
         if flags.get("query") and flags.get("boundingBox"):
             (name,) = strings(args)
@@ -480,14 +494,16 @@ class Commands:
         Names a curve, a plug a curve drives, or a node one curve drives."""
         flags = long_flags("keyframe", flags)
         args = self._or_selected(args)
-        if flags.get("edit"):
-            return key_edits.keyframe_edit(self._connections(), args, flags)
-        return curves.keyframe_query(self._connections(), args, flags)
+        if flags.get("query"):
+            return curves.keyframe_query(self._connections(), args, flags)
+        return key_edits.keyframe_edit(self._connections(), args, flags)
 
     def keyTangent(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """With `query`, the tangent types, tangents, angles, weights and
         locks of the keys of curves, as Maya gives them for each type."""
         flags = long_flags("keyTangent", flags)
+        if flags.get("global"):
+            return self._new_tangents.run(flags)
         args = self._or_selected(args)
         if not flags.get("query"):
             return key_edits.key_tangent_edit(self._connections(), args, flags)
@@ -500,7 +516,8 @@ class Commands:
         flags = long_flags("setKeyframe", flags)
         names = self._node_names()
         args = self._or_selected(args)
-        return key_edits.set_keyframe(names, self._connections, args, flags)
+        new = self._new_tangents.codes
+        return key_edits.set_keyframe(names, self._connections, args, flags, new)
 
     def bakeResults(self, *args: Any, **flags: Any) -> int:  # noqa: N802
         """Key plugs over a `time` range with the values they get, on curves
@@ -508,7 +525,8 @@ class Commands:
         flags = long_flags("bakeResults", flags)
         names = self._node_names()
         args = self._or_selected(args)
-        return key_edits.bake_results(names, self._connections, args, flags)
+        new = self._new_tangents.codes
+        return key_edits.bake_results(names, self._connections, args, flags, new)
 
     def cutKey(self, *args: Any, **flags: Any) -> int:  # noqa: N802
         """With `clear`, remove the keys `time`, `float` or `index` pick, all
@@ -523,7 +541,8 @@ class Commands:
         flags = long_flags("setDrivenKeyframe", flags)
         names = self._node_names()
         args = self._or_selected(args)
-        return key_edits.set_driven_keyframe(names, self._connections, args, flags)
+        new = self._new_tangents.codes
+        return key_edits.set_driven_keyframe(names, self._connections, args, flags, new)
 
     def setInfinity(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Set the infinity types of curves, or with `query` give them."""
@@ -538,7 +557,7 @@ class Commands:
         flags = long_flags("playbackOptions", flags)
         return key_edits.playback_options(self._node_names(), args, flags)
 
-    def findKeyframe(self, *args: Any, **flags: Any) -> float:  # noqa: N802
+    def findKeyframe(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """The time of the `first`, `last`, `next` or `previous` key of a
         curve, next and previous from the time the file was saved at."""
         flags = long_flags("findKeyframe", flags)
@@ -660,7 +679,8 @@ class Commands:
         """The sets an `object` is a member of, the shading groups with
         `type` 1."""
         flags = long_flags("listSets", flags)
-        return set_edits.list_sets(self._connections(), args, flags)
+        names = self._node_names()
+        return set_edits.list_sets(names, self._connections, args, flags)
 
     def unloadPlugin(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
         """Mark plugins `loadPlugin` added unloaded."""
@@ -687,6 +707,122 @@ class Commands:
         """Nothing to draw."""
         handled = ("force", "currentView", "suspend")
         check_flags("refresh", long_flags("refresh", flags), handled)
+
+    def evaluationManager(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """The evaluation mode, off as in a batch session."""
+        flags = long_flags("evaluationManager", flags)
+        return self._evaluation.manager(args, flags)
+
+    def cycleCheck(self, *args: Any, **flags: Any) -> bool:  # noqa: N802
+        """Whether Maya warns of cycles, with `evaluation`."""
+        return self._evaluation.cycle_check(args, long_flags("cycleCheck", flags))
+
+    def referenceEdit(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Drop the edits the file holds for a reference with `removeEdits`
+        and `successfulEdits`, those of a reference node, a node or a plug,
+        of one `editCommand` or of all."""
+        flags = long_flags("referenceEdit", flags)
+        names = self._node_names()
+        references.reference_edit(names, self._connections, args, flags)
+
+    def reference(self, *args: Any, **flags: Any) -> Any:
+        """Whether a node comes from a reference, with `isNodeReferenced`."""
+        flags = long_flags("reference", flags)
+        check_flags("reference", flags, ("query", "isNodeReferenced"))
+        if not flags.get("isNodeReferenced"):
+            raise NotImplementedError(f"reference with {sorted(flags)}")
+        return self.referenceQuery(*args, isNodeReferenced=True)
+
+    def pickWalk(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
+        """Select the node above, below or beside a node, with `direction`."""
+        flags = long_flags("pickWalk", flags)
+        names = self._node_names()
+        return selection.pick_walk(
+            names, self._selection, self._or_selected(args), flags
+        )
+
+    def objectCenter(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """The center of the world bounding box of a node."""
+        flags = long_flags("objectCenter", flags)
+        return geometry.object_center(
+            self._connections(), self._or_selected(args), flags
+        )
+
+    def scaleKey(self, *args: Any, **flags: Any) -> int:  # noqa: N802
+        """Scale keys in value, mirror them in time, or fit a range of them
+        between `newStartTime` and `newEndTime`."""
+        flags = long_flags("scaleKey", flags)
+        return key_edits.scale_key(self._connections(), self._or_selected(args), flags)
+
+    def _light(self, command: str, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+        flags = long_flags(command, flags)
+        wiring = self._connections()
+        if flags.get("query") or flags.get("edit"):
+            return set_edits.light_values(command, wiring, args, flags)
+        shape, holder = set_edits.make_light(command, wiring, args, flags)
+        # The transform takes the name, its shape follows as with `rename`,
+        # in a namespace the command makes when the scene lacks it
+        names = self._node_names()
+        if flags.get("name") is not None:
+            spaces.make_for(names, str(flags["name"]))
+            self.rename(names.name(holder), flags["name"])
+        self._selection.take(holder)
+        return self._node_names().name(shape)
+
+    def directionalLight(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Make a directional light, or read or set its `intensity` and `rgb`."""
+        return self._light("directionalLight", args, flags)
+
+    def ambientLight(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Make an ambient light, or read or set its values."""
+        return self._light("ambientLight", args, flags)
+
+    def pointLight(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Make a point light, or read or set its values."""
+        return self._light("pointLight", args, flags)
+
+    def spotLight(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Make a spot light, or read or set its values."""
+        return self._light("spotLight", args, flags)
+
+    def help(self, *args: Any, **flags: Any) -> Any:
+        """`popupMode` of Maya's help, which changes nothing here."""
+        return self._interface.help(args, long_flags("help", flags))
+
+    def displayPref(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """`materialLoadingMode` of the viewport, which changes nothing here."""
+        return self._interface.display_pref(args, long_flags("displayPref", flags))
+
+    def hilite(self, *args: Any, **flags: Any) -> None:
+        """Mark nodes as hilited, with `replace`, `toggle` and `unHilite`.
+        `ls -hilite` lists them."""
+        flags = long_flags("hilite", flags)
+        names = self._node_names()
+        self._hilited.run(names, self._or_selected(args), flags, self._selection)
+
+    def editRenderLayerGlobals(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """The current render layer with `currentRenderLayer`, the default
+        one."""
+        flags = long_flags("editRenderLayerGlobals", flags)
+        return scenes.render_layer_globals(self._node_names(), flags)
+
+    def colorManagementPrefs(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """How the scene manages colours, from `defaultColorMgtGlobals`. An
+        edit turns colour management or the output transform on or off."""
+        flags = long_flags("colorManagementPrefs", flags)
+        return scenes.color_management_prefs(self.getAttr, self.setAttr, flags)
+
+    def displaySmoothness(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Show meshes rough to fine with `polygonObject` 1 to 3, those at
+        or under the nodes."""
+        flags = long_flags("displaySmoothness", flags)
+        return display.display_smoothness(
+            self._node_names(),
+            self._connections,
+            self._or_selected(args),
+            flags,
+            self._smoothness,
+        )
 
     def dgdirty(self, *args: Any, **flags: Any) -> None:
         """Nothing to compute again."""
@@ -841,9 +977,11 @@ class Commands:
         """A delta mush on a mesh with no history."""
         flags = long_flags("deltaMush", flags)
         args = self._or_selected(args)
-        return deformer_edits.delta_mush(
-            self._node_names(), self._connections, args, flags
-        )
+        names = self._node_names()
+        made = deformer_edits.delta_mush(names, self._connections, args, flags)
+        # Maya selects the deformer
+        self._selection.take(self._node_names().one(made[0])[0])
+        return made
 
     def deformer(self, *args: Any, **flags: Any) -> Any:
         """A deformer of a `type` on a mesh with no history, a delta mush, or
@@ -956,7 +1094,10 @@ class Commands:
         shape copies its transform. Returns the copies, shapes left out."""
         flags = long_flags("duplicate", flags)
         args = self._or_selected(args)
-        return duplicate.duplicate(self._scene, self._connections(), args, flags)
+        wiring = self._connections()
+        found, copies = duplicate.duplicate(self._scene, wiring, args, flags)
+        self._selection.follow(copies)
+        return found
 
     def expression(self, *args: Any, **flags: Any) -> Any:
         """Make an expression node from `string`, named `name`, its bare
@@ -972,9 +1113,9 @@ class Commands:
         instances its transform. Made from the selection, they are selected."""
         flags = long_flags("instance", flags)
         given = self._or_selected(args)
-        made = duplicate.instance(self._scene, self._connections(), given, flags)
-        if not args:
-            self._selection.take(*made)
+        wiring = self._connections()
+        made, copies = duplicate.instance(self._scene, wiring, given, flags)
+        self._selection.follow(copies)
         return [node.name for node in made]
 
     def namespace(self, *args: Any, **flags: Any) -> Any:

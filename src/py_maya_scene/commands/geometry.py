@@ -499,6 +499,18 @@ def exact_world_bounding_box(
     return _box(found, names.scene.units.size("linear"))
 
 
+def object_center(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+    """The center of the world box of a node, or one of its coordinates."""
+    check_flags("objectCenter", flags, ("global", "x", "y", "z"))
+    (word,) = strings(args)
+    box = exact_world_bounding_box(wiring, (word,), {})
+    found = [(box[axis] + box[axis + 3]) / 2 for axis in range(3)]
+    asked = [axis for axis, flag in enumerate("xyz") if flags.get(flag)]
+    if len(asked) > 1:
+        raise NotImplementedError(f"objectCenter with {sorted(flags)}")
+    return found[asked[0]] if asked else found
+
+
 def _inside(wiring: Wiring, node: Node, path: str) -> list[Point]:
     """The points whose box holds what is under a transform, in its own
     space: its visible shapes, and the corners of its visible children's
@@ -550,12 +562,26 @@ def center(
     return (box[0] + box[3]) / 2, (box[1] + box[4]) / 2, (box[2] + box[5]) / 2
 
 
-def centered_pivots(wiring: Wiring, node: Node, path: str) -> dict[str, list[float]]:
+def centered_pivots(
+    wiring: Wiring, node: Node, path: str, components: bool = False
+) -> dict[str, list[float]]:
     """The pivots `xform -centerPivots` gives: the scale pivot at the center
     of the node's box in its own space, the rotate pivot where its scale and
-    shear take that point."""
+    shear take that point. With `components`, for
+    `-centerPivotsOnComponents`, the box of the points of its shapes."""
     linear = wiring.names.scene.units.size("linear")
-    inside = _inside(wiring, node, path) or [(0.0, 0.0, 0.0)]
+    if components:
+        inside = []
+        for child in node.children:
+            if not child._is_shape:
+                raise NotImplementedError(
+                    f"xform centerPivotsOnComponents of {node.name}, a group"
+                )
+            if not _intermediate(child):
+                inside += points(wiring, child)
+    else:
+        inside = _inside(wiring, node, path)
+    inside = inside or [(0.0, 0.0, 0.0)]
     low = [min(p[axis] for p in inside) for axis in range(3)]
     high = [max(p[axis] for p in inside) for axis in range(3)]
     middle = [(a + b) / 2 for a, b in zip(low, high)]
@@ -677,9 +703,13 @@ def poly_evaluate(
         "edgeComponent",
         "uvComponent",
         "uvSetName",
+        "accurateEvaluation",
     )
     check_flags("polyEvaluate", flags, handled)
-    asked = [flag for flag in flags if flag != "uvSetName"]
+    asked = [f for f in flags if f not in ("uvSetName", "accurateEvaluation")]
+    exact = bool(flags.get("accurateEvaluation"))
+    if exact and asked not in (["boundingBox"], ["area"], ["worldArea"]):
+        raise NotImplementedError(f"polyEvaluate of {sorted(flags)}")
     counts = ("vertex", "edge", "face", "uvcoord", "triangle", "shell")
     if len(asked) > 1 and all(flag in counts for flag in asked):
         # Maya answers several counts by flag
@@ -716,9 +746,11 @@ def poly_evaluate(
                     first, colon, last = bracket.partition(":")
                     count += int(last) - int(first) + 1 if colon else 1
         return count
+    names = wiring.names
+    if exact and flag == "boundingBox":
+        return _exact_box(wiring, words)
     if len(words) != 1:
         raise NotImplementedError("polyEvaluate of several meshes")
-    names = wiring.names
     if flag == "boundingBoxComponent2d":
         node, _, kind, indices = _component(names, words[0])
         if kind != "f" or len(indices) != 1:
@@ -780,6 +812,25 @@ def poly_evaluate(
         found = [_placed(p, matrix) for p in found]
     # Areas in square centimetres, as Maya gives them
     return sum(_area(found, loops) for loops in faces)
+
+
+def _exact_box(wiring: Wiring, words: list[str]) -> list[list[float]]:
+    """The world box of the points of meshes, each point taken to the world
+    and rounded to a 32 bit float as Maya does, for `-accurateEvaluation`."""
+    names = wiring.names
+    placed: list[Point] = []
+    for word in words:
+        node, path = _shape_named(names, word)
+        matrix = parent_matrix(wiring, path)
+        for found in points(wiring, node, True):
+            x, y, z = _placed(found, matrix)
+            placed.append(
+                (float32_or_infinity(x), float32_or_infinity(y), float32_or_infinity(z))
+            )
+    if not placed:
+        return [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    box = _box(placed, names.scene.units.size("linear"))
+    return [[box[axis], box[axis + 3]] for axis in range(3)]
 
 
 def _face_corners(mesh: geo.Mesh) -> list[list[int]]:

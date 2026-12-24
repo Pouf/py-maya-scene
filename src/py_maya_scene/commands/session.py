@@ -99,6 +99,64 @@ class AutoKeyframe:
         return self.state
 
 
+class Evaluation:
+    """How Maya evaluates the scene, which changes nothing here. The
+    evaluation manager is off as in a batch session, the cycle check is kept."""
+
+    def __init__(self) -> None:
+        self.cycles = False
+
+    def manager(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+        check_flags("evaluationManager", flags, ("query", "mode", "enabled"))
+        if flags.get("query"):
+            if flags.get("mode"):
+                return ["off"]
+            if flags.get("enabled"):
+                return False
+            raise NotImplementedError(f"evaluationManager query of {sorted(flags)}")
+        if flags.get("mode") != "off":
+            raise NotImplementedError(f"evaluationManager with {sorted(flags)}")
+        return True
+
+    def cycle_check(self, args: tuple[Any, ...], flags: dict[str, Any]) -> bool:
+        check_flags("cycleCheck", flags, ("query", "evaluation"))
+        if "evaluation" not in flags or strings(args):
+            raise NotImplementedError(f"cycleCheck with {sorted(flags)}")
+        if not flags.get("query"):
+            self.cycles = bool(flags["evaluation"])
+        return self.cycles
+
+
+class Interface:
+    """What `help -popupMode` and `displayPref -materialLoadingMode` hold,
+    which only Maya's windows read. A batch session starts with the popup
+    on and materials loaded at once."""
+
+    def __init__(self) -> None:
+        self.popup = True
+        self.materials = "immediate"
+
+    def help(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+        check_flags("help", flags, ("query", "popupMode"))
+        if strings(args) or "popupMode" not in flags:
+            raise NotImplementedError("help of a command")
+        if flags.get("query"):
+            return self.popup
+        self.popup = bool(flags["popupMode"])
+        return None
+
+    def display_pref(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+        check_flags("displayPref", flags, ("query", "materialLoadingMode"))
+        if strings(args) or "materialLoadingMode" not in flags:
+            raise NotImplementedError(f"displayPref with {sorted(flags)}")
+        if flags.get("query"):
+            return self.materials
+        # Maya leaves a mode it does not know out
+        if flags["materialLoadingMode"] in ("immediate", "deferred", "parallel"):
+            self.materials = str(flags["materialLoadingMode"])
+        return None
+
+
 class Preferences:
     """`optionVar` values of the session, none at first."""
 

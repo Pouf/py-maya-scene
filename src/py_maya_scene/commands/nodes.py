@@ -374,10 +374,10 @@ def has_attribute(node: Node, attribute: str) -> bool:
 
 
 def check_plug(text: str) -> None:
-    """Refuse a plug whose attribute holds a `|` or a `:` or starts with a
-    digit, as Maya does."""
+    """Refuse a plug whose attribute holds a character names cannot have
+    or starts with a digit, as Maya does."""
     attribute = re.sub(r"\[[^\]]*\]", "", text.partition(".")[2])
-    if "|" in attribute or ":" in attribute or attribute[:1].isdigit():
+    if re.search(r"[^A-Za-z0-9_.]", attribute) or attribute[:1].isdigit():
         raise TypeError(f"Object {text} is invalid")
 
 

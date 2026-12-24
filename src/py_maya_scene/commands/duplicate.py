@@ -89,12 +89,16 @@ def _below(node: Node) -> list[Node]:
 
 def duplicate(
     scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> list[str]:
+) -> tuple[list[str], list[tuple[Node, Node, str]]]:
+    """Returns the names Maya answers, and what `Selection.follow` takes,
+    each node named with its copy."""
     check_flags("duplicate", flags, _FLAGS)
     names = wiring.names
     roots: list[Node] = []
+    asked: list[Node] = []
     for word in strings(args):
         node, _ = names.one(word)
+        asked.append(node)
         if node._is_shape:
             # Maya copies the shape's transform
             node, _ = names.one(parent_path(node.path))
@@ -117,9 +121,18 @@ def duplicate(
                     )
             if flags.get("inputConnections") and _inputs(wiring, original):
                 raise NotImplementedError(f"duplicate of the inputs of {original.name}")
+    # A node under another one named is copied with it
+    tops = []
+    for root in roots:
+        if not any(root.path.startswith(other.path + "|") for other in roots):
+            tops.append(root)
+        elif flags.get("parentOnly"):
+            raise NotImplementedError(
+                f"duplicate of {root.name} and of a parent of it, parents only"
+            )
     made: list[tuple[Node, Node]] = []
     found_roots = []
-    for position, root in enumerate(roots):
+    for position, root in enumerate(tops):
         given = flags.get("name") if position == 0 else None
         name = _copy_name(scene, names, root.name)
         if given:
@@ -132,12 +145,15 @@ def duplicate(
     for original, copy in made:
         _join_sets(scene, wiring, original, names.name(copy))
     found = [node.name for node in found_roots]
+    copied = {id(original): copy for original, copy in made}
+    # Each node as it was named, a shape with the copy of its transform
+    copies = [(named, copied[id(root)], "") for named, root in zip(asked, roots)]
     if flags.get("returnRootsOnly"):
-        return found
+        return found, copies
     for _, copy in made:
         if copy not in found_roots and not copy._is_shape:
             found.append(copy.name)
-    return found
+    return found, copies
 
 
 def _copy(
@@ -178,18 +194,22 @@ def _children(
 
 def instance(
     scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> list[Node]:
+) -> tuple[list[Node], list[tuple[Node, Node, str]]]:
     """New transforms holding the children of the nodes as instances, with
     the values of the nodes but not their locks, connections or sets. Each
-    new path of an instanced node joins the sets of the node."""
+    new path of an instanced node joins the sets of the node. Returns the
+    transforms made, and what `Selection.follow` takes, a transform named
+    with the one made of it, a shape named with its own new path."""
     check_flags("instance", flags, ("name",))
     names = wiring.names
     words = strings(args)
     if not words:
         raise TypeError("Error retrieving default arguments")
     roots: list[Node] = []
+    asked: list[Node] = []
     for word in words:
         node, _ = names.one(word)
+        asked.append(node)
         if node._is_shape:
             # Maya instances the shape's transform
             node, _ = names.one(parent_path(node.path))
@@ -219,7 +239,8 @@ def instance(
                     f"instance of {root.name}, after which Maya lists {child.name} "
                     "by another of its paths"
                 )
-    made = []
+    made: list[Node] = []
+    copies: list[tuple[Node, Node, str]] = []
     for position, root in enumerate(roots):
         given = flags.get("name") if position == 0 else None
         # An instance takes the next number, its own name free or not
@@ -236,6 +257,11 @@ def instance(
                 record.set_flags(RecordFlags(False, None, None))
         holder._forget_attributes()
         made.append(holder)
+        named = asked[position]
+        if named is root:
+            copies.append((named, holder, ""))
+        else:
+            copies.append((named, named, f"{holder.path}|{named.name}"))
         for child in scene._child_nodes(root):
             scene._add_instance(child, holder)
         for child in scene._child_nodes(holder):
@@ -243,7 +269,7 @@ def instance(
                 for path in below.paths:
                     if path.startswith(holder.path + "|"):
                         _join_sets(scene, wiring, below, path)
-    return made
+    return made, copies
 
 
 def add_parent(
