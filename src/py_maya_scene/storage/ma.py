@@ -14,6 +14,7 @@ from ..ascii import Document, Token
 from ..ascii.values import (
     ARRAY_SIZES,
     curve_words,
+    edits_words,
     lattice_words,
     matrix_words,
     mesh_statements,
@@ -607,7 +608,16 @@ class MaAttribute(AttributeRecord):
             current, slots = read_edits(self._document, edit_texts)
             before, after = current.strings(), value.strings()
             if len(before) != len(after):
-                raise NotImplementedError("adding or removing reference edits in .ma")
+                # Edits came or went, the whole value is written again, with
+                # bare words where the file has some, as Maya wrote them
+                # before 2024
+                bare = any(not quoted for _, quoted in slots)
+                words = edits_words(value, "2022" if bare else "2024")
+                text = self._document.statement(self._index)
+                first, last = tokens[positions[0]], tokens[positions[-1]]
+                rewritten = text[: first.start] + words + text[last.end :]
+                self._document.replace(self._index, rewritten)
+                return
             self._document.replace_tokens(
                 self._index,
                 {
