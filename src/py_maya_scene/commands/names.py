@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Any, Tuple
 
 from ..dag_paths import last_name, names_path, path_parts
 from ..resolvers.file_attributes import maya_year
@@ -185,12 +185,14 @@ class Names:
                 seen.add(id(node))
                 unique.append((node, path))
 
-        def key(named: Named) -> tuple[str, list[str], int]:
+        def key(named: Named) -> tuple[str, list[Any], int]:
             names = [part for part in path_parts(named[1])[::2] if part]
             namespace = named[0].name.rpartition(":")[0] if by_namespace else ""
-            return namespace, names[-levels:], -self.order[id(named[0])]
+            wanted = [_natural(name) for name in names[-levels:]]
+            return namespace, wanted, -self.order[id(named[0])]
 
-        unique.sort(key=key)
+        if len(unique) > 1:
+            unique.sort(key=key)
         return unique
 
     def pick(self, name: str) -> list[Named]:
@@ -220,6 +222,18 @@ class Names:
         if len(found) > 1:
             raise ValueError(f"More than one object matches name: {name}")
         return found[0]
+
+
+_DIGITS = re.compile(r"(\d+)")
+
+
+def _natural(name: str) -> list[Any]:
+    """A name as Maya orders it, its digits read as numbers, `above2`
+    before `above10`."""
+    key: list[Any] = []
+    for place, part in enumerate(_DIGITS.split(name)):
+        key.append(int(part) if place % 2 else part)
+    return key
 
 
 def in_namespace(names: Names, name: str) -> str:
