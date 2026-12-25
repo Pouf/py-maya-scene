@@ -4,8 +4,9 @@
 
 Pass the versions oldest first, each as the path its dumps start with:
 `<path>_details.json` (`dump_type_details.py`), `<path>.json`
-(`dump_schema.py`), which gives the parent of each type, and
-`<path>_nodes.jsonl` (`dump_node_creation.py`).
+(`dump_schema.py`), which gives the parent of each type,
+`<path>_nodes.jsonl` (`dump_node_creation.py`) and `<path>_settable.jsonl`
+(`dump_settable.py`).
 """
 
 from __future__ import annotations
@@ -58,6 +59,29 @@ def details_text(attributes: dict[str, dict[str, Any]]) -> str:
                 entry.pop()
             kept[short_name] = entry
     return json.dumps(kept, separators=(",", ":")) if kept else ""
+
+
+def mark_unsettable(
+    details: dict[str, dict[str, dict[str, Any]]],
+    parents: dict[str, str],
+    lines: list[str],
+) -> None:
+    """Add the flag `n` to the attributes `listAttr -settable` leaves out, on
+    the type that declares each. Every node type lists the attributes it
+    inherits, so a type says the same of them as its parents."""
+    for line in lines:
+        entry = json.loads(line)
+        for listed in entry.get("unsettable", ()):
+            # An attribute under a multi is listed after its multis
+            short_name = listed.rpartition(".")[2]
+            current: str | None = entry["type"]
+            while current is not None and short_name not in details.get(current, {}):
+                current = parents.get(current)
+            if current is None:
+                continue
+            found = details[current][short_name]
+            if "n" not in found.get("f", ""):
+                found["f"] = found.get("f", "") + "n"
 
 
 def base_name(name: str) -> str:
@@ -172,6 +196,10 @@ def main(paths: list[str]) -> None:
             listed = own_names(names, types.get(parents.get(name, "")))
             order[name] = " ".join(listed)
         order_by_version[version] = order
+        settable = Path(f"{path}_settable.jsonl")
+        if settable.exists():
+            lines = settable.read_text(encoding="ascii").splitlines()
+            mark_unsettable(dump["details"], parents, lines)
         details = {}
         for name, attributes in dump["details"].items():
             details[name] = details_text(attributes)

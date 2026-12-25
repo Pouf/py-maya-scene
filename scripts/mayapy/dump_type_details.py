@@ -19,6 +19,8 @@ Writes `maya<version>_details.json` next to the `maya<version>.json` of
   not matter, `d` a plug whose element goes once disconnected, `z` one that
   goes back to its default then), `e` the enum
   names, `smn` and `smx` the soft limits in centimetres, radians and seconds.
+  `gen_type_details.py` adds the letter `n` for an attribute `listAttr
+  -settable` leaves out, from `dump_settable.py`.
 """
 
 from __future__ import print_function, unicode_literals

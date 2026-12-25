@@ -30,7 +30,8 @@ class AttributeDetails(NamedTuple):
     element per instance of its node. The indices of an `indexless` multi
     do not matter, a connection takes its next free element.
     `disconnect_behaviour` tells what a plug does once disconnected, 0 to
-    drop its element, 1 to go back to its default, 2 to keep its value."""
+    drop its element, 1 to go back to its default, 2 to keep its value.
+    `settable` is what `listAttr -settable` goes by, a flag of its own."""
 
     type_name: str | None = None
     hidden: bool = False
@@ -44,6 +45,7 @@ class AttributeDetails(NamedTuple):
     per_instance: bool = False
     indexless: bool = False
     disconnect_behaviour: int = 2
+    settable: bool = True
 
 
 class Creation(NamedTuple):
@@ -144,6 +146,7 @@ def attribute_details(node_type: str, version: str = "") -> dict[str, AttributeD
                 "s" in flags,
                 "i" in flags,
                 0 if "d" in flags else 1 if "z" in flags else 2,
+                "n" not in flags,
             )
     return found
 
