@@ -106,6 +106,8 @@ TYPES = [
     "dagPose",
     "objectSet",
     "camera",
+    "displayLayer",
+    "displayLayerManager",
 ]
 
 found = {}
