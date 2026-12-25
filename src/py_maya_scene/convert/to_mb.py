@@ -9,7 +9,6 @@ import uuid
 from typing import TYPE_CHECKING, List, cast
 
 from ..ascii.values import (
-    ARRAY_SIZES,
     read_array,
     read_curve,
     read_edits,
@@ -452,9 +451,11 @@ class _Builder:
                 return b"CMP#", sc.encode_components(strings)
             tag = DT_TAGS[value_type]
             return tag, sc.encode_string_array(strings)
-        if value_type in ARRAY_SIZES:
+        if value_type in sc.ARRAY_SIZES:
             tag = DT_TAGS[value_type]
-            return tag, sc.encode_data(tag, read_array(texts, ARRAY_SIZES[value_type]))
+            return tag, sc.encode_data(
+                tag, read_array(texts, sc.ARRAY_SIZES[value_type])
+            )
         if value_type == "matrix":
             return b"MATR", sc.encode_data(b"MATR", read_matrix(texts))
         if value_type == "Int64Array":

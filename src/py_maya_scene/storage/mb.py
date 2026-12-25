@@ -9,6 +9,7 @@ from ..attribute_paths import root_name
 from ..binary import AnyChunk, Chunk, GroupChunk, read_mb, write_mb
 from ..binary import geometry as geo
 from ..binary.scene_chunks import (
+    ARRAY_SIZES,
     CHANNEL_BOX_BIT,
     COMPOUND_TAGS,
     CREA_DAG,
@@ -16,6 +17,7 @@ from ..binary.scene_chunks import (
     CREA_NO_PARENT,
     CREA_SHARED,
     CREA_TRANSFORM,
+    DATA_TAGS,
     KEYABLE_BIT,
     LOCKED_BIT,
     RENAMING_PREFIX,
@@ -358,12 +360,11 @@ class MbNode(NodeRecord):
         return None
 
     def add_typed(self, name: str, value_type: str, value: Any) -> None:
-        if value_type == "matrix":
-            tag, raw = b"MATR", encode_data(b"MATR", value)
-        elif value_type == "Int32Array":
-            tag, raw = b"I32#", encode_data(b"I32#", value)
+        tag = DATA_TAGS.get(value_type, b"")
+        if value_type == "matrix" or value_type in ARRAY_SIZES:
+            raw = encode_data(tag, value)
         elif value_type == "componentList":
-            tag, raw = b"CMP#", encode_components(value)
+            raw = encode_components(value)
         else:
             raise NotImplementedError(f"storing {value_type} values")
         byte = flag_byte(False, False, False)
@@ -510,9 +511,12 @@ class MbNode(NodeRecord):
                 kept.append(chunk)
         self._group.chunks = kept
 
-    def remove_record(self, record: AttributeRecord) -> None:
-        assert isinstance(record, MbAttribute)  # a record of this storage
-        self._group.chunks = [c for c in self._group.chunks if c is not record._chunk]
+    def remove_records(self, records: Collection[AttributeRecord]) -> None:
+        gone = set()
+        for record in records:
+            assert isinstance(record, MbAttribute)  # a record of this storage
+            gone.add(id(record._chunk))
+        self._group.chunks = [c for c in self._group.chunks if id(c) not in gone]
 
     def add_record(
         self,
@@ -839,6 +843,18 @@ class MbScene(SceneStorage):
         record = MbNode(group, self)
         self._nodes.insert(at, record)
         self._count_nodes(1)
+        return record
+
+    def add_default(self, name: str) -> NodeRecord:
+        last = self._nodes[-1] if self._nodes else None
+        if not isinstance(last, MbNode) or not last.is_default:
+            raise NotImplementedError("a first default node")
+        first: list[AnyChunk] = [Chunk(b"SLCT", encode_text(f":{name}"))]
+        group = GroupChunk(b"FOR8", b"SLCT", first)
+        chunks = self._root.chunks
+        chunks.insert(chunks.index(last._group) + 1, group)
+        record = MbNode(group, self)
+        self._nodes.append(record)
         return record
 
     def remove_nodes(self, records: Collection[NodeRecord]) -> None:

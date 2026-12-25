@@ -680,6 +680,16 @@ DATA_TYPES = {
     b"I64#": "Int64Array",
     b"MAT#": "matrixArray",
 }
+DATA_TAGS = {name: tag for tag, name in DATA_TYPES.items()}
+# Numbers per element of the array types
+ARRAY_SIZES = {
+    "doubleArray": 1,
+    "floatArray": 1,
+    "Int32Array": 1,
+    "pointArray": 4,
+    "vectorArray": 3,
+    "matrixArray": 16,
+}
 # `-dt` names that specs use as kinds. Specs give every other typed attribute
 # the kind `data`
 DATA_KINDS = frozenset(

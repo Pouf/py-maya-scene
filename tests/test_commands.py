@@ -575,7 +575,6 @@ REFUSED = {
         "connect a message to a number",
         "connect to an output",
         "connect an output",
-        "add to a default node",
         "select a pattern",
         "remove a component",
         "add a component",
@@ -608,8 +607,6 @@ REFUSED = {
         "matrix attribute",
         "vector array",
         "point array",
-        "default node",
-        "default node number",
         "lock a default node",
     ],
 }

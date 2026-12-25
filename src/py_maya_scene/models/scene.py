@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         ConnectionRecord,
         Geometry,
         InstanceRecord,
+        NodeRecord,
         Plugin,
         RelationshipRecord,
         SceneStorage,
@@ -469,7 +470,8 @@ class Scene:
                 if node is None:
                     node = self._unstored.get(name)
                 if node is None:
-                    node = self._unstored[name] = Node(UnstoredNodeRecord(name), self)
+                    record = UnstoredNodeRecord(name, self._store_default)
+                    node = self._unstored[name] = Node(record, self)
                 nodes.append(node)
             first = {id(node) for node in nodes}
             nodes += [node for node in self._nodes if id(node) not in first]
@@ -477,6 +479,16 @@ class Scene:
             self._order = {id(node): index for index, node in enumerate(nodes)}
             self._next_order = len(nodes)
         return self._maya_nodes
+
+    def _store_default(self, name: str) -> NodeRecord:
+        """Give a default node the file does not name a record of its own."""
+        node = self._unstored.pop(name)
+        node._record = self._storage.add_default(name)
+        node._forget_records()
+        self._nodes.append(node)
+        if self._by_name is not None:
+            self._by_name.setdefault(name, []).append(node)
+        return node._record
 
     def _before_edit(self) -> None:
         """Bind the externalContentTable rows while names and paths are unchanged."""
@@ -744,8 +756,8 @@ class Scene:
         for long_name, short_name in node._added_names.items():
             if short_name in short_names:
                 long_names.append(long_name)
-        for record, _ in node._record_paths(spec.short_name):
-            node._record.remove_record(record)
+        records = [record for record, _ in node._record_paths(spec.short_name)]
+        node._record.remove_records(records)
         node._record.remove_attributes(long_names)
         node._forget_attributes()
 
@@ -797,8 +809,7 @@ class Scene:
     def _remove_records(self, node: Node, records: Collection[AttributeRecord]) -> None:
         """Remove records of a node, with no check."""
         self._before_edit()
-        for record in records:
-            node._record.remove_record(record)
+        node._record.remove_records(records)
         node._forget_records()
 
     def _add_size(self, node: Node, name: str, count: int) -> None:

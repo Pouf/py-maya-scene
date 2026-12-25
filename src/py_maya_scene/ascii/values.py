@@ -27,15 +27,6 @@ _MESH_BLOCKS = {
     '"creaseVerts"': ('"v"', 3),
     '"holeFaces"': ('"f"', 1),
 }
-# Numbers per element of the array types
-ARRAY_SIZES = {
-    "doubleArray": 1,
-    "floatArray": 1,
-    "Int32Array": 1,
-    "pointArray": 4,
-    "vectorArray": 3,
-    "matrixArray": 16,
-}
 
 
 class Words:
@@ -122,6 +113,21 @@ def strings_words(strings: list[str], braces: bool = False) -> str:
     if braces:
         return "{" + ",".join(quote(t) for t in strings) + "}"
     return " ".join([str(len(strings))] + [quote(t) for t in strings])
+
+
+def array_words(value_type: str, data: Sequence[float | tuple[float, ...]]) -> str:
+    """The words of an array of numbers, vectors, points or matrices, its
+    count first."""
+    numbers: list[float] = []
+    for item in data:
+        numbers += list(item) if isinstance(item, tuple) else [item]
+    if value_type == "Int32Array":
+        texts = [str(int(n)) for n in numbers]
+    elif value_type == "floatArray":
+        texts = [float_literal(n) for n in numbers]
+    else:
+        texts = [number_literal(n) for n in numbers]
+    return " ".join([str(len(data))] + texts)
 
 
 # Matrices

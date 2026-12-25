@@ -8,7 +8,13 @@ from numbers import Real
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from ..attribute_paths import Component, element_width, leaf_name, parse_path, path_name
-from ..binary.scene_chunks import DataValue, ReferenceEdits, float32_or_infinity
+from ..binary.scene_chunks import (
+    ARRAY_SIZES,
+    DataValue,
+    ReferenceEdits,
+    Xform,
+    float32_or_infinity,
+)
 from ..resolvers.attribute_specs import FLOAT_KINDS, INT_KINDS, NUMBER_KINDS
 from ..resolvers.file_attributes import file_attribute_names, type_chain
 from ..storage.base import RecordFlags
@@ -25,8 +31,8 @@ _MESH_DATA = frozenset(("vt", "ed", "fc", "n"))
 # Data kinds whose values py_maya_scene decodes
 _DATA_KINDS = frozenset(
     (
-        "string stringArray matrix doubleArray floatArray Int32Array pointArray "
-        "vectorArray componentList"
+        "string stringArray matrix fltMatrix doubleArray floatArray Int32Array "
+        "pointArray vectorArray componentList"
     ).split()
 )
 
@@ -436,10 +442,7 @@ class Attribute:
         if not leaves and self._in_internal_multi():
             raise NotImplementedError(f"{self} is kept by the node, not stored")
         if self._is_array():
-            return [
-                self._element_value(spec, leaves, (index,), internal)
-                for index in sorted({key[0] for key in leaves})
-            ]
+            return list(self._elements(spec, leaves).values())
         return self._element_value(spec, leaves, (), internal)
 
     @value.setter
@@ -590,6 +593,26 @@ class Attribute:
             values.append(self._convert(number, kind, internal))
         return values[0] if len(values) == 1 else values
 
+    def _elements(
+        self, spec: AttributeSpec, leaves: dict[Leaf, list[Source]]
+    ) -> dict[int, Any]:
+        internal = self.node.scene._storage.internal_units
+        found = {}
+        for index in sorted({key[0] for key in leaves}):
+            found[index] = self._element_value(spec, leaves, (index,), internal)
+        return found
+
+    def _element_values(self) -> dict[int, Any]:
+        """The elements of a multi of numbers the file stores, by index, in
+        the scene's units, each record read once."""
+        assert self._spec is not None and self._is_array()
+        found = self._elements(self._spec, self._number_leaves())
+        for index in self._element_indices():
+            if index not in found:
+                # One number of the element, in a record of several elements
+                found[index] = Attribute(self.node, f"{self.name}[{index}]").value
+        return found
+
     def _element_value(
         self,
         spec: AttributeSpec,
@@ -694,7 +717,7 @@ class Attribute:
                 kinds = self._kinds(spec.short_name)
                 for record in self._exact_records():
                     if record.numbers(kinds) is None:
-                        self.node._record.remove_record(record)
+                        self.node._record.remove_records([record])
                 self.node._forget_records()
             self._add_record_with([files[key] for key in sorted(numbers)], flags)
             return
@@ -711,17 +734,6 @@ class Attribute:
         if spec is None or not spec.multi or self._path[-1][1] is not None:
             raise ValueError(f"{self} is no multi of the node")
         node = self.node
-        node.scene._before_edit()
-        depth = len(self._path)
-        for record, path in list(self._records()):
-            # Only the records of this multi, not those of its neighbours
-            if path[: depth - 1] == self._path[:-1] and len(path) >= depth:
-                if path[depth - 1][0] == self._path[-1][0]:
-                    node._record.remove_record(record)
-        node._record.add_size(self.name, len(values))
-        node._forget_records()
-        if not values:
-            return
         if spec.kind in NUMBER_KINDS:
             number_specs = [spec]
         else:
@@ -731,7 +743,21 @@ class Attribute:
         for value in values:
             items = value if isinstance(value, tuple) else (value,)
             for item, item_spec in zip(items, number_specs):
+                # A number the file cannot hold is refused with nothing changed
                 numbers.append(self._to_file(item, item_spec, internal, False))
+        node.scene._before_edit()
+        depth = len(self._path)
+        records = []
+        for record, path in self._records():
+            # Only the records of this multi, not those of its neighbours
+            if path[: depth - 1] == self._path[:-1] and len(path) >= depth:
+                if path[depth - 1][0] == self._path[-1][0]:
+                    records.append(record)
+        node._record.remove_records(records)
+        node._record.add_size(self.name, len(values))
+        node._forget_records()
+        if not values:
+            return
         whole = Attribute(node, f"{self.name}[0:{len(values) - 1}]")
         whole._add_record_with(
             numbers, RecordFlags(False, spec.keyable, spec.channel_box)
@@ -745,10 +771,10 @@ class Attribute:
         or connection check."""
         node = self.node
         node.scene._before_edit()
-        for record, record_path in list(self._records()):
-            if record_path == self._path:
-                node._record.remove_record(record)
+        records = [record for record, path in self._records() if path == self._path]
+        # A value the file cannot hold is refused with the old one kept
         node._record.add_typed(path_name(self._path), value_type, value)
+        node._record.remove_records(records)
         node._forget_records()
 
     def _remove_element_records(self) -> None:
@@ -760,7 +786,7 @@ class Attribute:
         node.scene._before_edit()
         for record, record_path in list(self._records()):
             if record_path[: len(path)] == path:
-                node._record.remove_record(record)
+                node._record.remove_records([record])
             elif (
                 len(record_path) >= len(path)
                 and record_path[: len(path) - 1] == path[:-1]
@@ -815,9 +841,8 @@ class Attribute:
                 continue
             if low != high:
                 raise NotImplementedError(f"removing {self} from a record of a range")
-            node._record.remove_record(record)
-        for record in sizes:
-            node._record.remove_record(record)
+            node._record.remove_records([record])
+        node._record.remove_records(sizes)
         if sizes:
             node._record.add_size(path_name(parent), count)
         node._forget_records()
@@ -846,8 +871,7 @@ class Attribute:
         child = spec.children[0]
         node = self.node
         node.scene._before_edit()
-        for record, _ in list(self._records()):
-            node._record.remove_record(record)
+        node._record.remove_records([record for record, _ in self._records()])
         node._record.add_size(self.name, len(lists))
         indices = sorted(lists)
         start = 0
@@ -863,6 +887,27 @@ class Attribute:
 
     def _set_data(self, value: Any) -> None:
         kind = self._spec.kind if self._spec is not None else None
+        if kind in ("matrix", "fltMatrix"):
+            if not isinstance(value, Xform):
+                if len(value) != 16:
+                    raise ValueError(f"{self} takes 16 numbers")
+                if not all(isinstance(number, Real) for number in value):
+                    raise TypeError(f"{self} takes numbers")
+                value = [float(number) for number in value]
+            self._store_data(value)
+            return
+        if kind in ARRAY_SIZES:
+            if not isinstance(value, list):
+                raise TypeError(f"{self} takes a list")
+            size = ARRAY_SIZES[kind]
+            for item in value:
+                numbers = item if size > 1 else (item,)
+                if not isinstance(numbers, tuple) or len(numbers) != size:
+                    raise ValueError(f"{self} takes tuples of {size} numbers")
+                if not all(isinstance(number, Real) for number in numbers):
+                    raise TypeError(f"{self} takes numbers")
+            self._store_data(value, kind)
+            return
         if kind in _DATA_KINDS and kind not in ("string", "stringArray"):
             raise NotImplementedError(f"setting {kind} values")
         if kind == "string" and not isinstance(value, str):

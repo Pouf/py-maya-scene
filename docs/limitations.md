@@ -272,8 +272,6 @@ not, with `NotImplementedError`:
 - `setAttr -type` for arrays and matrices. Numbers, compounds of numbers,
   strings and string arrays are set. Also `setAttr` on a plug of no known
   kind, an attribute of a plugin type whose dump is missing.
-- `setAttr` on a default node the file does not name yet (`lambert1` in a
-  file that never changed it).
 - `lockNode` on a default node, since Maya does not save that lock.
   `lockName` locks the name until the scene is closed, as in Maya, which
   does not save it.
@@ -291,8 +289,7 @@ not, with `NotImplementedError`:
 - `disconnectAttr` when the destination would keep a value Maya computes,
   as the output of a constraint, or data with no setter, as a mesh, or
   what it was passed, as the input of a `unitConversion` node.
-- `addAttr` on a default node the file does not name yet, and `addAttr
-  -edit` of `hasMaxValue` and `hasSoftMinValue`, of the limits of what
+- `addAttr -edit` of `hasMaxValue` and `hasSoftMinValue`, of the limits of what
   holds no number, of limits that cross, and of the default of a multi.
 - `deleteAttr` of an attribute that holds a file name, and of one an
   animation curve or a `unitConversion` node is connected to, which Maya

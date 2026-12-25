@@ -12,7 +12,7 @@ from typing import Any, Callable, Collection, List, Sequence, cast
 
 from ..ascii import Document, Token
 from ..ascii.values import (
-    ARRAY_SIZES,
+    array_words,
     curve_words,
     edits_words,
     lattice_words,
@@ -356,7 +356,7 @@ AT_NAMES = {code: types[0] for code, types in sc.ADDED_TYPES.items()}
 AT_CODES = {name: code for code, name in AT_NAMES.items()}
 # Value tag > `addAttr -dt` and `setAttr -type` name, and the reverse
 DT_NAMES = sc.DATA_TYPES
-DT_TAGS = {name: tag for tag, name in DT_NAMES.items()}
+DT_TAGS = sc.DATA_TAGS
 # Codes with a default value, and the type blocks of every code, as Maya writes them
 _NUMBER_CODES = frozenset(
     (b"aBOL", b"aBYT", b"aCHR", b"aSI1", b"aLI1", b"aFLT", b"aDBL", b"aAGL")
@@ -695,9 +695,9 @@ class MaAttribute(AttributeRecord):
         texts = [tokens[p].text for p in positions]
         if value_type == "matrix":
             return read_matrix(texts)
-        if value_type not in ARRAY_SIZES:
+        if value_type not in sc.ARRAY_SIZES:
             return None
-        size = ARRAY_SIZES[value_type]
+        size = sc.ARRAY_SIZES[value_type]
         values = read_array(texts, size)
         if value_type == "floatArray":
             values = [float32_or_infinity(value) for value in values]
@@ -914,8 +914,8 @@ class MaNode(NodeRecord):
         document = self._document
         if value_type == "matrix":
             words = matrix_words(value)
-        elif value_type == "Int32Array":
-            words = " ".join([str(len(value))] + [str(int(n)) for n in value])
+        elif value_type in sc.ARRAY_SIZES:
+            words = array_words(value_type, value)
         elif value_type == "componentList":
             words = strings_words(value)
         else:
@@ -1136,9 +1136,14 @@ class MaNode(NodeRecord):
             if (arguments.text("-ln") or arguments.text("-sn")) in long_names:
                 self._drop(index)
 
-    def remove_record(self, record: AttributeRecord) -> None:
-        assert isinstance(record, MaAttribute)  # a record of this storage
-        self._drop(record._index)
+    def remove_records(self, records: Collection[AttributeRecord]) -> None:
+        gone = set()
+        for record in records:
+            assert isinstance(record, MaAttribute)  # a record of this storage
+            self._document.remove(record._index)
+            gone.add(record._index)
+        for added in (self._attributes, self._added):
+            added[:] = [index for index in added if index not in gone]
 
     def _drop(self, index: int) -> None:
         self._document.remove(index)
@@ -1661,6 +1666,17 @@ class MaScene(SceneStorage):
         self._count_parent(parent, 1)
         return record
 
+    def add_default(self, name: str) -> NodeRecord:
+        document = self._document
+        last = self._nodes[-1] if self._nodes else None
+        if not isinstance(last, MaNode) or not last.is_default:
+            raise NotImplementedError("a first default node")
+        after = document.order([last._index, *last._statements()])[-1]
+        index = document.insert_after(after, f"{document.newline}select -ne :{name};")
+        record = MaNode(document, index, [], self)
+        self._nodes.append(record)
+        return record
+
     def remove_nodes(self, records: Collection[NodeRecord]) -> None:
         for record in records:
             assert isinstance(record, MaNode)  # a record of this storage
@@ -1677,10 +1693,11 @@ class MaScene(SceneStorage):
         for record in records:
             assert isinstance(record, MaNode)  # a record of this storage
             indices = document.order([record._index, *record._statements()])
+            # A statement removed before has no text left
             texts = [document.statement(index) for index in indices]
             for index in indices:
                 document.remove(index)
-            moved = [document.append_after(anchor, text) for text in texts]
+            moved = [document.append_after(anchor, text) for text in texts if text]
             record._index = moved[0]
             record._body = moved[1:]
             record._attributes = []

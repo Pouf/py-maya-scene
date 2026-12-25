@@ -546,7 +546,7 @@ def delete(
                 # Files leave the index off the first instance
                 for prefix in (element, element.replace("iog[0]", "iog", 1)):
                     if name == prefix or name.startswith(f"{prefix}."):
-                        node._record.remove_record(record)
+                        node._record.remove_records([record])
         node._forget_attributes()
     scene._remove_nodes(list(doomed.values()))
 

@@ -323,7 +323,7 @@ class NodeRecord(ABC):
         its long name, or of `old_long`, the file added."""
 
     @abstractmethod
-    def remove_record(self, record: AttributeRecord) -> None: ...
+    def remove_records(self, records: Collection[AttributeRecord]) -> None: ...
 
     @abstractmethod
     def add_record(
@@ -345,10 +345,13 @@ class NodeRecord(ABC):
 
 
 class UnstoredNodeRecord(NodeRecord):
-    """A default node every Maya scene has, which the file does not name."""
+    """A default node every Maya scene has, which the file does not name.
+    `store` gives the node a record in the file, which takes the place of
+    this one, when an edit has something to keep."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, store: Callable[[str], NodeRecord]) -> None:
         self._name = name
+        self._store = store
 
     @property
     def is_default(self) -> bool:
@@ -409,7 +412,7 @@ class UnstoredNodeRecord(NodeRecord):
         return []
 
     def add_attribute(self, attr: Attr) -> None:
-        raise NotImplementedError(f"the file does not name {self.name}")
+        self._store(self._name).add_attribute(attr)
 
     def remove_attributes(self, long_names: Collection[str]) -> None:
         raise NotImplementedError(f"the file does not name {self.name}")
@@ -427,13 +430,13 @@ class UnstoredNodeRecord(NodeRecord):
         raise NotImplementedError(f"the file does not name {self._name}")
 
     def add_size(self, name: str, count: int) -> None:
-        raise NotImplementedError(f"the file does not name {self._name}")
+        self._store(self._name).add_size(name, count)
 
     def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
-        raise NotImplementedError(f"the file does not name {self._name}")
+        self._store(self._name).add_sparse(name, elements)
 
     def add_typed(self, name: str, value_type: str, value: Any) -> None:
-        raise NotImplementedError(f"the file does not name {self._name}")
+        self._store(self._name).add_typed(name, value_type, value)
 
     def drop_mesh(self) -> None:
         raise NotImplementedError(f"the file does not name {self._name}")
@@ -445,7 +448,7 @@ class UnstoredNodeRecord(NodeRecord):
         raise NotImplementedError(f"the file does not name {self._name}")
 
     def set_aliases(self, pairs: list[str]) -> None:
-        raise NotImplementedError(f"the file does not name {self._name}")
+        self._store(self._name).set_aliases(pairs)
 
     def set_mesh(
         self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
@@ -463,8 +466,8 @@ class UnstoredNodeRecord(NodeRecord):
     def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
         raise NotImplementedError(f"the file does not name {self.name}")
 
-    def remove_record(self, record: AttributeRecord) -> None:
-        raise NotImplementedError(f"the file does not name {self.name}")
+    def remove_records(self, records: Collection[AttributeRecord]) -> None:
+        assert not records  # it has none
 
     def add_record(
         self,
@@ -475,7 +478,8 @@ class UnstoredNodeRecord(NodeRecord):
         flags: RecordFlags,
         defaults: RecordFlags,
     ) -> AttributeRecord:
-        raise NotImplementedError(f"the file does not name {self._name}")
+        record = self._store(self._name)
+        return record.add_record(name, kind, kinds, value, flags, defaults)
 
 
 class ReferenceRecord(ABC):
@@ -701,6 +705,10 @@ class SceneStorage(ABC):
     ) -> NodeRecord:
         """Add a node after the last node the file creates, a DAG node when
         `parent` is a name or `transform` says so."""
+
+    @abstractmethod
+    def add_default(self, name: str) -> NodeRecord:
+        """Name a default node of Maya, after the last one the file names."""
 
     @abstractmethod
     def remove_nodes(self, records: Collection[NodeRecord]) -> None: ...

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from ..ascii.values import (
     NUMBERS_PER_STATEMENT,
+    array_words,
     curve_words,
     edits_words,
     int64_words,
@@ -34,8 +35,6 @@ from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
 from ..mel import (
     bare_word,
     check_words,
-    float_literal,
-    number_literal,
     quote,
     raw_literal,
 )
@@ -287,16 +286,9 @@ class _Writer:
         elif tag in (b"I32#", b"DBL#", b"PNT#", b"VEC#", b"MAT#"):
             data = sc.decode_data(tag, raw)
             assert isinstance(data, list)
-            numbers = []
-            for item in data:
-                numbers += list(item) if isinstance(item, tuple) else [item]
-            text = [
-                str(int(n)) if tag == b"I32#" else number_literal(n) for n in numbers
-            ]
-            value = " ".join([str(len(data))] + text)
+            value = array_words(sc.DATA_TYPES[tag], data)
         elif tag == b"FLT#":
-            floats = sc.decode_floats(raw)
-            value = " ".join([str(len(floats))] + [float_literal(f) for f in floats])
+            value = array_words("floatArray", sc.decode_floats(raw))
         elif tag == b"MATR":
             matrix = sc.decode_data(b"MATR", raw)
             assert matrix is not None
