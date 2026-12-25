@@ -73,6 +73,17 @@ class Selection:
         self._entries = [(node, "") for node in nodes]
         self._paths = {}
 
+    def drop(self, nodes: list[Node]) -> None:
+        """Take nodes and those under them out of the selection. Their plugs
+        stay."""
+        gone = set()
+        for node in nodes:
+            gone.update(id(below) for below in self.scene._subtree(node))
+        kept = [
+            entry for entry in self.entries() if entry[1] or id(entry[0]) not in gone
+        ]
+        self._entries = kept
+
     def follow(self, copies: list[tuple[Node, Node, str]]) -> None:
         """Select the copies of the nodes that were selected, as `duplicate`
         and `instance` do, each a node, its copy and the path the copy is

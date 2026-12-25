@@ -4,23 +4,56 @@ and of the UV and colour sets of meshes, measured in Maya 2022 and 2025 on
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from ..binary import geometry as geo
 from ..binary.scene_chunks import float32_or_infinity
 from . import primitives
-from .display import _create
-from .edits import connect_attr, legal_name, named, next_name, set_attr
+from .attributes import _drivers
+from .edits import MEL_WORDS, connect_attr, legal_name, named, next_name, set_attr
 from .flags import check_flags, strings
-from .geometry import _shape_named, faces_of, stored
+from .geometry import (
+    _shape_named,
+    component_of,
+    faces_of,
+    geometry_input,
+    has_history,
+    keep_tags,
+    keep_uvs,
+    point_indices,
+    points_of,
+    stored,
+    tweaks,
+)
 from .names import in_namespace
-from .node_edits import _free_name
+from .node_edits import _free_name, create_named
 from .nodes import _intermediate
 from .set_edits import _connect, _member_plug
-from .transforms import Placement, point, rotation, write
+from .transforms import (
+    IDENTITY,
+    PLACING,
+    Placement,
+    _children,
+    _rotation_part,
+    above_node,
+    check_driven,
+    decompose,
+    inverse,
+    maya_angles,
+    multiply,
+    parent_matrix,
+    point,
+    product,
+    rotation,
+    scaling,
+    translation,
+    write,
+)
 
 if TYPE_CHECKING:
     from ..models.node import Node
+    from ..storage.base import Geometry
     from .connections import Wiring
     from .names import Names
 
@@ -62,117 +95,561 @@ def curve(
         numbers += [number * linear for number in position[:3]]
     shape_name = next_name(scene, "curveShape")
     holder_name = named(names, flags, "curve")
-    holder = _create(names, wiring, "transform", holder_name)
-    shape = _create(names, wiring, "nurbsCurve", shape_name, names.name(holder))
+    holder = create_named(names, wiring, "transform", holder_name)
+    shape = create_named(names, wiring, "nurbsCurve", shape_name, names.name(holder))
     value = geo.NurbsCurve(degree, count - degree, 0, False, 3, knots, numbers)
     scene._set_geometry(shape, value)
     return holder
 
 
-_IDENTITY_FLAGS = ("apply", "translate", "rotate", "scale", "preserveNormals", "normal")
+# `jointOrient` counts as none on a transform and is refused on a joint
+_IDENTITY_FLAGS = (
+    "apply",
+    "translate",
+    "rotate",
+    "scale",
+    "jointOrient",
+    "preserveNormals",
+    "normal",
+)
+# The placing values a freeze takes, by the flag of the same name
+_FROZEN = ("translate", "rotate", "scale")
+# What stores a change worked out before
+Change = Callable[[], None]
 
 
 def make_identity(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
-    """Reset the placing values of transforms, or with `apply` freeze them:
-    the points of the curves and surfaces under the node take its matrix
-    and its pivots stay where they are."""
+    """Reset the placing values of transforms, or with `apply` freeze the
+    translation, rotation and scale asked, all three when none is. The
+    transforms under the node are frozen too. The points of meshes, curves
+    and surfaces stay where they are in the world, and so do the pivots. A
+    joint keeps its translation, its rotation goes to its joint orient and
+    its scale to the translations of the joints under it."""
     check_flags("makeIdentity", flags, _IDENTITY_FLAGS)
     if flags.get("normal"):
         raise NotImplementedError("makeIdentity normal")
     names = wiring.names
-    asked = [bool(flags.get(f)) for f in ("translate", "rotate", "scale")]
-    for word in strings(args):
-        node, _ = names.one(word)
-        if not node.is_transform or node.type == "joint":
-            raise NotImplementedError(f"makeIdentity of {word}, no transform")
-        if not flags.get("apply"):
-            write(wiring, node, _reset({}))
+    asked = [name for name in _FROZEN if flags.get(name)] or list(_FROZEN)
+    nodes = [names.one(word)[0] for word in strings(args)]
+    for node in nodes:
+        _check_skinned(wiring, node)
+    # A node that is refused is refused before one changes
+    plans = [_frozen(wiring, node, asked, flags) for node in nodes]
+    above: set[str] = set()
+    for node in nodes:
+        if node.path in above:
+            # Maya then moves the points of the child
+            raise NotImplementedError(f"makeIdentity of {node.name} after a child")
+        parts = node.path.split("|")
+        above.update("|".join(parts[:count]) for count in range(2, len(parts)))
+    for place, node in enumerate(nodes):
+        # What froze before may have changed the values of a later node
+        plan = plans[0] if place == 0 else _frozen(wiring, node, asked, flags)
+        for change in plan:
+            change()
+
+
+def _frozen(
+    wiring: Wiring, node: Node, asked: list[str], flags: dict[str, Any]
+) -> list[Change]:
+    """What `makeIdentity` does to a node and to those under it, worked out
+    before anything changes."""
+    if not node.is_transform:
+        raise NotImplementedError(f"makeIdentity of {node.name}, no transform")
+    if node.type == "joint":
+        if not flags.get("apply") or flags.get("jointOrient"):
+            raise NotImplementedError(f"makeIdentity of the joint {node.name}")
+        return _freeze_joint(wiring, node, asked, [1.0, 1.0, 1.0])
+    if flags.get("apply"):
+        return _freeze(wiring, node, asked, IDENTITY, IDENTITY)
+    return [_written(wiring, node, _at_rest())]
+
+
+def _written(wiring: Wiring, node: Node, values: dict[str, list[float]]) -> Change:
+    """What sets placing values, refused now when they cannot be."""
+    check_driven(wiring, node, values)
+    return partial(write, wiring, node, values)
+
+
+def _check_skinned(wiring: Wiring, node: Node) -> None:
+    """Refuse a node with a joint of a skin cluster in it, as Maya."""
+    for below in node.scene._subtree(node):
+        if below.type != "joint":
             continue
-        values = Placement(wiring, node).values
-        kept = {"translate": [0.0] * 3, "rotate": [0.0] * 3, "scale": [1.0] * 3}
-        for flag, attribute in zip(asked, ("translate", "rotate", "scale")):
-            if any(asked) and not flag and list(values[attribute]) != kept[attribute]:
-                # Maya moves the frozen part into the pivots its own way
-                raise NotImplementedError("makeIdentity of some of the values")
-        _freeze(wiring, node)
+        for _, source, destination in wiring.entries(below):
+            if source.node is below and destination.node.type == "skinCluster":
+                raise RuntimeError(
+                    "Freeze Transform or Reset Transform was not applied because "
+                    f"node {wiring.names.name(below)} is a joint and has skin attached."
+                )
 
 
-def _reset(pivots: dict[str, list[float]]) -> dict[str, list[float]]:
-    zero = [0.0, 0.0, 0.0]
-    values = {
-        "translate": zero,
-        "rotate": zero,
-        "scale": [1.0, 1.0, 1.0],
-        "shear": zero,
-        "rotatePivot": zero,
-        "scalePivot": zero,
-        "rotatePivotTranslate": zero,
-        "scalePivotTranslate": zero,
-    }
-    values.update(pivots)
-    return values
+def _check_asked(
+    wiring: Wiring, node: Node, placed: Placement, name: str, asked: list[str]
+) -> list[str]:
+    """Refuse a value to freeze that is locked or connected, as Maya.
+    Returns the attributes one connection drives whole, which Maya leaves."""
+    held = []
+    for attribute in asked:
+        for child in _children(attribute):
+            plug = node.attr(child)
+            if plug.locked:
+                raise RuntimeError(
+                    f"Freeze Transform was not applied because {name}.{child} is locked."
+                )
+            for driven, _ in _drivers(wiring, plug):
+                if len(driven._path) == len(plug._path):
+                    raise RuntimeError(
+                        f"Freeze Transform was not applied because {name}.{child} "
+                        "has incoming connection."
+                    )
+                if list(placed.values[attribute]) != list(PLACING[attribute]):
+                    # Maya freezes the points through a value that stays
+                    raise NotImplementedError(
+                        f"makeIdentity with {name}.{attribute} driven"
+                    )
+                held.append(attribute)
+    return held
 
 
-def _freeze(wiring: Wiring, node: Node) -> None:
+def _check_free(wiring: Wiring, node: Node, name: str, attribute: str) -> None:
+    """Refuse a value a freeze changes on the way that is locked or
+    connected, which is not measured."""
+    for child in _children(attribute):
+        plug = node.attr(child)
+        if plug.locked or _drivers(wiring, plug):
+            raise NotImplementedError(f"makeIdentity with {name}.{child} held")
+
+
+def _freeze_joint(
+    wiring: Wiring, node: Node, asked: list[str], grown: list[float]
+) -> list[Change]:
+    """What freezes a joint, then the joints under it. `grown` is the scale
+    the joint above lost, which the translation takes. The rotation goes to
+    the joint orient, measured in Maya 2022 and 2025."""
     placed = Placement(wiring, node)
     v = placed.values
-    if any(v["rotateAxis"]):
-        raise NotImplementedError(
-            f"makeIdentity of {node.name}, which has a rotate axis"
+    name = wiring.names.name(node)
+    turned = [a for a in asked if a != "translate"]
+    _check_asked(wiring, node, placed, name, turned)
+    values: dict[str, list[float]] = {}
+    if grown != [1.0, 1.0, 1.0]:
+        _check_free(wiring, node, name, "translate")
+        values["translate"] = [a * b for a, b in zip(v["translate"], grown)]
+    if "rotate" in asked and any(v["rotate"]):
+        _check_free(wiring, node, name, "jointOrient")
+        whole = multiply(
+            rotation(v["rotate"], placed.order), rotation(v["jointOrient"])
         )
-    shapes = []
+        values["rotate"] = [0.0, 0.0, 0.0]
+        values["jointOrient"] = maya_angles(whole, 0)
+    lost = [1.0, 1.0, 1.0]
+    if "scale" in asked and list(v["scale"]) != lost:
+        lost = list(v["scale"])
+        values["scale"] = [1.0, 1.0, 1.0]
+    changes = [_written(wiring, node, values)]
+    for child in node.children:
+        if child.type != "joint":
+            # Not measured with other nodes under a joint
+            raise NotImplementedError(f"makeIdentity of {name}, above {child.name}")
+        changes += _freeze_joint(wiring, child, asked, lost)
+    return changes
+
+
+def _at_rest() -> dict[str, list[float]]:
+    """The placing values `makeIdentity` puts back."""
+    return {name: list(v) for name, v in PLACING.items() if name != "rotateAxis"}
+
+
+def _freeze(
+    wiring: Wiring,
+    node: Node,
+    asked: list[str],
+    was_above: Sequence[float],
+    above: Sequence[float],
+) -> list[Change]:
+    """What freezes a transform, then those under it. `was_above` and
+    `above` are the matrices of what is above the node before and after,
+    from the parent of the first node frozen. The values not asked stay, the
+    shear always goes, and the pivots go where they were, the rotate pivot
+    through the rotation that stays, the scale pivot through the scale too,
+    their translations making up for it."""
+    placed = Placement(wiring, node)
+    name = wiring.names.name(node)
+    if placed.joint or any(placed.values["rotateAxis"]):
+        raise NotImplementedError(f"makeIdentity of {name}, a joint or a rotate axis")
+    if len(node.paths) > 1:
+        raise NotImplementedError(f"makeIdentity of {name}, an instance")
+    if not placed.inherits or list(placed.offset) != list(IDENTITY):
+        raise NotImplementedError(f"makeIdentity of {name}, placed by more than values")
+    held = _check_asked(wiring, node, placed, name, asked)
+    was_world = multiply(placed.matrix(), was_above)
+    back = inverse(above)
+    # Where the pivots are, in the parent as it is now
+    turning = point(placed.pivot("rotatePivot", was_above), back)
+    scaling_point = point(placed.pivot("scalePivot", was_above), back)
+    kept = _at_rest()
+    for attribute in _FROZEN:
+        if attribute not in asked:
+            kept[attribute] = list(placed.values[attribute])
+    if not all(kept["scale"]):
+        raise NotImplementedError(f"makeIdentity of {name}, of no scale")
+    unturn = inverse(rotation(kept["rotate"], placed.order))
+    reach = [a - b for a, b in zip(turning, kept["translate"])]
+    rotate_pivot = point(reach, unturn)
+    between = point([a - b for a, b in zip(scaling_point, turning)], unturn)
+    before_turn = [a + b for a, b in zip(between, rotate_pivot)]
+    scale_pivot = [a / b for a, b in zip(before_turn, kept["scale"])]
+    kept["rotatePivot"] = rotate_pivot
+    kept["rotatePivotTranslate"] = [a - b for a, b in zip(reach, rotate_pivot)]
+    kept["scalePivot"] = scale_pivot
+    kept["scalePivotTranslate"] = [a - b for a, b in zip(before_turn, scale_pivot)]
+    placed.values.update({key: (n[0], n[1], n[2]) for key, n in kept.items()})
+    world = multiply(placed.matrix(), above)
+    through = multiply(was_world, inverse(world))
+    changes = []
+    below = []
     for child in node.children:
         if not child._is_shape:
-            # Maya freezes the transforms under it too, and their meshes
-            raise NotImplementedError(
-                f"makeIdentity of {node.name}, which has children"
-            )
-        if _intermediate(child):
+            below.append(child)
+        elif not _intermediate(child):
+            changes.append(_shape_frozen(wiring, child, through))
+    # The values that stay may be driven
+    given = {}
+    for attribute, value in kept.items():
+        if attribute not in _FROZEN or (attribute in asked and attribute not in held):
+            given[attribute] = value
+    changes.append(_written(wiring, node, given))
+    for child in below:
+        if not child.is_transform:
+            raise NotImplementedError(f"makeIdentity above {child.name}, no transform")
+        changes += _freeze(wiring, child, asked, was_world, world)
+    return changes
+
+
+def _shape_frozen(wiring: Wiring, shape: Node, through: list[float]) -> Change:
+    """What takes the points of a shape through a matrix as its transform
+    is frozen."""
+    name = f"makeIdentity of {shape.name}"
+    if len(shape.paths) > 1:
+        raise NotImplementedError(f"{name}, an instance")
+    if shape.type == "locator":
+        _check_free(wiring, shape, shape.name, "localPosition")
+        plug = shape.attr("localPosition")
+        linear = shape.scene.units.size("linear")
+        place = point([number * linear for number in plug.value], through)
+        return partial(plug._write, tuple(number / linear for number in place))
+    if has_history(wiring, shape):
+        # Maya adds a node to the history
+        raise NotImplementedError(f"{name}, which has history")
+    geometry = stored(wiring, shape)
+    mesh = isinstance(geometry, geo.Mesh)
+    if isinstance(geometry, geo.Mesh):
+        if geometry.normals:
+            raise NotImplementedError(f"{name}, with stored normals")
+        # A mirror turns the faces over, which `decompose` refuses
+        decompose(through)
+    elif isinstance(geometry, geo.Lattice) or geometry.dimension != 3:
+        raise NotImplementedError(f"{name}, a {shape.type}")
+    moves = {}
+    for index, place in enumerate(points_of(shape, geometry, mesh)):
+        moves[index] = point(place, through)
+    return _points_stored(wiring, shape, geometry, moves, name)
+
+
+def _points_stored(
+    wiring: Wiring,
+    shape: Node,
+    geometry: Geometry,
+    moves: dict[int, list[float]],
+    name: str,
+    placed: bool = False,
+) -> Change:
+    """What puts points of a shape at new places in its own space. `name` is
+    the edit, for the shapes refused."""
+    if isinstance(geometry, geo.Mesh):
+        # The tweaks of a mesh go on top of what its history makes
+        return partial(_tweak_mesh, wiring, shape, geometry, moves, placed)
+    if has_history(wiring, shape):
+        raise NotImplementedError(f"{name}, which has history")
+    if isinstance(geometry, geo.Lattice):
+        raise NotImplementedError(f"{name}, a lattice")
+    if shape.attr("cp")._element_indices():
+        raise NotImplementedError(f"{name}, which has tweaks")
+    if isinstance(geometry, geo.NurbsSurface) and geometry.trim != b"N":
+        raise NotImplementedError(f"{name}, which is trimmed")
+    moved = _placed_points(geometry, moves)
+    return partial(shape.scene._set_geometry, shape, moved)
+
+
+def _held_tweaks(wiring: Wiring, shape: Node) -> set[int]:
+    """The vertices whose tweak is locked or connected, which Maya leaves
+    where they are."""
+    plug = shape.attr("pt")
+    locks = {}
+    for record, path in plug._records():
+        index = path[0][1]
+        # The flags of a record of several tweaks are those of the multi
+        if len(path) == 1 and index is not None and index[0] == index[1]:
+            if record.flags.locked is not None:
+                locks[index[0]] = record.flags.locked
+    held = {index for index, locked in locks.items() if locked}
+    for driven, _ in _drivers(wiring, plug):
+        index = driven._path[0][1]
+        if index is not None:
+            held.update(range(index[0], index[1] + 1))
+    return held
+
+
+def _tweak_mesh(
+    wiring: Wiring,
+    shape: Node,
+    mesh: geo.Mesh,
+    moves: dict[int, list[float]],
+    placed: bool = False,
+) -> None:
+    """Put vertices of a mesh at new places in its own space, in
+    centimetres. Maya leaves the vertices as they are and stores the moves
+    as tweaks in 32 bit floats, the tweak a vertex had plus the move from
+    where it was, or with `placed` the new place minus the vertex. The
+    tweaks up to the last one are all written, at zero for a vertex with
+    none."""
+    plug = shape.attr("pt")
+    if plug.locked:
+        return
+    single = float32_or_infinity
+    linear = shape.scene.units.size("linear")
+    had = tweaks(shape)
+    held = _held_tweaks(wiring, shape)
+    moves = {index: place for index, place in moves.items() if index not in held}
+    if not moves:
+        return
+    values = []
+    for index in range(max(list(had) + list(moves)) + 1):
+        tweak = list(had.get(index, (0.0, 0.0, 0.0)))
+        if index in moves:
+            for axis in range(3):
+                vertex = single(mesh.points[index * 3 + axis])
+                new = moves[index][axis]
+                if placed:
+                    moved = single(single(new) - vertex)
+                else:
+                    was = single(tweak[axis] * linear)
+                    moved = single(was + single(new - single(vertex + was)))
+                tweak[axis] = moved / linear
+        values.append((tweak[0], tweak[1], tweak[2]))
+    plug._replace_elements(values)
+
+
+_POINT_FLAGS = {
+    "move": ("relative", "absolute", "objectSpace", "worldSpace", "localSpace"),
+    "rotate": ("relative", "absolute", "objectSpace", "worldSpace", "pivot"),
+    "scale": ("relative", "absolute", "objectSpace", "worldSpace", "pivot"),
+}
+
+
+def _about(pivot: Sequence[float], change: list[float]) -> list[float]:
+    """The matrix of a change about a point."""
+    back = translation(-pivot[0], -pivot[1], -pivot[2])
+    return product(back, change, translation(pivot[0], pivot[1], pivot[2]))
+
+
+def _points_change(
+    command: str,
+    wiring: Wiring,
+    holder: Node,
+    world: list[float],
+    numbers: list[float],
+    flags: dict[str, Any],
+) -> list[float]:
+    """The matrix the points of a shape go through, in the shape's own
+    space. `world` is the world matrix of the transform `holder` above the
+    shape. `rotate` and `scale` are about the pivot of the transform along
+    its own axes, or those of the world with `worldSpace`, and `pivot` gives
+    another point of the world. Measured in Maya 2022 and 2025 with every
+    mix of the flags."""
+    units = wiring.names.scene.units
+    length = units.size("linear")
+    in_world = bool(flags.get("worldSpace"))
+    back = inverse(world)
+    if command == "move":
+        offset = [number * length for number in numbers]
+        if flags.get("objectSpace") and not in_world:
+            return translation(*offset)
+        if flags.get("localSpace") and not in_world:
+            # By an offset in the space the transform is in
+            above = parent_matrix(wiring, holder.path)
+            offset = point(offset, _rotation_part(above))
+        # By an offset in the world
+        return product(world, translation(*offset), back)
+    pivot = flags.get("pivot")
+    if pivot is None:
+        placed = Placement(wiring, holder)
+        above = above_node(wiring, placed, holder.path)
+        middle = placed.pivot(f"{command}Pivot", above)
+    else:
+        middle = [float(number) * length for number in pivot]
+    if command == "scale":
+        change = scaling(*numbers)
+        if in_world and not flags.get("objectSpace"):
+            # Along the axes of the world
+            return product(world, _about(middle, change), back)
+        return _about(point(middle, back), change)
+    angles = [number * units.size("angle") for number in numbers]
+    if in_world and not flags.get("relative"):
+        # About the axes of the world
+        return product(world, _about(middle, rotation(angles)), back)
+    if in_world:
+        # Maya reads the angles from the turn as the transform's matrix
+        # gives it, scale and shear left in
+        frame = _rotation_part(world)
+        angles = maya_angles(product(frame, rotation(angles), inverse(frame)), 0)
+    # A turn about the axes of the transform that keeps lengths in the world
+    turned = decompose(world)[2]
+    change = product(inverse(turned), rotation(angles), turned)
+    return product(world, _about(middle, change), back)
+
+
+def transform_points(
+    command: str,
+    wiring: Wiring,
+    numbers: list[float],
+    words: list[str],
+    flags: dict[str, Any],
+) -> list[Change]:
+    """What stores a `move`, `rotate` or `scale` of points named as
+    components (`rope.cv[1:3]`, `ball.vtx[*]`), worked out for every word
+    before anything changes. A point two words name changes once."""
+    check_flags(command, flags, _POINT_FLAGS[command])
+    if len(numbers) != 3:
+        raise NotImplementedError(f"{command} of points with {len(numbers)} numbers")
+    asked: dict[int, tuple[Node, str, Geometry, list[int]]] = {}
+    for word in words:
+        shape, path, kind, brackets = component_of(wiring.names, word)
+        if id(shape) not in asked:
+            asked[id(shape)] = (shape, path, stored(wiring, shape), [])
+        _, _, geometry, order = asked[id(shape)]
+        order += point_indices(geometry, kind, brackets, word)
+    length = wiring.names.scene.units.size("linear")
+    to_place = command == "move" and not flags.get("relative")
+    changes = []
+    for shape, path, geometry, order in asked.values():
+        name = f"{command} of the points of {shape.name}"
+        holder = shape.parent
+        if holder is None or len(shape.paths) > 1:
+            raise NotImplementedError(f"{name}, an instance")
+        world = parent_matrix(wiring, path)
+        moves = {}
+        if to_place:
+            place = [number * length for number in numbers]
+            own = flags.get("objectSpace") or flags.get("localSpace")
+            if flags.get("worldSpace") or not own:
+                place = point(place, inverse(world))
+            for index in order:
+                moves[index] = place
+        else:
+            change = _points_change(command, wiring, holder, world, numbers, flags)
+            found = points_of(shape, geometry, isinstance(geometry, geo.Mesh))
+            for index in order:
+                moves[index] = point(found[index], change)
+        changes.append(_points_stored(wiring, shape, geometry, moves, name, to_place))
+    return changes
+
+
+def scale_under(
+    wiring: Wiring,
+    numbers: list[float],
+    words: list[str],
+    flags: dict[str, Any],
+    first: list[Change],
+) -> None:
+    """`scale -worldSpace` of transforms by factors that differ. Maya leaves
+    the transforms as they are and scales the points of every mesh, curve
+    and surface under them along the axes of the world, about the scale
+    pivot of the one named or `pivot`, measured in Maya 2022 and 2025. The
+    points named go `first`, then the nodes from the last one named."""
+    check_flags("scale", flags, ("relative", "absolute", "worldSpace", "pivot"))
+    nodes: list[Node] = []
+    for word in words:
+        for node, _ in wiring.names.pick(word):
+            if node not in nodes:
+                nodes.append(node)
+    for node in nodes:
+        # Refused before a point moves
+        _scaled_under(wiring, node, numbers, flags)
+    for change in first:
+        change()
+    for node in reversed(nodes):
+        for change in _scaled_under(wiring, node, numbers, flags):
+            change()
+
+
+def _scaled_under(
+    wiring: Wiring, node: Node, numbers: list[float], flags: dict[str, Any]
+) -> list[Change]:
+    scene = node.scene
+    placed = Placement(wiring, node)
+    if flags.get("pivot") is not None:
+        length = scene.units.size("linear")
+        middle = [float(number) * length for number in flags["pivot"]]
+    else:
+        above = above_node(wiring, placed, node.path)
+        middle = placed.pivot("scalePivot", above)
+    whole = _about(middle, scaling(*numbers))
+    changes = []
+    for shape in scene._subtree(node):
+        # Locators, cameras and lights stay
+        if not geometry_input(shape) or _intermediate(shape):
             continue
-        geometry = stored(wiring, child)
-        if (
-            not isinstance(geometry, (geo.NurbsCurve, geo.NurbsSurface))
-            or geometry.dimension != 3
-        ):
-            raise NotImplementedError(f"makeIdentity of the {child.type} {child.name}")
-        if isinstance(geometry, geo.NurbsSurface) and geometry.trim != b"N":
-            raise NotImplementedError(f"makeIdentity of {child.name}, which is trimmed")
-        if child.attr("cp")._element_indices():
-            raise NotImplementedError(f"makeIdentity of {child.name}, which has tweaks")
-        shapes.append((child, geometry))
-    matrix = placed.matrix()
-    for shape, geometry in shapes:
-        node.scene._set_geometry(shape, _moved(geometry, matrix))
-    # The pivots stay where they are in the parent
-    t, rpt = v["translate"], v["rotatePivotTranslate"]
-    rp = list(v["rotatePivot"])
-    rotate_pivot = [a + b + c for a, b, c in zip(rp, rpt, t)]
-    turned = _about(rotation(v["rotate"], placed.order), rp)
-    scale_point = [a + b for a, b in zip(v["scalePivot"], v["scalePivotTranslate"])]
-    moved = point(scale_point, turned)
-    scale_pivot = [a + b + c for a, b, c in zip(moved, rpt, t)]
-    write(
-        wiring, node, _reset({"rotatePivot": rotate_pivot, "scalePivot": scale_pivot})
-    )
+        name = f"scale of the points of {shape.name}"
+        if len(shape.paths) > 1:
+            raise NotImplementedError(f"{name}, an instance")
+        world = parent_matrix(wiring, shape.path)
+        change = product(world, whole, inverse(world))
+        geometry = stored(wiring, shape)
+        moves = {}
+        found = points_of(shape, geometry, isinstance(geometry, geo.Mesh))
+        for index, place in enumerate(found):
+            moves[index] = point(place, change)
+        changes.append(_points_stored(wiring, shape, geometry, moves, name))
+    return changes
 
 
-def _about(turn: list[float], pivot: list[float]) -> list[float]:
-    """A rotation about a point."""
-    moved = list(turn)
-    origin = point([-p for p in pivot], turn)
-    moved[12:15] = [a + b for a, b in zip(origin, pivot)]
-    return moved
+def _placed_points(
+    geometry: geo.NurbsCurve | geo.NurbsSurface, moves: dict[int, list[float]]
+) -> geo.NurbsCurve | geo.NurbsSurface:
+    """A curve or a surface with control points at new places."""
+    size = geometry.dimension + geometry.rational
+    values = list(geometry.points)
+    for index, moved in moves.items():
+        if geometry.dimension == 2 and abs(moved[2]) > 1e-12:
+            raise NotImplementedError("a flat curve that leaves its plane")
+        for target in _repeats(geometry, index):
+            start = target * size
+            values[start : start + geometry.dimension] = moved[: geometry.dimension]
+    return geometry._replace(points=values)
 
 
-def _moved(geometry: Any, matrix: list[float]) -> Any:
-    """The geometry with its points through the matrix, weights kept."""
-    rational = geometry.rational
-    size = geometry.dimension + rational
-    numbers = list(geometry.points)
-    for start in range(0, len(numbers), size):
-        x, y, z = point(numbers[start : start + 3], matrix)
-        numbers[start : start + 3] = [x, y, z]
-    return geometry._replace(points=numbers)
+def _repeats(geometry: geo.NurbsCurve | geo.NurbsSurface, index: int) -> list[int]:
+    """A control point with those that follow it, the first points a
+    periodic curve or surface repeats at its end."""
+    if isinstance(geometry, geo.NurbsCurve):
+        if geometry.form == 2 and index < geometry.degree:
+            return [index, geometry.spans + index]
+        return [index]
+    row = geometry.spans_v + geometry.degree_v
+    u, v = divmod(index, row)
+    along = [u]
+    if geometry.form_u == 2 and u < geometry.degree_u:
+        along.append(geometry.spans_u + u)
+    across = [v]
+    if geometry.form_v == 2 and v < geometry.degree_v:
+        across.append(geometry.spans_v + v)
+    found = []
+    for a in along:
+        for b in across:
+            found.append(a * row + b)
+    return found
 
 
 # Colour set representations by name, as `polyColorSet` takes them
@@ -587,6 +1064,14 @@ _PLANE_VALUES = {
 }
 
 
+def _size(flags: dict[str, Any], name: str, linear: float) -> float:
+    """A size flag in centimetres. Maya makes a size that is not given a
+    centimetre, whatever the scene's unit."""
+    if flags.get(name) is None:
+        return 1.0
+    return float(flags[name]) * linear
+
+
 def poly_plane(
     names: Names, wiring: Callable[[], Wiring], flags: dict[str, Any]
 ) -> tuple[Node, list[str]]:
@@ -598,8 +1083,8 @@ def poly_plane(
     linear = names.scene.units.size("linear")
     axis = [float(v) for v in flags.get("axis", (0, 1, 0))]
     mesh, tags = primitives.plane(
-        float(flags.get("width", 1.0)) * linear,
-        float(flags.get("height", 1.0)) * linear,
+        _size(flags, "width", linear),
+        _size(flags, "height", linear),
         int(flags.get("subdivisionsX", 10)),
         int(flags.get("subdivisionsY", 10)),
         (axis[0], axis[1], axis[2]),
@@ -652,7 +1137,7 @@ def poly_sphere(
     high = flags.get("subdivisionsHeight", flags.get("subdivisionsY", 20))
     linear = names.scene.units.size("linear")
     mesh = primitives.sphere(
-        float(flags.get("radius", 1.0)) * linear,
+        _size(flags, "radius", linear),
         int(around),
         int(high),
         int(flags.get("createUVs", 2)),
@@ -672,9 +1157,9 @@ def poly_cube(
     _check_axis("polyCube", flags)
     linear = names.scene.units.size("linear")
     mesh, tags = primitives.cube(
-        float(flags.get("width", 1.0)) * linear,
-        float(flags.get("height", 1.0)) * linear,
-        float(flags.get("depth", 1.0)) * linear,
+        _size(flags, "width", linear),
+        _size(flags, "height", linear),
+        _size(flags, "depth", linear),
         int(flags.get("createUVs", 3)),
     )
     return _primitive(names, wiring, flags, "polyCube", "pCube", mesh, tags)
@@ -698,23 +1183,17 @@ def _primitive(
     if history:
         _check_name(flags)
         # Maya makes the creator node first
-        creator = _create(names, wiring, kind, next_name(scene, kind))
+        creator = create_named(names, wiring, kind, next_name(scene, kind))
     holder, shape = _transform_and_shape(names, wiring, flags, default, "mesh")
     name = names.name(shape)
     set_attr(wiring(), (f"{name}.visibility",), {"keyable": False})
     set_attr(wiring(), (f"{name}.visibleInReflections", True), {})
     set_attr(wiring(), (f"{name}.visibleInRefractions", True), {})
-    if not history and tags:
-        scene._add_size(shape, "gtag", len(tags))
-        for index, (tag, texts) in enumerate(tags):
-            plug = f"{name}.componentTags[{index}].componentTagName"
-            set_attr(wiring(), (plug, tag), {"type": "string"})
-            shape.attr(f"gtag[{index}].gtagcmp")._store_data(texts, "componentList")
+    if not history:
+        keep_tags(shape, tags)
     set_attr(wiring(), (f"{name}.uvSet[0].uvSetName", "map1"), {"type": "string"})
-    spread = mesh.uv_sets[0][1]
-    if not history and spread:
-        pairs = [(spread[i], spread[i + 1]) for i in range(0, len(spread), 2)]
-        shape.attr("uvst[0].uvsp")._replace_elements(pairs)
+    if not history:
+        keep_uvs(shape, mesh)
     set_attr(wiring(), (f"{name}.currentUVSet", "map1"), {"type": "string"})
     set_attr(wiring(), (f"{name}.displayColorChannel", "Diffuse"), {"type": "string"})
     for multiplier in (
@@ -771,7 +1250,7 @@ def make_circle(
         if flags.get(f"center{axis}") is not None:
             center[index] = float(flags[f"center{axis}"]) * linear
     curve = primitives.circle(
-        float(flags.get("radius", 1.0)) * linear,
+        _size(flags, "radius", linear),
         (normal[0], normal[1], normal[2]),
         (center[0], center[1], center[2]),
         int(flags.get("sections", 8)),
@@ -781,7 +1260,7 @@ def make_circle(
     if flags.get("constructionHistory", True):
         _check_name(flags)
         # Maya makes the creator node first
-        creator = _create(
+        creator = create_named(
             names, wiring, "makeNurbCircle", next_name(scene, "makeNurbCircle")
         )
     holder, shape = _transform_and_shape(
@@ -818,6 +1297,9 @@ def _transform_and_shape(
     """A transform named after `name` or `default` with a number, and its
     shape named as Maya names it, `Shape` before the number."""
     scene = names.scene
+    if flags.get("name") in MEL_WORDS:
+        # Maya names the shape after the word
+        raise NotImplementedError(f"the name {flags['name']}, a word of MEL")
     if flags.get("name"):
         # A name only a node under another parent has is kept
         base = in_namespace(names, legal_name(str(flags["name"])))
@@ -825,12 +1307,14 @@ def _transform_and_shape(
     else:
         transform = next_name(scene, in_namespace(names, default))
     stem = transform.rstrip("0123456789")
-    holder = _create(names, wiring, "transform", transform)
+    holder = create_named(names, wiring, "transform", transform)
     shape_name = f"{stem}Shape{transform[len(stem) :]}"
     if flags.get("name"):
         # A name given goes whole before `Shape`, with the number it got
         shape_name = f"{transform}Shape"
-    return holder, _create(names, wiring, shape_type, shape_name, names.name(holder))
+    return holder, create_named(
+        names, wiring, shape_type, shape_name, names.name(holder)
+    )
 
 
 def _set_given(

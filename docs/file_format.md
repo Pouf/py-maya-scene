@@ -756,8 +756,13 @@ Measured by renaming nodes in Maya and saving:
   also with `-shortNames`. With no `-multi` a multi goes by its name alone.
   `[*]` names a multi as no index does. `listAttr -multi -string` on a node
   gives the elements of the multis the pattern matches.
-- `listAttr -visible` leaves out hidden attributes. `-settable` with
-  `-userDefined` or `-keyable` leaves none out, locked or connected.
+- `listAttr -visible` leaves out hidden attributes. `-settable` leaves no
+  added attribute out, locked or connected. It goes by a flag Maya keeps
+  with each attribute and tells in no other query: most message
+  attributes lack it (`message`, `borderConnections`), and a few others
+  (`instObjGroups`, `dagSetMembers`, the `apply` of animation curves),
+  while outputs Maya computes have it (`boundingBox`, `worldMatrix`). The
+  flag was dumped for a new node of each type in Maya 2022 and 2025.
   `attributeQuery -range` gives the minimum then the maximum and fails
   with "Can only query -range for attributes with both a min and a max
   value." without both, `-enum` tells an enum, `-numberOfChildren` gives
@@ -768,7 +773,7 @@ Measured by renaming nodes in Maya and saving:
   `about -apiVersion` holds the update of the Maya running (20250301),
   which files do not tell.
 - `addAttr -proxy` makes an attribute with the type, default, limits and
-  enum names of the plug named, flagged `-uap`, keyable unless told
+  enum names of the plug named, those of its node type too, flagged `-uap`, keyable unless told
   otherwise, and connects that plug to it. `getAttr -keyable` of the proxy
   follows the plug named, `setAttr` on it sets that plug within its limits,
   and a plug with no such attribute fails with "The transform 'shown' has
@@ -805,6 +810,21 @@ Measured by renaming nodes in Maya and saving:
 - `delete -constructionHistory` of a transform deletes the history of every
   shape under it, at any depth. `cutKey -clear` answers 0 in a batch
   session, whatever it cut.
+- The history of a shape is what makes its geometry. `delete
+  -constructionHistory` leaves the other connections into it alone, the
+  curve of its visibility or its display layer.
+- `delete -constructionHistory` leaves the shape of a primitive exactly
+  as the primitive made with no history has it: a mesh with its points,
+  UVs and component tags, a curve with its `tweak` off. The creator node
+  goes, unless it makes another shape. `delete` of the creator node
+  itself leaves the mesh without the component tags. `duplicate` of a
+  shape with history gives the copy what the history makes and no
+  history, with the component tags in Maya 2025 and without them in Maya
+  2022, and the original keeps its own. The `axis` of a creator and the
+  `normal` of a circle are lengths, 10 for the y axis in a scene in
+  millimetres.
+- `parent` that keeps a node's place sets the numbers that are free and
+  leaves a connected one to what drives it.
 - `setKeyframe -time` takes several times and keys each, answering how many
   keys it set. `bakeResults -time` given text fails with "Invalid arguments
   for flag 'time'.  Expected (time, [time]), got str".
@@ -1182,8 +1202,7 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   `-string` takes patterns of the attribute's own long name and
   `-shortNames` gives the short names of the multis and of the attribute.
   `-multi` lists the elements Maya made, which depends on what was asked
-  before, and `-settable` keeps outputs Maya computes and leaves out some
-  plugs that take values.
+  before.
 - `addAttr -query` answers in centimetres, radians and seconds. A nice name
   the file does not give is `""`, enum names and categories that are not
   set are `None`, a top attribute is its own `-parent`. `-dataType` of a
@@ -1212,9 +1231,14 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   'x' past its maximum value of 5."), unless `-clamp` is given. The limits
   of an enum are its first and last fields, and a number between two
   fields is taken.
-- A locked plug, a plug under a locked one and a connected plug raise
-  `RuntimeError` ("The attribute 'x' is locked or connected and cannot be
-  modified."). A plug an animation curve drives takes the value. Maya saves
+- A locked plug, a plug under a locked one, one of an element of a locked
+  multi and a connected plug raise `RuntimeError` ("The attribute 'x' is
+  locked or connected and cannot be modified."). A compound with a child
+  that is locked or connected raises "A child attribute of 'x' is locked
+  or connected and cannot be modified." and no child changes. The message
+  names the node with no path and the plug by its long name, without the
+  compounds above it but for elements, `ramp1.colorEntryList[0].colorG`.
+  A plug an animation curve drives takes the value. Maya saves
   it with `setAttr -av` and shows it until it reads the curve again.
 - A multi with no index raises ("is a multi. Its values must be set
   individually."), and an element the file does not hold yet is added.
@@ -1239,7 +1263,10 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   its end (`grpB` gives `grpB1`), while a name used under another parent is
   kept. A namespace the scene lacks is dropped, characters names cannot
   have become `_`, digits at the start go, and a name left empty raises
-  "New name has no legal characters.". The nodes Maya makes in every
+  "New name has no legal characters.". No node takes a word of MEL as its
+  name (`do`, `for`, `in`, `int`, `float`, `matrix`, `on`, `source`,
+  `shared` and the like), which gets the next number as a name that is
+  taken, `do1`. The nodes Maya makes in every
   scene, its default nodes, the startup cameras, `lightLinker1` and the
   layer managers with their default layers, raise "Cannot rename a read
   only node." and stay when deleted. A node made with `createNode -shared`
@@ -1390,8 +1417,13 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   output and a utility node such as `multiplyDivide` too, a `network` with
   its last input or output, a `choice` and a `groupId` once nothing is
   connected to them. A set goes with its last member, a constraint with
-  its last target. Transforms, shapes, shading groups and render layers
-  stay. Deleting a mesh removes the component sets of its faces and their
+  its last target, a bind pose with its last joint and not with its last
+  skin cluster, a skin cluster with its last joint. A transform left with
+  nothing under it by a constraint
+  that goes this way, or by `delete -constraints`, goes too, and so do
+  those above it left with nothing. A joint, a locked node and a transform
+  whose constraint is deleted by name stay. Other transforms, shapes,
+  shading groups and render layers stay. Deleting a mesh removes the component sets of its faces and their
   group ids, and the element of `instObjGroups.objectGroups` each used.
 - Maya links a shading group made by `createNode` to the light linker only
   once it reads the file again. Its own file of the same scene gives these
@@ -1526,10 +1558,15 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
 - `setKeyframe` with fixed tangents raises `RuntimeError` "Cannot set
   in-tangents to fixed.  Use auto, clamped, fast, flat, linear, plateau,
   slow, spline, or stepnext.", the out-tangent message also lists step.
+  A type Maya lacks raises "Unrecognized tangent type.  Use clamped, ..."
+  before that, in `keyTangent` too, each with a list of its own.
+  `setDrivenKeyframe` raises the same and makes no curve then.
 - `keyframe -query` of a compound plug gives the keys of its children.
   With several curves Maya 2025 lists them in the order of the
-  attributes, Maya 2022 in the order they were connected, the children
-  of one compound together where the first of them was connected.
+  attributes, Maya 2022 in the order of the first connection of each
+  plug, from it or to it, the children of one compound together where
+  the first connection of any of them came. Maya 2022 also gives a place
+  to a plug whose lock or keyable state was set, which is not followed.
 - A component is named by the transform of its shape when the transform
   has no other child but intermediate shapes, `block.f[0:2]`, and by the
   shape otherwise, `blockShape.f[0:2]`, in `sets -query` and in the
@@ -1538,8 +1575,8 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   `Shape`, digits included, `o55` gives `o55Shape`, and with the number
   a taken name got, `defaultResolution1Shape`. Default names put the
   number last, `pCubeShape1`.
-- `transformLimits` leaves a value that is locked or connected where it
-  is, outside the new limits too.
+- `transformLimits` leaves a value that is connected where it is, outside
+  the new limits too, and brings a locked one within them.
 - A constraint command given a constraint of its own type last adds
   the targets to that constraint. Given a node under a shape it raises
   `RuntimeError` "Invalid Object.".
@@ -1547,7 +1584,9 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   the value until Maya reads the curve again.
 - `setKeyframe` with no `-value` keys the value the plug has now, at
   the current time, whatever the time of the key. With `-insert` it
-  keys the value of the curve at that time.
+  keys the value of the curve at that time, and nothing on a plug with no
+  keys. A compound stands for its children in every key command, and the
+  curves take the names of the children (`ball_translateX`).
 - An orient or parent constraint turns a target into the space of the
   driven node by the rotation of one matrix, the target's parent matrix
   times the inverse parent matrix of the driven node, scale and shear
@@ -1636,10 +1675,13 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
 - `namespace -relativeNames` is off by default. On, names lose the
   current namespace and those of the root take a leading colon,
   `:grpA` and `target` in `ns`.
-- `scale -relative -worldSpace` by one factor for the three axes scales
-  as in object space. With factors that differ Maya leaves the node as
-  it is. On components it scales the points about the node's scale
-  pivot. `xform -centerPivotsOnComponents` centers the pivots on the box
+- `scale -worldSpace` by one factor for the three axes scales as in
+  object space, to the factor or by it with `-relative`. With factors
+  that differ Maya leaves the transforms as they are and scales the points
+  of every mesh, curve and surface under the node along the axes of the
+  world, about the node's scale pivot or `-pivot`. Of several names the
+  points go first, then the nodes from the last one named. Locators and
+  joints stay. `xform -centerPivotsOnComponents` centers the pivots on the box
   of the points of the shapes, the control points of a curve.
   `polyEvaluate -accurateEvaluation -boundingBox` takes each point to
   the world, rounds it to a 32 bit float, and boxes those, of several
@@ -1657,18 +1699,25 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   shape follow, answer the shape and select the transform, never under
   what is selected. An edit answers an empty string.
 - `scaleKey -newStartTime -newEndTime` takes the keys of the `-time` range
-  to the new one, `-valueScale` scales values about `-valuePivot`,
-  `-timeScale -1` mirrors keys about `-timePivot`. Another time scale
-  lands keys a tick aside of where the numbers say. It answers how many
-  curves changed. A `-time` range of one time sends its keys to the new
-  start. When no key moves, only the keys scaled and their neighbours get
+  to the new one and leaves the values alone, whatever `-valueScale`.
+  Without a new range `-valueScale` scales values about `-valuePivot` and
+  `-timeScale` scales times about `-timePivot`, a negative one mirrors
+  them. Maya holds the time pivot in seconds and the factor as 32 bit
+  floats, so the pivot is the tick nearest that float: frame 5 at 24
+  frames a second is a tick short, and a scale of 2 about it lands every
+  key a tick late (5.000000170068027). The first and the last key picked
+  are scaled so, the keys between keep their share of the way, the time
+  they come to rounded to the nearest tick, a half away from 0. A key
+  scaled past keys left alone goes between them. It
+  answers how many curves changed. A `-time` range of one time sends its
+  keys to the new start. When no key moves, only the keys scaled and their neighbours get
   their tangents worked out again.
 - `delete -channels` deletes the curves of a node, those the key commands
   mean by its name, and `-staticChannels` those of them whose keys all
   hold one value. `-timeAnimationCurves` off keeps the curves of time,
   `-unitlessAnimationCurves` off the driven keys. `-constraints` deletes
-  the constraints that drive a node. The plugs keep the values they had
-  then. With no node and nothing selected they delete nothing.
+  the constraints that drive a node, but for those that drive a locked
+  plug of it. The plugs keep the values they had then. With no node and nothing selected they delete nothing.
 - `delete -inputConnectionsAndNodes` breaks the connection into a plug.
   The node that drove it goes too when it is outside the DAG and drives
   nothing else, and only that node, what drives it stays. A conversion
@@ -1716,6 +1765,26 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
 - `instance` of a transform with no child makes a transform and gives
   the node a parent more with no matrix, a state this library does not
   write.
+- `setAttr -type` reads an array of numbers (`doubleArray`, `floatArray`,
+  `Int32Array`) from its first value, a list, or one number that makes an
+  array of one, and leaves the values after it out. `Int32Array` drops
+  what comes after the point of a number. `vectorArray` and `pointArray`
+  take a count, then as many lists, more are left out. A vector of fewer
+  than 3 numbers is filled with 0, and a point gets 1 for a fourth number
+  it lacks. A matrix is one list of 16 numbers, or 16 numbers given one
+  by one, more are left out. A value Maya cannot read raises `Error
+  reading data element number N` with the value, an empty text for one
+  that is missing. With no value nothing is set. An empty array is
+  stored with a count of 0, and `getAttr` shows it as nothing. A
+  `fltMatrix` attribute stores a matrix of numbers rounded to 32 bit
+  floats. A matrix attribute set with no `-type` raises `Maya command
+  error`, matrix data the message of data attributes.
+- A default node the file does not name gets a record once an edit has
+  something to keep, `select -ne :lambert1;` after the last default node
+  of a `.ma`, a `SLCT` group after the last one of a `.mb`.
+- `upAxis` is not saved, a file tells nothing of it. In a batch session
+  `selectMode` answers false for objects and for components and takes no
+  mode, and `selectPref` holds its switches for the session.
 
 ### Where transforms are
 
@@ -1771,7 +1840,14 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   parents, so does `-objectSpace`. `rotate -worldSpace` sets what makes
   the node turned so in the world. `rotate -relative -objectSpace` turns
   about the node's own axes, `-forceOrderXYZ` takes the angles in xyz
-  order. One axis flag (`-rotateY`) sets that axis to the first number.
+  order, absolute ones too, which become the same rotation in the node's
+  order. A relative rotate keeps the angles nearest the sum of the node's
+  angles and the angles given, those first written in the node's rotate
+  order when given in another. `rotate -relative -worldSpace` turns about
+  the axes of the world: Maya writes the turn between the parent's world
+  matrix and its inverse, scale and shear left in, after the joint orient
+  of a joint, reads angles straight from that matrix, which a shear makes
+  no rotation, and turns the node by them in its parent. One axis flag (`-rotateY`) sets that axis to the first number.
   `-pivot` keeps the given world point where it is through the rotate pivot
   translation, or the scale pivot translation for `scale`, the translation
   is left. `-preserveChildPosition` keeps the transforms under the node
@@ -1787,7 +1863,9 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
 - `hide` sets the visibility of the nodes off, `-allObjects` that of every
   node under the world, the default cameras too. `showHidden` sets it on,
   `-above` for the parents too, `-allObjects` for every DAG node. A locked
-  or connected visibility stays.
+  or connected visibility stays. `hide` takes the nodes, and those under
+  them, out of the selection, but not their plugs. With `-allObjects`
+  nothing stays selected.
 - `createDisplayLayer` makes a layer named `displayLayer`, then
   `displayLayer1`. It takes the first free `layerManager.displayLayerId`
   element, connects it to the layer's `identification`, stores there the
@@ -1833,7 +1911,9 @@ last bit when it gets Maya's tangents.
   side.
 - A span is linear when the out tangent of its first key and the in
   tangent of its last key are both linear.
-- `keyTangent -inAngle` is in degrees of the scene's units along frames.
+- `keyTangent -inAngle` is in degrees of the scene's units along frames,
+  also on a driven key curve, whose tangents take the frames of a second
+  as those of a curve of time do.
   `-inWeight` is one for an unweighted tangent and zero for none, for a
   weighted one a third of its length in frames and the scene's units.
 - Maya takes the input of a curve of no time as a 32 bit float, and gives
@@ -1872,12 +1952,22 @@ last bit when it gets Maya's tangents.
   `findKeyframe` or `delete -channels` means the curves of its keyable
   plugs. A plug that is not keyable, or shown in the channel box only, is
   left out. Under a transform come the keyable plugs of every shape right
-  below it, intermediate ones too, never those of child transforms.
+  below it, intermediate ones too, never those of child transforms. A
+  pattern names every node it matches (`ctrl*`, `ctrl?.translateX`), a
+  shape with its transform. Maya goes through the nodes in the order `ls`
+  gives them, and from the last one when the pattern names a plug, which
+  tells the order of the curves made and of the answers.
   `-attribute` names a plug on the node and on each of those shapes,
   keyable or not, and a name none of them has is left out with no error.
   A compound stands for its children. `setKeyframe -attribute` counts a
   plug only a shape has twice in what it returns. `findKeyframe -which
   last` of a node with no curve answers the current time.
+- `setKeyframe`, `setDrivenKeyframe` and `bakeResults` take a node named
+  alone with no `-attribute` as its keyable plugs and those of its
+  shapes, locked ones left out. `setKeyframe` passes over a plug a driven
+  key drives and gives `-value` to every plug, and puts a `pairBlend`
+  before a plug something else drives. `bakeResults` bakes the plugs
+  something drives but the locked ones, named alone or not.
 - `setKeyframe` steps the keys of boolean and enum plugs.
   `setDrivenKeyframe` and `bakeResults` give them the tangents of any
   other plug.
@@ -1886,6 +1976,36 @@ last bit when it gets Maya's tangents.
   `keyframe -query` answers nothing for it and the edits change nothing,
   by its node, its plug or its own name. One key at 0 or below, or two
   keys, are found. `delete -channels` deletes the curve all the same.
+- A namespace stays for the session once its nodes are renamed out of it
+  or deleted, until `namespace -removeNamespace` takes it away. No file
+  keeps a namespace no node is in.
+- `listAttr` names an attribute that has an alias by the alias, in every
+  list and with `-shortNames` too. `-string` still matches the name of
+  the attribute. `aliasAttr -query` lists the aliases by the name of the
+  plug each stands for.
+- `connectionInfo` names a plug by its alias, `listConnections` too but
+  for the plugs of DAG nodes, `ls` never.
+- Maya lists the connections of a node plug by plug, those from a plug
+  before the one into it, the plugs in the order they were first connected, the plugs of one attribute together where
+  the first of them came. A `translateY` connected after `visibility`
+  comes right after a `translateX` connected before it. A connection the
+  flags leave out counts too, a `translateY` that drives another node
+  puts the curves into `translateX` and `translateZ` before the one into
+  `visibility` with `-destination` off. The elements of a multi come by
+  index. In Maya a plug disconnected and connected again keeps its place,
+  a plug whose lock or keyable state was set has one from then on, and
+  the destinations of one plug come in an order that was not found. None
+  of the three is followed.
+- The message of a blend node into `blendNodes` makes it a member of its
+  animation layer for `listSets -object`. A plug in the `dagSetMembers`
+  of a layer does not make its node one. `listSets -allSets` lists the
+  sets type by type, object sets, animation layers, then shading groups,
+  the last made of each first.
+- A plug can have a connection into it and one into a compound above it.
+  `connectAttr`, `setKeyframe` and `setDrivenKeyframe` make the second as
+  they make any, and `getAttr` gives what the connection made last
+  gives. At another time, `getAttr -time` gave what the compound gets
+  in the one case measured.
 - A range of the other kind picks no key of a curve, `-time` on a driven
   key curve or `-float` on a curve over time, in queries and in edits.
   Given both, each curve reads its own.
@@ -1914,6 +2034,8 @@ last bit when it gets Maya's tangents.
   Maya 2025. A linear tangent with no key on its side then lies flat, 1
   and 0, where a file read gives 0 and 0.
 - `findKeyframe -time` looks from that time, `-curve` names the curves.
+- `keyTangent -inTangentType step` changes nothing, no tangent steps into
+  a key.
 - `keyTangent` given an angle makes the tangent fixed, and the other one of
   a locked key too, at the same angle. `keyframe -edit` and `keyTangent
   -edit` answer how many curves changed, `setInfinity` an empty string.
@@ -1927,6 +2049,22 @@ last bit when it gets Maya's tangents.
   keeps its value until the time changes, and Maya 2022 keeps the spline
   tangent of a key that becomes the first one after `cutKey`. The commands
   answer as Maya does once it reads the file.
+- Maya counts the time of a key in whole ticks. `scaleKey` between new
+  times lands a key on the nearest tick (32.105263095238094 at 24 frames
+  a second for 30 + 40 / 19), in both formats.
+- `scaleKey -newStartTime -newEndTime` with no `-time` fits all the keys
+  of each curve. An open end of the range (`"5:"`, `":14"`) is the first
+  or the last key of each curve, the end given stays the same for all.
+- `cutKey -option curve` keeps the curve around the range. It brings the
+  range within the keys of each curve, the start no later than the last
+  key, puts a key at each end as `setKeyframe -insert` does, the start
+  first, and removes the keys between the two. The first and the last
+  key of a curve stay, so a range past both ends leaves those two. A
+  range of one time changes nothing, and counts the curve when a key is
+  there. A range before the first key counts nothing, a range after the
+  last key counts the curve. With `-clear` it returns 0. `-time` with
+  `-index` raises `Cannot specify both an index and a time`, and an
+  option Maya lacks `Not a recognized option`.
 
 ### Namespaces, copies and history
 
@@ -1942,13 +2080,23 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
 - `duplicate` copies a node with its values and what is under it, under
   the same parent, last. The copy takes the node's name with the next
   number, in the current namespace, the shapes right under it follow its
-  name, the others keep theirs unless `-renameChildren` numbers them. It
+  name, the others keep theirs in the current namespace, and
+  `-renameChildren` numbers those a node of the scene has. It
   joins the sets the original is in, once, and answers the copies but
   their shapes. A locked node gives an unlocked copy, a shape copies its
-  transform. Connections into the original stay with it.
+  transform. Connections into the original stay with it, and the copy
+  keeps the values they gave. A copy of a node that is in a set by its
+  message joins by its message. A copy goes in the display layer of its
+  original, a shape as a transform. The copy of a joint whose
+  `inverseScale` is driven whole, by whatever node, has its own driven by
+  the `scale` of the nearest joint above it.
 - `reorder` moves a node among its siblings, to the front, the back, or by
   places that go round past the ends. The world's children come in that
   order in `ls -assemblies` and `ls -dagObjects`, `ls` keeps its order.
+- A transform whose shape is hidden, by its own visibility or what drives
+  it, or is an intermediate object, stands for itself in `listHistory`. A
+  hidden transform still stands for its shape, and `listSets
+  -extendToShape` takes a hidden shape too.
 - `listHistory` starts from a transform's shape, from the transform itself
   with `-leaf off`. The first node takes every connection, the next ones
   only those through attributes that affect the one they were reached
@@ -1969,9 +2117,9 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
 Measured in Maya 2022 and 2025 on `points`.
 
 - `joint` makes a joint under the transform of the node selected, or the
-  world, at a place
-  in the world, or in its parent with `-relative`, named `joint1` or
-  `name`, its parent's `scale` driving its `inverseScale`, and selects it.
+  world, at a `-position` in the world, or in its parent with `-relative`,
+  where its parent is with none, named `joint1` or `name`, its parent's
+  `scale` driving its `inverseScale`, and selects it.
   `-orientation` sets its `jointOrient`.
 - `curve` names its transform `curve1` or `name`, its shape the next
   `curveShape`, whatever the transform is named, and selects it. Knots go
@@ -1981,6 +2129,45 @@ Measured in Maya 2022 and 2025 on `points`.
   rest. With `-apply` the points of the shapes take the node's matrix,
   the values go to rest and the pivots stay where they are in the parent.
   Maya freezes the transforms under the node too, and their meshes.
+- `makeIdentity -apply` with `-translate`, `-rotate` or `-scale` freezes
+  those only, all three with none of them, and `-jointOrient` alone
+  counts as none on a transform. The shear always goes. The values not
+  asked stay as they are, on the node and on every transform under it,
+  and the points keep their place in the world. The pivots hold what the
+  values no longer do. With `P` where the rotate pivot was and `Q` where
+  the scale pivot was, both in the parent as it is once frozen, `T`, `R`
+  and `S` the translation, rotation and scale that stay: the rotate pivot
+  is `(P - T)` through the inverse of `R` and its translation what is
+  left of `P - T`, the scale pivot is `(Q - P)` through the inverse of
+  `R`, plus the rotate pivot, divided by `S`, and its translation what is
+  left of that sum. A frozen translation alone on a node with no pivots
+  puts the rotate pivot at the translation turned back by the rotation.
+  A transform under a frozen node keeps the translation it had when only
+  the rotation or the scale is frozen, so its place in the world may
+  change while its points do not. A locked value to freeze raises
+  `Freeze Transform was not applied because <plug> is locked.`, and a
+  driven one `... because <plug> has incoming connection.`, while a value
+  that is not asked may be driven. A compound one connection drives whole
+  raises nothing and stays, while the points go through it. A joint of a
+  skin cluster, named or under a node named, raises `Freeze Transform or
+  Reset Transform was not applied because node <joint> is a joint and has
+  skin attached.`, with no `-apply` too.
+- A frozen locator takes the matrix on its `localPosition`, its
+  `localScale` stays. An instance is left as it is with no error, and a
+  shape with history gets a `transformGeometry` node between it and what
+  makes it. A group and a node under it can be named together, in that
+  order.
+- A frozen mesh keeps its vertices and takes the move of each one as a
+  tweak, `.pt[i]`, in 32 bit floats: the tweak the vertex had plus the
+  move from where it was. Maya holds the vertex plus the tweak in 32 bit
+  floats too. A tweak is written in the scene's unit, and Maya's own
+  reading of a file in another unit than centimetres gives the points
+  back within that rounding.
+- `makeIdentity -apply` on a joint leaves its translation, and
+  `-translate` alone changes nothing. The rotation goes to the joint
+  orient, the rotation times the joint orient as xyz angles, on the joint
+  and on every joint under it, and the rotate axis stays. The scale goes
+  to 1 and the joints right under get their translation times it.
 - `getAttr` of an attribute a transform lacks takes the one of its shape,
   `curve1.spans`. A curve shape's spans, degree and form are those of the
   curve it stores.
@@ -2017,8 +2204,10 @@ Measured in Maya 2022 and 2025 on `rig`.
 - `getAttr` of an `xform` matrix gives the matrix of its parts, the joint
   orient after the rotation.
 - `setAttr` of a multi element to its default makes the element.
-- `transformLimits` sets limits and their switches, then brings the
-  values within the limits that are on.
+- `transformLimits` sets limits and their switches, which brings the
+  values within the limits that are on. `setAttr` of a limit or of its
+  switch does too, once Maya computes the value. It then keeps what it
+  got when the limit goes off.
 - `removeMultiInstance` removes an element and what is under it, with
   `-b true` its connections, and refuses a connected element without.
 - Constraints: a point and a parent constraint place a target at its
@@ -2124,13 +2313,35 @@ Measured in Maya 2022 and 2025 on `rig`.
   as a normal does, through the transposed inverse of the parent inverse
   matrix. It is the scene's up axis for `worldUpType` scene, from the
   driven node to the up object for object, the world up vector turned by the
-  up object for objectrotation, the world up vector for vector. The joint
-  orient is taken out last. The angles are those of the two sets that give
+  up object for objectrotation, the world up vector for vector. With none
+  there is no second turn, the aim vector takes the shortest way and
+  nothing turns the node about it. The joint orient is taken out last. The angles are those of the two sets that give
   the rotation in its rotate order whose angles add up to less in absolute
   value, the first set when they add up the same. The first set takes the
   middle angle from its sine and the length of the rest of its row, the
   second adds or takes a half turn to the outer angles, without bringing
   them back within a turn, and takes the middle one from a half turn.
+- A constraint reads more of a joint. Of a driven joint, the orient, parent
+  and aim constraints take the joint orient (`constraintJointOrient`), the
+  orient and aim ones its inverse scale too, and a scale constraint the
+  `segmentScaleCompensate` of a joint whose inverse scale is connected,
+  whatever it is under. Of a target joint, the
+  orient constraint takes the joint orient, the parent constraint also its
+  inverse scale and `segmentScaleCompensate`. Maya saves those connections
+  after the others of each side, but the scale compensation, which comes
+  first. The joint orient of a target turns after its rotate, that of the
+  driven joint is taken out of the result. An orient constraint scales
+  what is above the target, in the driven joint's parent, by the inverse
+  scale of the driven joint before it reads the rotation. A parent
+  constraint takes the scale a target joint does not follow out of what is
+  above it, once for the rotation and twice in the frame it keeps its
+  translate offset in. A scale constraint multiplies by the scale Maya
+  splits the parent inverse matrix into, and leaves that out for a joint
+  that follows no parent scale.
+- `parentConstraint -maintainOffset` stores as the rotate offset the angles
+  whose sum is smallest of the node's rotation over the target's, with the
+  joint orient and the inverse scale of a driven joint left in, so a joint
+  under a scaled joint does not keep its rotation exactly.
 - Maya composes a rotation then another, an aim constraint's offset then its
   aim, into the set of angles nearer the sum of their angles, each angle
   first moved by whole turns to within a half turn of that sum. So an aim
@@ -2188,6 +2399,9 @@ Measured in Maya 2022 and 2025 on `rig`.
   records only. Maya gives faces the colours of the sets it has read, so
   the colour set records come before the faces in a `.ma` and before the
   `MESH` chunk in a `.mb`, which a `.ma` made of it keeps.
+- A primitive made with no size is a centimetre wide, high and deep, or a
+  centimetre in radius, whatever the scene's unit. A size given is in the
+  scene's unit.
 - `polyPlane`, `polyCube`, `polySphere` and `circle` make a transform
   named after `name`, or `pPlane1`, `pCube1`, `pSphere1`, `nurbsCircle1`,
   and its shape with `Shape` before the number, select the transform and
@@ -2228,7 +2442,14 @@ Measured in Maya 2022 and 2025 on `rig`.
   keeps its shape. Before the first key or after the last it adds a key
   with the curve's value and the tangents of new keys, and fixes the far
   tangent of the key that was at the end. At a key it does nothing and
-  returns 0.
+  returns 0. The tangent out of the key before and the one into the key
+  after come out with a length of 1, a stepnext tangent, which has no
+  length, flat. A step or stepnext tangent out of the key after stays.
+  Where the key before steps out (`step`, `stepnext`), the new key holds
+  the value of the step, takes a spline tangent in and the stepped type
+  out, only the tangent into the key before gets fixed, and the tangent
+  out of the key after unless it steps. The inputs of a curve of no time
+  count as they are, with no frame rate.
 - `joint -edit -orientJoint xyz` turns a joint by its joint orient so x
   aims at its child joint and y leans to the world axis of
   `secondaryAxisOrient`, or an end joint to the world's axes, and gives
@@ -2264,13 +2485,22 @@ Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
   transform counts where it is in the world. With `-worldSpace` the node's
   box goes through its world matrix, else through its matrix. Hidden nodes
   and intermediate objects add nothing, a transform with nothing under it
-  counts as its origin, and so does a hidden node asked itself. A joint
-  draws a box about its children.
+  counts as its origin, and so does a hidden node asked itself. The box
+  of a joint among the children of a node is the box of what is under the
+  joint, taken to its parent, then widened to reach 0.866 of the joint's
+  `radius` about its center, in centimetres whatever the unit, then to
+  hold the joint's own place. So a joint with nothing under it gives a
+  cube about itself, and one with a child joint reaches from its own
+  place to past the child. `xform -boundingBox` of a joint itself leaves
+  the last two steps out, the `boundingBox` attributes have them.
 - The box of a curve is the box of its control points in `xform`, and of
   the points of its spans written as Bezier segments in
   `exactWorldBoundingBox`. A surface gives the points of its Bezier patches
   in both. A locator gives its `localPosition` plus and minus its
-  `localScale`, a base lattice a unit cube, a lattice its points. A
+  `localScale`, a base lattice a unit cube, a lattice its points. Maya
+  reads the local scale in centimetres as a number of the scene's unit, so
+  a new locator in a scene in millimetres, whose local scale shows 10,
+  has a box 1 millimetre about its position, and the commands answer so. A
   `gpuCache` whose file Maya cannot read gives no point.
 - `polyEvaluate -area` is the length of the vector area of each face, in
   square centimetres whatever the unit, `-worldArea` the same in the world.
@@ -2283,11 +2513,22 @@ Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
   component past the last of its kind is no object.
 - Maya reads a `.ma` mesh's `.ccls` before the colour sets it names, so the
   current colour set falls back to the first one. The `.mb` keeps it.
-- `group` goes under `-parent`, the world, or the parent its nodes share,
-  the world when they share none, and moves them under it in the order
-  given. Its pivots go to the center of their box in its parent, built as
-  `xform -boundingBox` builds a child's box. Maya moves a node that does not
-  inherit its parent's transform while it groups it.
+- `group` goes under `-parent`, the world, or the closest node above
+  all its nodes, the world when there is none, with `-relative` too, and
+  moves them under it in the order given. Its pivots go to the center of
+  the box its nodes have once under it, built as `xform -boundingBox`
+  builds a child's box, so a node grouped with its parent no longer counts
+  in the box of its parent. Hidden nodes have no part in the box, and a
+  group of hidden nodes only keeps its pivots at the origin. A node that
+  does not inherit its parent's transform gets the values of one that
+  does, which moves it in the world unless what is above the group is at
+  the origin. `parent` leaves the values of such a node as they are.
+- `group` gives a joint a translate, a rotate and a scale again, even
+  where nothing above it moved: those of its matrix under the group, the
+  scale multiplied by the inverse scale the joint is given, and no shear.
+  So a joint whose inverse scale is not 1, or whose new place needs a
+  shear, moves in the world, and the box of the group is that of the
+  moved joint. The inverse scale stays connected as it was.
 - `xform -centerPivots` puts the scale pivot at the center of the node's
   box in its own space and the rotate pivot where the scale and shear take
   that point, the pivot translations keeping the node in place.
@@ -2295,12 +2536,59 @@ Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
   in its parent to land there.
 - `move` puts the node's translation at a place in the world, `-relative`
   moves it by an offset in the world, one axis with `-moveX`, `-moveY` or
-  `-moveZ`. A relative `rotate` turns about the axes of the parent, its
-  angles in the node's rotate order. A
+  `-moveZ`. A relative `rotate` turns about the axes of the parent, or of
+  the world with `-worldSpace`, its angles in the node's rotate order. A
   `rotate` or `scale` of a node with no parent sets the values, or adds
   and multiplies with `-relative`.
+- `move`, `rotate` and `scale` of the control points of a curve or a
+  surface (`rope.cv[1:3]`, `rope.cp[*]`, `sheet.cv[0:1][2]`) change the
+  points the shape stores, not tweaks. A surface's `cv[u][v]` counts the
+  points of a periodic direction once, and the points it repeats follow
+  them. Those of the vertices of a mesh (`ball.vtx[*]`), one with a
+  creator node too, leave the
+  vertices and go into tweaks, `.pt[i]`, in 32 bit floats: the tweak the
+  vertex had plus the move from where it was, or for a `move` to a place
+  that place in 32 bit minus the vertex. Maya writes the tweaks of the
+  vertices moved only, and leaves a vertex whose tweak is locked or
+  connected where it is. A point several names give moves once, each shape
+  about the pivots of its own transform. Absolute or relative makes no
+  difference but to `rotate -worldSpace`. `scale` is about the scale pivot
+  of the transform along the transform's own axes, along those of the
+  world with `-worldSpace` and no `-objectSpace`. `rotate` is about the
+  rotate pivot, a turn about the transform's axes that keeps lengths in
+  the world, in xyz order. With `-worldSpace` it turns about the axes of
+  the world, and with `-relative` too Maya reads the angles from the turn
+  between the transform's world matrix and its inverse, scale and shear
+  left in, for a turn about the transform's axes. `-pivot` gives another
+  point, in the world. When a transform is named with the points, `move`
+  takes the points from where the transform has put them and `scale` from
+  where they were, in any order. `rotate` goes by the last place each name
+  has, the points after a transform from where it has put them. `move` puts every point named at the place given,
+  in the world or with `-objectSpace` or `-localSpace` in the shape's own
+  space, and `-relative` moves them by an offset in the world, along the
+  transform's axes with `-objectSpace`, or along those of its parent, the
+  parent's scale included, with `-localSpace`.
 - `parent` without `-relative` keeps the node's place in the world. Maya
   splits the matrix it needs into translation, rotation, scale and shear.
+  The rotate comes of taking the rotate axis out of that rotation as xyz
+  angles, keeping the angles nearest the sum, then written in the node's
+  rotate order. Pivots stay at the same points of the node: the scale
+  pivot as it is, the scale pivot translation what brings it back through
+  the new scale and shear, the rotate pivot where they take its point of
+  the node, the rotate pivot translation what brings that back through
+  the rotation, and the translation that of the matrix.
+- `parent` without `-relative` keeps a joint in place by its translate and
+  joint orient, the rotate as it is, when what is above the joint changes
+  by no scale or shear, to 1e-10. Otherwise Maya leaves the joint's values
+  and puts a transform (`transform1`) between the joint and its new
+  parent, with the translation, rotation, scale and shear that take what
+  was above the joint to what is above it now. The scale of the old
+  parent joint no longer drives the joint's inverse scale, that of a new
+  parent joint does unless `-noInvScale`, a transform put between, or
+  something else driving it. Maya works out the values before it connects
+  the inverse scale, so a joint moved under a scaled joint whose scale it
+  did not follow moves in the world. With `-relative` the values and the
+  inverse scale connection stay as they are.
 
 ### What commands answer about references
 

@@ -8,17 +8,22 @@ from typing import TYPE_CHECKING, Any
 
 from ..dag_paths import parent_path
 from ..models.rename import shape_names, taken_elsewhere
+from ..resolvers.file_attributes import maya_year
 from ..storage.base import RecordFlags
-from .connections import instanced
+from .attributes import resolved
+from .connections import in_component_sets, instanced
 from .edits import _new_name, _used, connect_attr, next_name
 from .flags import check_flags, strings
+from .geometry import history, keep_made
 from .names import in_namespace
 from .node_edits import dag_place, last_in_dag
+from .nodes import is_member, makes_member
 
 if TYPE_CHECKING:
     from ..models.node import Node
     from ..models.scene import Scene
     from .connections import Wiring
+    from .primitives import Created
 
 _FLAGS = ("name", "returnRootsOnly", "renameChildren", "parentOnly", "inputConnections")
 
@@ -73,6 +78,56 @@ def _inputs(wiring: Wiring, node: Node) -> list[tuple[Any, Any]]:
     return found
 
 
+def _driven(wiring: Wiring, node: Node) -> list[tuple[str, Any]]:
+    """The numbers and texts connections give plugs of a node, which its
+    copy keeps with no connection."""
+    found = []
+    for _, destination in _inputs(wiring, node):
+        plug = node.attr(instanced(destination))
+        spec = plug.spec
+        if spec is not None and spec.storable:
+            if plug._is_numeric() or spec.kind == "string":
+                found.append((plug.name, resolved(wiring, plug)))
+    return found
+
+
+def _join_layer(scene: Scene, wiring: Wiring, original: Node, name: str) -> None:
+    """Put the copy of a node in the display layer of the node."""
+    for source, destination in _inputs(wiring, original):
+        if source.node.type == "displayLayer":
+            layer = f"{wiring.names.name(source.node)}.{source.attribute}"
+            connect_attr(scene, wiring, (layer, f"{name}.{destination.attribute}"), {})
+
+
+def _join_joint(scene: Scene, wiring: Wiring, original: Node, copy: Node) -> None:
+    """Drive the inverse scale of the copy of a joint by the joint above it,
+    when a connection drives the one of the joint copied."""
+    if original.type != "joint":
+        return
+    if wiring.driver(original, "is", "inverseScale") is None:
+        return
+    above = copy.parent
+    while above is not None and above.type != "joint":
+        above = above.parent
+    if above is not None:
+        plugs = (
+            f"{wiring.names.name(above)}.scale",
+            f"{wiring.names.name(copy)}.inverseScale",
+        )
+        connect_attr(scene, wiring, plugs, {})
+
+
+def _copied(shape: Node, made: Created) -> Created:
+    """What the copy of a shape with history gets of it. Maya 2022 leaves
+    the component tags out and Maya 2025 keeps them."""
+    year = maya_year(shape.scene.version)
+    if made.tags and year < 2023:
+        return made._replace(tags=[])
+    if made.tags and year < 2025:
+        raise NotImplementedError(f"duplicate of {shape.name} in Maya {year}")
+    return made
+
+
 def _membership(source: Any, destination: Any) -> bool:
     return instanced(source).startswith("iog") or instanced(destination).startswith(
         "iog"
@@ -107,18 +162,20 @@ def duplicate(
                 f"duplicate of {word}, an instance or under a shape"
             )
         roots.append(node)
+    baked = {}
+    driven = {}
     for root in roots:
         # Nothing is copied when a node of what was asked cannot be
         for original in [root] if flags.get("parentOnly") else _below(root):
-            if original._is_shape and _inputs(wiring, original):
+            driven[id(original)] = _driven(wiring, original)
+            given = history(wiring, original)
+            if given is not None:
+                # The copy keeps what the history makes, with no history
+                baked[id(original)] = _copied(original, given.created)
+            if in_component_sets(wiring, original):
                 raise NotImplementedError(
-                    f"duplicate of {original.name}, which has history"
+                    f"duplicate of {original.name}, with components in a set"
                 )
-            for _, source, _ in wiring.entries(original):
-                if source.node is original and ".og[" in instanced(source):
-                    raise NotImplementedError(
-                        f"duplicate of {original.name}, with components in a set"
-                    )
             if flags.get("inputConnections") and _inputs(wiring, original):
                 raise NotImplementedError(f"duplicate of the inputs of {original.name}")
     # A node under another one named is copied with it
@@ -141,9 +198,15 @@ def duplicate(
         found_roots.append(copy)
         if not flags.get("parentOnly"):
             rename = bool(flags.get("renameChildren"))
-            _children(scene, root, copy, made, rename, True)
+            _children(scene, names, root, copy, made, rename, True)
     for original, copy in made:
+        if id(original) in baked:
+            keep_made(copy, baked[id(original)])
+        for plug, value in driven[id(original)]:
+            copy.attr(plug)._write(value)
         _join_sets(scene, wiring, original, names.name(copy))
+        _join_layer(scene, wiring, original, names.name(copy))
+        _join_joint(scene, wiring, original, copy)
     found = [node.name for node in found_roots]
     copied = {id(original): copy for original, copy in made}
     # Each node as it was named, a shape with the copy of its transform
@@ -171,6 +234,7 @@ def _copy(
 
 def _children(
     scene: Scene,
+    names: Any,
     original: Node,
     copy: Node,
     made: list[tuple[Node, Node]],
@@ -178,18 +242,21 @@ def _children(
     root: bool,
 ) -> None:
     named: dict[str, str] = {}
-    if root and not rename:
+    if root:
         # The shapes of the copied node follow its name, as `rename`
         children = [child.name for child in original.children]
         shapes = {child.name for child in original.children if child._is_shape}
         refused = partial(taken_elsewhere, scene._names())
         named = shape_names(original.name, copy.name, children, shapes, refused)
     for child in original.children:
-        name = named.get(child.name, child.name)
-        if rename:
-            name = next_name(scene, name)
+        if child.name in named:
+            name = named[child.name]
+        elif rename:
+            name = _copy_name(scene, names, child.name)
+        else:
+            name = in_namespace(names, child.name.rpartition(":")[2])
         made_child = _copy(scene, child, name, copy, made)
-        _children(scene, child, made_child, made, rename, False)
+        _children(scene, names, child, made_child, made, rename, False)
 
 
 def instance(
@@ -245,8 +312,8 @@ def instance(
         given = flags.get("name") if position == 0 else None
         # An instance takes the next number, its own name free or not
         name = next_name(scene, in_namespace(names, root.name.rpartition(":")[2]))
-        if root.type == "transform" and not scene._child_nodes(root):
-            # Maya then leaves the node with a parent more and no matrix
+        if not scene._child_nodes(root):
+            # Maya then puts the node itself under a new transform
             raise NotImplementedError(f"instance of {root.name}, which has no child")
         if given:
             name = _instance_name(scene, names, str(given), root.parent)
@@ -357,15 +424,17 @@ def _join_sets(scene: Scene, wiring: Wiring, node: Node, path: str) -> None:
     names = wiring.names
     done = set()
     for _, source, destination in list(wiring.entries(node)):
-        if source.node is not node or not instanced(source).startswith("iog"):
+        if source.node is not node or not makes_member(source, destination):
             continue
         if id(destination.node) in done:
             continue
         done.add(id(destination.node))
         target = destination.attribute.partition("[")[0]
+        # A node is a member by its message too
+        start = "instObjGroups" if is_member(source) else source.attribute
         connect_attr(
             scene,
             wiring,
-            (f"{path}.instObjGroups", f"{names.name(destination.node)}.{target}"),
+            (f"{path}.{start}", f"{names.name(destination.node)}.{target}"),
             {"nextAvailable": True},
         )

@@ -14,14 +14,18 @@ import re
 from bisect import bisect_left
 from typing import TYPE_CHECKING, Any, Callable
 
-from .attributes import _drivers, get_attr, locked
+from ..binary.scene_chunks import float32
+from ..units import TICKS_PER_SECOND, round_half_away, scene_value
+from .attributes import _listed, get_attr, locked
 from .connections import instanced
 from .curves import (
     INFINITY_TYPES,
     TANGENT_TYPES,
     Curve,
     _plug_name,
+    _with_shapes,
     curves_named,
+    nodes_named,
     plugs_of,
     stored_time,
 )
@@ -45,6 +49,10 @@ _INFINITY_CODES = {name: code for code, name in INFINITY_TYPES.items()}
 _NEW = (18, 18)
 _LINEAR = _CODES["linear"]
 _STEPPED = (9, 5)
+# The tangent types that hold a value until the next key
+_STEPS = (_CODES["step"], _CODES["stepnext"])
+# What `cutKey -option` takes
+_CUT_OPTIONS = ("keys", "curve", "curveCollapse", "curveConnect", "areaCollapse")
 # The curve that holds keys of a plug of each kind, by `animCurveT` or `U`
 _CURVE_TYPES = {"linear": "L", "angle": "A", "time": "T"}
 
@@ -71,18 +79,27 @@ class Keys:
         self.weight_locks = [curve.weight_locks.get(i, False) for i in range(count)]
         self.breakdowns = [curve.breakdowns.get(i, False) for i in range(count)]
 
+    def span(self, flags: dict[str, Any]) -> tuple[float, float] | None:
+        """The range the `time` or the `float` flag gives, open with
+        neither, None for a range of the kind the curve does not have."""
+        own, other = ("time", "float") if self.curve.timed else ("float", "time")
+        if flags.get(own) is not None:
+            return _span(flags[own])
+        if flags.get(other) is not None:
+            return None
+        return -math.inf, math.inf
+
     def picked(self, flags: dict[str, Any]) -> list[int]:
         """The keys the `time`, `float` and `index` flags pick, all of them
         when none is given."""
-        kept = list(range(len(self.inputs)))
-        own, other = ("time", "float") if self.curve.timed else ("float", "time")
-        given = flags.get(own)
-        if given is None and flags.get(other) is not None:
-            # A range of the other kind picks no key of the curve
+        span = self.span(flags)
+        if span is None:
             return []
-        if given is not None:
-            low, high = _span(given)
-            kept = [i for i in kept if low <= self.inputs[i] <= high]
+        low, high = span
+        kept = []
+        for place, given in enumerate(self.inputs):
+            if low <= given <= high:
+                kept.append(place)
         index = flags.get("index")
         if index is not None:
             low, high = _span(index)
@@ -142,7 +159,15 @@ class Keys:
 
     def write(self) -> None:
         node = self.node
-        node.attr("ktv")._replace_elements(list(zip(self.inputs, self.values)))
+        inputs = self.inputs
+        if self.curve.timed:
+            # Maya counts the time of a key in whole ticks
+            size = node.scene.units.size("time")
+            inputs = []
+            for time in self.inputs:
+                ticks = float(round_half_away(time * size))
+                inputs.append(scene_value(ticks, "time", size))
+        node.attr("ktv")._replace_elements(list(zip(inputs, self.values)))
         node.attr("kit")._replace_elements([codes[0] for codes in self.codes])
         node.attr("kot")._replace_elements([codes[1] for codes in self.codes])
         for name in ("kix", "kiy", "kox", "koy"):
@@ -189,6 +214,47 @@ def _span(given: Any) -> tuple[float, float]:
     if len(given) != 2:
         raise NotImplementedError(f"keys picked by {given!r}")
     return float(given[0]), float(given[1])
+
+
+def _asked(
+    names: Names, words: list[str], flags: dict[str, Any], twice: bool = False
+) -> tuple[list[Attribute], list[Attribute]]:
+    """The plugs a command that makes keys names, and apart those of the
+    nodes named alone with no `attribute`, which stand for their keyable
+    plugs and those of the shapes under them."""
+    if flags.get("attribute") is not None:
+        return plugs_of(names, words, flags, twice), []
+    named: list[Attribute] = []
+    whole: list[Attribute] = []
+    for word in words:
+        if "." in word:
+            named += plugs_of(names, [word], flags)
+            continue
+        for node in nodes_named(names, word):
+            for holder in _with_shapes(node):
+                whole += _keyable(holder, word)
+    return named, whole
+
+
+def _keyable(node: Node, word: str) -> list[Attribute]:
+    """The keyable plugs of a node, in Maya's order."""
+    specs = node._specs()
+    found = []
+    for _, path in _listed(node):
+        attribute = node.attr(path)
+        if not attribute.keyable:
+            continue
+        if attribute.spec is not None and attribute.spec.children:
+            # Its children hold the keys
+            continue
+        for part in path.split("."):
+            if specs[part].multi:
+                # Maya keys the elements its session holds
+                raise NotImplementedError(
+                    f"keys of every keyable plug of {word}, with the multi {attribute}"
+                )
+        found.append(node.attr(path.rpartition(".")[2]))
+    return found
 
 
 def _curve_driving(wiring: Wiring, plug: Attribute) -> Node | None:
@@ -303,6 +369,12 @@ def _codes(
 ) -> tuple[int, int]:
     """The tangent types of a new key. `choice` off is for the driven keys
     and the bakes, which Maya does not step on a plug that holds a choice."""
+    for flag, known in (
+        ("inTangentType", "fast, flat, linear, plateau, slow, spline, or stepnext"),
+        ("outTangentType", "flat, linear, spline, or step"),
+    ):
+        if flags.get(flag) is not None and flags[flag] not in _CODES:
+            raise RuntimeError(f"Unrecognized tangent type.  Use clamped, {known}.")
     for flag, side, more in (
         ("inTangentType", "in", ""),
         ("outTangentType", "out", " step,"),
@@ -319,8 +391,6 @@ def _codes(
     pair = list(new)
     for position, flag in enumerate(("inTangentType", "outTangentType")):
         if flags.get(flag) is not None:
-            if flags[flag] not in _CODES:
-                raise NotImplementedError(f"{flags[flag]} tangents")
             if position == 0 and flags[flag] == "step":
                 # No tangent steps into a key, Maya keeps its default
                 continue
@@ -352,20 +422,31 @@ def set_keyframe(
     else:
         # Maya takes several times, a key at each
         times = [float(number) for number in given]
+    named, whole = _asked(names, strings(args), flags, True)
     plugs = []
-    for plug in plugs_of(names, strings(args), flags, True):
+    for plug in named:
         if not locked(wiring(), plug):
             plugs.append(plug)
+    for plug in whole:
+        if locked(wiring(), plug):
+            continue
+        driving = _curve_driving(wiring(), plug)
+        if driving is not None and not Curve(driving).timed:
+            # A driven key of a node named alone stays as it is
+            continue
+        if driving is None and wiring().into(plug) is not None:
+            # Maya blends the keys with what the connection gives
+            raise NotImplementedError(f"setKeyframe of {plug}, which is connected")
+        plugs.append(plug)
     for plug in plugs:
         # Refused before a key is set
         _codes(plug, flags, new)
         driving = _curve_driving(wiring(), plug)
         if driving is not None and not Curve(driving).timed:
             raise NotImplementedError(f"setKeyframe of {plug}, a driven key")
-        if wiring().into(plug) is None and _drivers(wiring(), plug):
-            raise NotImplementedError(
-                f"setKeyframe of {plug}, driven through a compound"
-            )
+        if driving is not None and flags.get("insert"):
+            for time in times:
+                _insert(Keys(driving), time)
     count = 0
     for plug in plugs:
         for time in times:
@@ -375,6 +456,9 @@ def set_keyframe(
                 # The value the plug has now, whatever the time of the key
                 value = _value(names, wiring, plug)
             curve = _curve_driving(wiring(), plug)
+            if curve is None and flags.get("insert"):
+                # There is no curve to keep the shape of
+                continue
             if curve is None:
                 curve = _new_curve(names, wiring, plug, True)
             keys = Keys(curve)
@@ -389,22 +473,28 @@ def set_keyframe(
     return count
 
 
+def _unit(tangent: tuple[float, float]) -> tuple[float, float]:
+    length = math.hypot(tangent[0], tangent[1])
+    if length == 0:
+        # A stepnext tangent, which has no length, comes flat
+        return 1.0, 0.0
+    return tangent[0] / length, tangent[1] / length
+
+
 def _insert(keys: Keys, time: float) -> bool:
     """A key that keeps the shape of the curve, False when there is one at
-    that time. The keys around it get fixed tangents."""
+    that time. The keys around it get fixed tangents, but a stepped tangent
+    out of the key after it, which stays. Nothing is stored before
+    `Keys.write`."""
     curve = keys.curve
     if time in keys.inputs:
         return False
     if curve.weighted:
         raise NotImplementedError("setKeyframe -insert on a weighted curve")
-    for codes in keys.codes:
-        if codes[0] in (5, 17) or codes[1] in (5, 17):
-            raise NotImplementedError("setKeyframe -insert on a stepped curve")
-    fps = curve.fps
+    # The inputs of a curve of no time are not counted in frames
+    fps = curve.fps if curve.timed else 1.0
     value = curve.value(time / fps) / curve.size
-    after = 0
-    while after < len(keys.inputs) and keys.inputs[after] < time:
-        after += 1
+    after = bisect_left(keys.inputs, time)
     if after == 0 or after == len(keys.inputs):
         keys.set(time, value, _NEW)
         # The key at the end keeps the segment it starts as it was
@@ -414,33 +504,110 @@ def _insert(keys: Keys, time: float) -> bool:
             keys.codes[-2][0] = 1
         return True
     before = after - 1
+    following = keys.codes[after]
+    if keys.codes[before][1] in _STEPS:
+        # The key holds the value of the step, a spline tangent comes into
+        # it, and only the tangent into the key before gets fixed
+        keys.set(time, value, (_CODES["spline"], keys.codes[before][1]))
+        keys.codes[before][0] = 1
+        if following[1] not in _STEPS:
+            following[1] = 1
+        return True
     start, end = keys.inputs[before], keys.inputs[after]
     _, _, out_x, out_y = curve.tangents(before)
     in_x, in_y, _, _ = curve.tangents(after)
-    if out_x == 0 or in_x == 0:
+    if out_x == 0 or (in_x == 0 and in_y != 0):
         raise NotImplementedError("setKeyframe -insert next to an upright tangent")
+    # A stepnext tangent into the key after comes flat
+    in_slope = in_y / in_x if in_x else 0.0
     span = (end - start) / fps
     s = (time - start) / (end - start)
     # The slope of the segment there, which is cubic in time
     slope = (
         (6 * s * s - 6 * s) * (curve.values[before] - curve.values[after]) / span
         + (3 * s * s - 4 * s + 1) * out_y / out_x
-        + (3 * s * s - 2 * s) * in_y / in_x
+        + (3 * s * s - 2 * s) * in_slope
     )
     keys.set(time, value, (1, 1))
     left = (time - start) / fps
     right = (end - time) / fps
     keys.fixed[after] = [(left, slope * left), (right, slope * right)]
+    # Maya gives the two tangents of the segment the length of one
+    keys.fixed[before][1] = _unit((out_x, out_y))
+    keys.fixed[after + 1][0] = _unit((in_x, in_y))
     keys.codes[before] = [1, 1]
-    keys.codes[after + 1] = [1, 1]
+    following[0] = 1
+    if following[1] not in _STEPS:
+        following[1] = 1
     return True
+
+
+def _cut_span(keys: Keys, flags: dict[str, Any]) -> tuple[float, float] | None:
+    """The part of a curve `cutKey -option curve` cuts, the range given
+    brought within the keys of the curve, None when it is before them or
+    the curve has none."""
+    span = keys.span(flags)
+    if span is None or not keys.inputs:
+        return None
+    low, high = span
+    if flags.get("index") is not None:
+        picked = keys.picked(flags)
+        if not picked:
+            return None
+        low, high = keys.inputs[picked[0]], keys.inputs[picked[-1]]
+    first, last = keys.inputs[0], keys.inputs[-1]
+    low = min(max(low, first), last)
+    high = min(high, last)
+    return None if high < low else (low, high)
+
+
+def _cut_curves(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> int:
+    """`cutKey -option curve`. A key goes in at each end of the range, which
+    keeps the curve around it, and the keys between the two go. The first
+    and the last key of a curve stay."""
+    if flags.get("index") is not None and flags.get("time") is not None:
+        raise RuntimeError("cutKey: Cannot specify both an index and a time")
+    count = 0
+    curves = curves_named(wiring, args, flags)
+    for curve in curves:
+        # Refused before a curve changes
+        for time in _cut_span(Keys(curve.node), flags) or ():
+            _insert(Keys(curve.node), time)
+    for curve in curves:
+        keys = Keys(curve.node)
+        span = _cut_span(keys, flags)
+        if span is None:
+            continue
+        low, high = span
+        if low == high:
+            # Nothing is between, and Maya counts the curve for a key there
+            if low in keys.inputs:
+                count += 1
+            continue
+        for time in span:
+            if _insert(keys, time):
+                keys.write()
+                keys = Keys(curve.node)
+        inside = []
+        for index, time in enumerate(keys.inputs):
+            if low < time < high:
+                inside.append(index)
+        if inside:
+            keys.remove(inside)
+            keys.write()
+        count += 1
+    return 0 if flags.get("clear") else count
 
 
 def _cut_flags(flags: dict[str, Any]) -> None:
     handled = ("time", "float", "index", "clear", "attribute", "option")
     check_flags("cutKey", flags, handled)
-    if flags.get("option") not in (None, "keys"):
-        raise NotImplementedError(f"cutKey -option {flags['option']}")
+    option = flags.get("option")
+    if option is not None and option not in _CUT_OPTIONS:
+        raise RuntimeError("Not a recognized option")
+    if option not in (None, "keys", "curve"):
+        # The keys after the range then move
+        raise NotImplementedError(f"cutKey -option {option}")
 
 
 def _named(args: tuple[Any, ...]) -> None:
@@ -460,6 +627,8 @@ def cut_key(
     and returns how many curves lost keys."""
     _cut_flags(flags)
     _named(args)
+    if flags.get("option") == "curve":
+        return _cut_curves(wiring(), args, flags)
     names = wiring().names
     emptied = []
     cutting = []
@@ -563,62 +732,98 @@ _SCALE_FLAGS = (
 )
 
 
+def _scaled_time(ticks: int, factor: float, pivot: float, size: float) -> int:
+    """Where `timeScale` takes a time in ticks. Maya holds the pivot in
+    seconds and the factor as 32 bit floats, so the pivot is the tick
+    nearest that float, a tick aside of frame 5 at 24 frames a second."""
+    seconds = float32(round_half_away(pivot * size) / TICKS_PER_SECOND)
+    about = round_half_away(seconds * TICKS_PER_SECOND)
+    away = float32(factor) * ((ticks - about) / TICKS_PER_SECOND)
+    return about + round_half_away(away * TICKS_PER_SECOND)
+
+
+def _scaled_times(
+    times: list[float], factor: float, pivot: float, size: float
+) -> list[float]:
+    """Where `timeScale` takes the times of keys, `size` the ticks of a
+    frame. The first and the last are scaled, those between keep their share
+    of the way."""
+    ticks = [round_half_away(time * size) for time in times]
+    start = _scaled_time(ticks[0], factor, pivot, size)
+    end = _scaled_time(ticks[-1], factor, pivot, size)
+    reach = ticks[-1] - ticks[0]
+    ratio = (end - start) / reach if reach else 0.0
+    found = []
+    for tick in ticks:
+        found.append(round_half_away(start + (tick - ticks[0]) * ratio) / size)
+    return found
+
+
 def scale_key(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> int:
-    """Scale the keys picked in value about `valuePivot`, mirror them in
-    time about `timePivot`, or fit those of the `time` range between
-    `newStartTime` and `newEndTime`. Returns how many curves changed."""
+    """Scale the keys picked in value about `valuePivot` and in time about
+    `timePivot`, or fit those of the `time` range between `newStartTime`
+    and `newEndTime`. Returns how many curves changed."""
     check_flags("scaleKey", flags, _SCALE_FLAGS)
     _named(args)
     if _keys_only("scaleKey", flags):
         return 0
     turn = float(flags.get("timeScale", 1.0))
-    if turn not in (1.0, -1.0) or float(flags.get("floatScale", 1.0)) != 1.0:
-        # Maya then lands the keys a tick aside
+    if float(flags.get("floatScale", 1.0)) != 1.0:
         raise NotImplementedError(f"scaleKey with {sorted(flags)}")
     if flags.get("includeUpperBound") is False:
         raise NotImplementedError("scaleKey with no upper bound")
     fitted = "newStartTime" in flags or "newEndTime" in flags
-    if fitted and not {"newStartTime", "newEndTime", "time"} <= set(flags):
+    if fitted and not {"newStartTime", "newEndTime"} <= set(flags):
         raise NotImplementedError(f"scaleKey with {sorted(flags)}")
     pivot = float(flags.get("timePivot", 0.0))
     scale = float(flags.get("valueScale", 1.0))
     middle = float(flags.get("valuePivot", 0.0))
-    low = start = stretch = 0.0
+    low, high = -math.inf, math.inf
+    start = end = 0.0
     if fitted:
-        low, high = _span(flags["time"])
-        if math.isinf(low) or math.isinf(high):
-            # Maya then ends the range at a key
-            raise NotImplementedError(f"scaleKey of the open range {flags['time']}")
+        if flags.get("time") is not None:
+            low, high = _span(flags["time"])
         start, end = float(flags["newStartTime"]), float(flags["newEndTime"])
-        # The keys of a range of one time go to the start
-        stretch = (end - start) / (high - low) if high != low else 0.0
-    changed = 0
+    scaled = []
     for curve in curves_named(wiring, args, flags):
         keys = Keys(curve.node)
         picked = keys.picked(flags)
         if not picked:
             continue
-        moves = fitted or turn == -1.0
+        moves = fitted or turn != 1.0
         fixed = any(1 in pair for pair in keys.codes)
         if moves and (not curve.timed or curve.weighted or fixed):
             # Tangents with a slope of their own turn with the keys
             raise NotImplementedError(f"scaleKey of {curve.name} in time")
-        if turn == -1.0 and any(a != b for a, b in keys.codes):
+        if not fitted and turn < 0 and any(a != b for a, b in keys.codes):
             raise NotImplementedError(f"scaleKey of {curve.name}, mirrored")
         keys.touch(picked)
-        for index in picked:
-            if fitted:
-                keys.inputs[index] = start + (keys.inputs[index] - low) * stretch
-            elif turn == -1.0:
-                keys.inputs[index] = pivot - (keys.inputs[index] - pivot)
-            keys.values[index] = middle + (keys.values[index] - middle) * scale
+        if fitted:
+            # An open end of the range is the first or the last key of the curve
+            first = keys.inputs[0] if math.isinf(low) else low
+            last = keys.inputs[-1] if math.isinf(high) else high
+            # The keys of a range of one time go to the start
+            stretch = (end - start) / (last - first) if last != first else 0.0
+            for index in picked:
+                keys.inputs[index] = start + (keys.inputs[index] - first) * stretch
+        else:
+            # Maya leaves the values alone with a new range
+            for index in picked:
+                keys.values[index] = middle + (keys.values[index] - middle) * scale
+            if moves:
+                size = curve.node.scene.units.size("time")
+                times = [keys.inputs[index] for index in picked]
+                for index, time in zip(picked, _scaled_times(times, turn, pivot, size)):
+                    keys.inputs[index] = time
         if moves:
             keys.sort()
         if not keys.in_order():
             raise NotImplementedError("scaleKey moving keys onto others")
+        scaled.append(keys)
+    # Every curve is worked out before one changes
+    for keys in scaled:
         keys.write()
-        changed += 1
-    return changed
+    return len(scaled)
 
 
 _TANGENT_EDITS = (
@@ -662,6 +867,12 @@ def key_tangent_edit(
     check_flags("keyTangent", flags, _TANGENT_EDITS)
     if _keys_only("keyTangent", flags):
         return 0
+    for flag in ("inTangentType", "outTangentType"):
+        if flags.get(flag) is not None and flags[flag] not in _CODES:
+            raise RuntimeError(
+                "Unrecognized tangent type.  Use auto, clamped, fixed, flat, linear, "
+                "plateau, spline, step, or stepnext."
+            )
     changed = 0
     for curve in curves_named(wiring, args, flags):
         node = curve.node
@@ -678,8 +889,9 @@ def key_tangent_edit(
         for index in picked:
             for position, flag in enumerate(("inTangentType", "outTangentType")):
                 if flags.get(flag) is not None:
-                    if flags[flag] not in _CODES:
-                        raise NotImplementedError(f"{flags[flag]} tangents")
+                    if position == 0 and flags[flag] == "step":
+                        # No tangent steps into a key
+                        continue
                     keys.codes[index][position] = _CODES[str(flags[flag])]
             if flags.get("lock") is not None:
                 keys.locks[index] = bool(flags["lock"])
@@ -776,13 +988,18 @@ def set_driven_keyframe(
     driver_node, _ = names.one(str(driver_name).partition(".")[0])
     driver = driver_node.attr(str(driver_name).partition(".")[2])
     count = 0
-    for plug in plugs_of(names, strings(args), flags):
+    named, whole = _asked(names, strings(args), flags)
+    for plug in whole:
+        if not locked(wiring(), plug):
+            named.append(plug)
+    for plug in named:
         given = flags.get("driverValue")
         number = float(given) if given is not None else _value(names, wiring, driver)
         if flags.get("value") is not None:
             value = float(flags["value"])
         else:
             value = _value(names, wiring, plug)
+        codes = _codes(plug, flags, new, False)
         curve = _curve_driving(wiring(), plug)
         if curve is None:
             curve = _new_curve(names, wiring, plug, False)
@@ -795,7 +1012,7 @@ def set_driven_keyframe(
         keys = Keys(curve)
         if keys.curve.timed:
             raise NotImplementedError(f"setDrivenKeyframe of {plug}, keyed over time")
-        keys.set(number, value, _codes(plug, flags, new, False))
+        keys.set(number, value, codes)
         keys.write()
         count += 1
     return count
@@ -943,13 +1160,14 @@ def bake_results(
     while time <= end + 1e-9:
         samples.append(time)
         time += step
-    plugs = plugs_of(names, strings(args), flags)
+    named, whole = _asked(names, strings(args), flags)
+    plugs = named + whole
     baked = []
     for plug in plugs:
         driver = wiring().into(plug)
-        if driver is None:
+        if driver is None or locked(wiring(), plug):
             # Maya bakes only the plugs something drives, and passes over a
-            # plug driven through its compound
+            # locked plug and one driven through its compound
             continue
         values = [_value(names, wiring, plug, sample) for sample in samples]
         if driver[1].node.type.startswith("animCurve"):

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .attributes import _internal, get_attr
+from .attributes import get_attr, internal
 from .connections import Plug, instanced
 from .flags import check_flags, strings
 from .nodes import long_name
@@ -227,7 +227,7 @@ def output(wiring: Wiring, attribute: Attribute) -> Any:
         raise NotImplementedError(f"{attribute} of a {node.type}, which Maya computes")
     numbers = {}
     for name in ("ia", "ib", "wa", "wb"):
-        numbers[name] = _internal(wiring, node.attr(name), frozenset())
+        numbers[name] = internal(wiring, node.attr(name))
     value = numbers["ia"] * numbers["wa"] + numbers["ib"] * numbers["wb"]
     kind = _ADDITIVE[node.type]
     return value / node.scene.units.size(kind) if kind else value

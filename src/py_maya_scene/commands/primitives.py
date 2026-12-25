@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Tuple
 
 from ..ascii.values import face_words
 from ..binary import geometry as geo
@@ -12,6 +12,7 @@ from ..binary.scene_chunks import float32_or_infinity as single
 
 if TYPE_CHECKING:
     from ..models.node import Node
+    from .connections import Wiring
 
 # A component tag, its name, then the components as `.ma` writes them
 Tag = Tuple[str, List[str]]
@@ -163,65 +164,81 @@ def ranges(kind: str, indices: list[int]) -> list[str]:
     return found
 
 
-def created(node: Node) -> geo.Mesh | geo.NurbsCurve | None:
-    """The geometry a creator node gives, None for one it cannot make."""
+def _direction(vector: tuple[float, ...]) -> tuple[float, float, float]:
+    """An axis of a creator node, which Maya counts as a length, 10 along y
+    in a scene in millimetres, as a direction."""
+    length = math.sqrt(sum(number * number for number in vector))
+    if not length:
+        return vector[0], vector[1], vector[2]
+    return vector[0] / length, vector[1] / length, vector[2] / length
+
+
+class Created(NamedTuple):
+    """The geometry a creator node gives, and the component tags of a mesh."""
+
+    geometry: geo.Mesh | geo.NurbsCurve
+    tags: list[Tag]
+
+
+def created(wiring: Wiring, node: Node) -> Created | None:
+    """What a creator node with nothing connected into it gives, None for
+    one this library cannot make."""
+    if any(d.node is node for _, _, d in wiring.entries(node)):
+        return None
     linear = node.scene.units.size("linear")
     if node.type == "makeNurbCircle":
-        if (
-            abs(node.attr("sweep").value - 360.0) > 1e-9
-            or node.attr("useTolerance").value
-        ):
+        sweep = node.attr("sweep").value * node.scene.units.size("angle")
+        if abs(sweep - 2 * math.pi) > 1e-9 or node.attr("useTolerance").value:
             return None
         normal = node.attr("normal").value
         center = node.attr("center").value
-        return circle(
+        curve = circle(
             node.attr("radius").value * linear,
-            (normal[0], normal[1], normal[2]),
+            _direction(normal),
             (center[0] * linear, center[1] * linear, center[2] * linear),
             node.attr("sections").value,
             node.attr("degree").value,
         )
+        return Created(curve, [])
     if node.type not in ("polyCube", "polyPlane", "polySphere"):
         return None
     axis = node.attr("axis").value
+    upright = _direction(axis) == (0.0, 1.0, 0.0)
     if node.type == "polySphere":
-        if list(axis) != [0.0, 1.0, 0.0] or node.attr("createUVs").value not in (
-            0,
-            1,
-            2,
-        ):
+        if not upright or node.attr("createUVs").value not in (0, 1, 2):
             return None
-        return sphere(
+        ball = sphere(
             node.attr("radius").value * linear,
             node.attr("subdivisionsAxis").value,
             node.attr("subdivisionsHeight").value,
             node.attr("createUVs").value,
         )
+        return Created(ball, [])
     if node.type == "polyCube":
         counts = [
             node.attr(f"subdivisions{side}").value
             for side in ("Width", "Height", "Depth")
         ]
-        if counts != [1, 1, 1] or list(axis) != [0.0, 1.0, 0.0]:
+        if counts != [1, 1, 1] or not upright:
             return None
         if node.attr("createUVs").value not in (0, 3, 4):
             return None
-        made, _ = cube(
+        box = cube(
             node.attr("width").value * linear,
             node.attr("height").value * linear,
             node.attr("depth").value * linear,
             node.attr("createUVs").value,
         )
-        return made
-    found, _ = plane(
+        return Created(*box)
+    flat = plane(
         node.attr("width").value * linear,
         node.attr("height").value * linear,
         node.attr("subdivisionsWidth").value,
         node.attr("subdivisionsHeight").value,
-        (axis[0], axis[1], axis[2]),
+        _direction(axis),
         node.attr("createUVs").value,
     )
-    return found
+    return Created(*flat)
 
 
 # A cube's corners as halves of its sizes, its edges, faces and tags

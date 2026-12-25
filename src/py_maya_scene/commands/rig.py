@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Any, Callable
 from .attributes import get_attr
 from .connections import instanced
 from .constraints import _cross
-from .display import _create
 from .edits import connect_attr, legal_name, named, next_name, set_attr
 from .flags import check_flags, strings
 from .history import list_history
 from .names import in_namespace
-from .nodes import is_a, long_name
+from .node_edits import create_named
+from .nodes import first_shape, is_a, long_name
 from .transforms import (
     IDENTITY,
     Placement,
@@ -72,7 +72,9 @@ def _skin_cluster(wiring: Wiring, word: str) -> Node:
     if node.type == "skinCluster":
         return node
     found = []
-    for name in list_history(wiring, (word,), {}) or []:
+    # A hidden geometry has its skin too
+    shape = names.name(first_shape(node))
+    for name in list_history(wiring, (shape,), {}) or []:
         other, _ = names.one(name)
         if other.type == "skinCluster":
             found.append(other)
@@ -257,8 +259,8 @@ def make_joint(
     flags: dict[str, Any],
 ) -> Node:
     """A joint under the transform of the DAG node selected, or the world,
-    at a place in the world, or in its parent with `relative`. The scale
-    of a parent joint drives its inverse scale."""
+    at a `position` in the world, or in its parent with `relative`. The
+    scale of a parent joint drives its inverse scale."""
     check_flags(
         "joint",
         flags,
@@ -284,14 +286,18 @@ def make_joint(
         parent = parent.parent
     scene = names.scene
     name = named(names, flags, in_namespace(names, "joint"))
-    made = _create(names, wiring, "joint", name, names.name(parent) if parent else None)
+    made = create_named(
+        names, wiring, "joint", name, names.name(parent) if parent else None
+    )
     # Maya's joint takes rotation limits of a whole turn either way
     turn = 2 * math.pi / scene.units.size("angle")
     set_attr(wiring(), (f"{names.name(made)}.minRotLimit", -turn, -turn, -turn), {})
     set_attr(wiring(), (f"{names.name(made)}.maxRotLimit", turn, turn, turn), {})
     linear = scene.units.size("linear")
-    given = [float(n) * linear for n in flags.get("position") or (0, 0, 0)]
-    if flags.get("relative") or parent is None:
+    position = flags.get("position")
+    given = [float(n) * linear for n in position or (0, 0, 0)]
+    if flags.get("relative") or parent is None or position is None:
+        # With no position it is where its parent is
         local = given
     else:
         world = world_matrix(wiring(), parent, parent.path)
@@ -554,8 +560,8 @@ def make_camera(
     transform = next_name(scene, in_namespace(names, base.rstrip("0123456789")))
     number = transform[len(transform.rstrip("0123456789")) :]
     shape = f"{in_namespace(names, base)}Shape{number}"
-    holder = _create(names, wiring, "transform", transform)
-    made = _create(names, wiring, "camera", shape, names.name(holder))
+    holder = create_named(names, wiring, "transform", transform)
+    made = create_named(names, wiring, "camera", shape, names.name(holder))
     values = {k: v for k, v in flags.items() if k != "name"}
     _edit_camera(wiring(), made, values)
     return [names.name(holder), names.name(made)]
@@ -685,12 +691,8 @@ for _axis in "XYZ":
     _LIMITS[f"enableScale{_axis}"] = (f"ms{_lower}e", f"xs{_lower}e")
 
 
-_CHANNELS = {"translation": "translate", "rotation": "rotate", "scale": "scale"}
-
-
 def _limit(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
-    """Set limits and their switches, then bring the values within the
-    limits that are on, as Maya does."""
+    """Set limits and their switches, which brings the values within them."""
     name = wiring.names.name(node)
     for flag, values in flags.items():
         if flag not in _LIMITS:
@@ -699,24 +701,6 @@ def _limit(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
         for attribute, value in zip(_LIMITS[flag], (low, high)):
             given = bool(value) if flag.startswith("enable") else float(value)
             set_attr(wiring, (f"{name}.{attribute}", given), {})
-    for kind, channel in _CHANNELS.items():
-        for axis in "XYZ":
-            low, high = _LIMITS[f"{kind}{axis}"]
-            low_on, high_on = _LIMITS[f"enable{kind[0].upper()}{kind[1:]}{axis}"]
-            plug = f"{name}.{channel}{axis}"
-            value = float(_value(wiring, node, f"{channel}{axis}"))
-            kept = value
-            if _value(wiring, node, low_on):
-                kept = max(kept, float(_value(wiring, node, low)))
-            if _value(wiring, node, high_on):
-                kept = min(kept, float(_value(wiring, node, high)))
-            if kept == value:
-                continue
-            short = f"{channel[0]}{axis.lower()}"
-            driven = wiring.driver(node, short, f"{channel}{axis}", channel[0], channel)
-            # Maya leaves a value that is locked or connected
-            if driven is None and not node.attr(short).locked:
-                set_attr(wiring, (plug, kept), {})
 
 
 def transform_limits(

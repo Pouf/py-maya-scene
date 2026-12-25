@@ -67,19 +67,12 @@ def _rename_into(scene: Scene, nodes: list[Node], old: str, new: str) -> None:
         node.rename(name, shapes=False)
 
 
-def _add(names: Names, full: str) -> None:
-    """A nested name makes each namespace on the way."""
-    parts = full.split(":")
-    for count in range(1, len(parts) + 1):
-        names.empty_namespaces.add(":".join(parts[:count]))
-
-
 def make_for(names: Names, name: str) -> None:
     """Make the namespace a new name is in, for the commands that make
     one the scene lacks."""
     space = in_namespace(names, name).rpartition(":")[0].lstrip(":")
     if space:
-        _add(names, space)
+        names.keep(f"{space}:")
 
 
 def namespace(
@@ -119,7 +112,8 @@ def namespace(
             raise RuntimeError(
                 f"A namespace of the given name '{name}' already exists."
             )
-        _add(names, full)
+        # A nested name makes each namespace on the way
+        names.keep(f"{full}:")
         return full
     if flags.get("setNamespace") is not None:
         given = str(flags["setNamespace"])

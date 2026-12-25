@@ -48,7 +48,7 @@ scene.save_as("edited.ma")
 | `transformLimits` | `query` with each axis of `translation`, `rotation`, `scale` and their `enable` flags |
 | `pluginInfo` | `query` with `loaded`, `registered`, `version`, `listPlugins`, `name` |
 | `about` | `query`, `version`, `majorVersion`, `batch` |
-| `listAttr` | `userDefined`, `keyable`, `locked`, `unlocked`, `channelBox`, `scalar`, `hasData`, `string`, `shortNames`, `visible`, `category`, `settable` with `userDefined` or `keyable`, `multi` on a plug or with `string` |
+| `listAttr` | `userDefined`, `keyable`, `locked`, `unlocked`, `channelBox`, `scalar`, `hasData`, `string`, `shortNames`, `visible`, `category`, `settable`, `multi` on a plug or with `string` |
 | `attributeQuery` | `node`, `enum`, `numberOfChildren`, `range`, `softRange`, `exists`, `longName`, `shortName`, `niceName`, `attributeType`, `multi`, `indexMatters`, `keyable`, `channelBox`, `hidden`, `storable`, `readable`, `writable`, `connectable`, `usedAsFilename`, `usedAsColor`, `listParent`, `listChildren`, `listEnum`, `listDefault`, `minExists`, `maxExists`, `minimum`, `maximum`, `softMinExists`, `softMaxExists`, `softMin`, `softMax`, `categories` |
 | `referenceQuery` | `filename`, `unresolvedName`, `withoutCopyNumber`, `shortName`, `referenceNode`, `namespace`, `parent`, `child`, `isLoaded`, `nodes`, `isNodeReferenced`, `editStrings`, `editNodes`, `editAttrs`, `showDagPath`, `editCommand`, `failedEdits`, `successfulEdits`, `topReference`, `dagPath` |
 | `addAttr` | `query` with every flag that makes an attribute, the `has` flags of its limits (`hasMinValue`, `hasMaxValue`, `hasSoftMinValue`, `hasSoftMaxValue`), `usedAsProxy` and `exists` |
@@ -90,13 +90,13 @@ scene.save_as("edited.ma")
 | `parent` | `relative`, `absolute`, `world`, `shape`, `noInvScale`, `addObject`, `removeObject` off |
 | `rename` | `ignoreShape` |
 | `xform` | `worldSpace`, `objectSpace`, `absolute`, `relative`, `matrix`, `translation`, `rotation`, `scale`, `shear`, `rotatePivot`, `scalePivot`, `pivots`, `zeroTransformPivots`, `centerPivots`, `centerPivotsOnComponents`, `rotateOrder`, `preserve` |
-| `move` | `relative`, `absolute`, `worldSpace`, `objectSpace`, `worldSpaceDistance`, `rotatePivotRelative`, `preserveChildPosition`, `moveX`, `moveY`, `moveZ` |
-| `rotate` | `relative`, `absolute`, `objectSpace`, `worldSpace`, `forceOrderXYZ`, `pivot`, `preserveChildPosition`, `rotateX`, `rotateY`, `rotateZ`, `rotateXYZ` |
-| `scale` | `relative`, `absolute`, `objectSpace`, `worldSpace` with `relative` and one factor, `pivot`, `preserveChildPosition`, `scaleX`, `scaleY`, `scaleZ` |
+| `move` | `relative`, `absolute`, `worldSpace`, `objectSpace`, `worldSpaceDistance`, `rotatePivotRelative`, `preserveChildPosition`, `moveX`, `moveY`, `moveZ`. Of the points of a mesh, a curve or a surface, `relative`, `absolute`, `worldSpace`, `objectSpace`, `localSpace` |
+| `rotate` | `relative`, `absolute`, `objectSpace`, `worldSpace`, `forceOrderXYZ`, `pivot`, `preserveChildPosition`, `rotateX`, `rotateY`, `rotateZ`, `rotateXYZ`. Of the points of a mesh, a curve or a surface, `relative`, `absolute`, `objectSpace`, `worldSpace`, `pivot` |
+| `scale` | `relative`, `absolute`, `objectSpace`, `worldSpace`, `pivot`, `preserveChildPosition`, `scaleX`, `scaleY`, `scaleZ`. Of the points of a mesh, a curve or a surface, `relative`, `absolute`, `objectSpace`, `worldSpace`, `pivot` |
 | `group` | `empty`, `name`, `parent`, `world`, `relative`, `absolute` |
 | `setKeyframe` | `attribute`, `time`, `value`, `inTangentType`, `outTangentType`, `insert` |
 | `keyframe` | `edit`, `time`, `float`, `index`, `timeChange`, `valueChange`, `absolute`, `relative`, `attribute`, `animation`, `option` `over` |
-| `cutKey` | `time`, `float`, `index`, `attribute`, `clear`, `option` `keys` |
+| `cutKey` | `time`, `float`, `index`, `attribute`, `clear`, `option` `keys` or `curve` |
 | `keyTangent` | `edit` with `time`, `float`, `index`, `inTangentType`, `outTangentType`, `inAngle`, `outAngle`, `lock`, `weightLock`, `weightedTangents`, `attribute`, `animation`, `stepAttributes`, and `global` with `inTangentType` and `outTangentType` |
 | `setDrivenKeyframe` | `currentDriver`, `driverValue`, `value`, `inTangentType`, `outTangentType`, `attribute` |
 | `setInfinity` | `preInfinite`, `postInfinite`, `query`, `attribute` |
@@ -110,8 +110,8 @@ scene.save_as("edited.ma")
 | `joint` | `name`, `position`, `absolute`, `relative`, `radius`, `orientation`, `scaleCompensate`, `degreeOfFreedom`, and `edit` with `radius`, `scaleCompensate`, `degreeOfFreedom`, `setPreferredAngles`, `orientJoint` xyz, `secondaryAxisOrient` y or z up or down, `zeroScaleOrient`, `children` |
 | `bakeResults` | `attribute`, `time`, `sampleBy`, `simulation`, `preserveOutsideKeys`, `sparseAnimCurveBake`, `disableImplicitControl`, `shape`, `minimizeRotation`, `removeBakedAttributeFromLayer`, `removeBakedAnimFromLayer`, and `bakeOnOverrideLayer`, `controlPoints`, `smart` off |
 | `renameAttr` | an attribute the file adds |
-| `makeIdentity` | `apply`, `translate`, `rotate`, `scale`, `preserveNormals` |
-| `delete` | `constructionHistory`, a no-op on nodes with none, `channels`, `staticChannels`, `inputConnectionsAndNodes`, `constraints`, `timeAnimationCurves`, `unitlessAnimationCurves` |
+| `makeIdentity` | `apply`, `translate`, `rotate`, `scale`, `jointOrient`, `preserveNormals` |
+| `delete` | `constructionHistory` of shapes with none or with one creator node this library computes, `channels`, `staticChannels`, `inputConnectionsAndNodes`, `constraints`, `timeAnimationCurves`, `unitlessAnimationCurves` |
 | `warning`, `error` | `noContext`, `showLineNumber` |
 | `refresh` | `force`, `currentView`, `suspend` |
 | `dgdirty` | `allPlugs`, `propagation` |
@@ -122,9 +122,13 @@ scene.save_as("edited.ma")
 | `referenceEdit` | `removeEdits` with `successfulEdits`, `failedEdits`, `editCommand`, `onReferenceNode` |
 | `pickWalk` | `direction` |
 | `objectCenter` | `gl`, `x`, `y`, `z` |
-| `scaleKey` | `time`, `index`, `attribute`, `animation`, `newStartTime` with `newEndTime`, `valueScale`, `valuePivot`, `timeScale` 1 or -1, `timePivot`, `includeUpperBound` |
+| `scaleKey` | `time`, `index`, `attribute`, `animation`, `newStartTime` with `newEndTime`, `valueScale`, `valuePivot`, `timeScale`, `timePivot`, `includeUpperBound` |
 | `directionalLight`, `ambientLight`, `pointLight`, `spotLight` | `name`, `intensity`, `rgb`, `ambientShade`, `coneAngle`, and `query` or `edit` of those values |
 | `displayPref` | `materialLoadingMode` and its `query` |
+| `upAxis` | `axis` and its `query` |
+| `selectMode` | `object`, `component` and their `query` |
+| `selectPref` | `trackSelectionOrder`, `selectTypeChangeAffectsActive` and their `query` |
+| `internalVar` | `userTmpDir` |
 | `hilite` | `replace`, `toggle`, `unHilite` |
 | `editRenderLayerGlobals` | `currentRenderLayer` the default layer, and its `query` |
 | `colorManagementPrefs` | `query` of `cmEnabled`, `cmConfigFileEnabled`, `configFilePath`, `viewTransformName`, `renderingSpaceName`, `outputTransformEnabled`, `outputTransformName`, `displayName`, `viewName`, `edit` of `cmEnabled` and `outputTransformEnabled` |
@@ -167,7 +171,7 @@ scene.save_as("edited.ma")
 | `matchTransform` | `position`, `rotation`, `scale`, `pivots` |
 | `unloadPlugin` | `force` |
 | `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint` | `name`, `weight`, `maintainOffset`, `offset`, `skip`, `skipTranslate`, `skipRotate`, and `edit` with `weight`, `remove` |
-| `aimConstraint` | also `aimVector`, `upVector`, `worldUpVector`, `worldUpType` but none, `worldUpObject` |
+| `aimConstraint` | also `aimVector`, `upVector`, `worldUpVector`, `worldUpType`, `worldUpObject` |
 | `camera` | `name`, `edit`, `filmFit`, `overscan`, `horizontalFilmOffset`, `verticalFilmOffset`, `lockTransform`, `cameraScale`, `focalLength`, `horizontalFilmAperture`, `verticalFilmAperture`, `nearClipPlane`, `farClipPlane`, `orthographic`, `orthographicWidth`, `centerOfInterest`, `lensSqueezeRatio`, `motionBlur`, `shutterAngle`, `panZoomEnabled`, `horizontalPan`, `verticalPan`, `zoom`, `horizontalShake` |
 
 ## Reference

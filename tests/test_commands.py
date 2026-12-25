@@ -13,7 +13,8 @@ from typing import Any
 import pytest
 
 import py_maya_scene
-from py_maya_scene.commands import references
+from py_maya_scene.binary import geometry as geo
+from py_maya_scene.commands import geometry_edits, references
 from py_maya_scene.data.command_flags import COMMAND_FLAGS
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
@@ -165,8 +166,21 @@ def _moving(call: dict[str, Any]) -> bool:
     Maya rounds otherwise."""
     flags = call["flags"]
     return call["command"] in MOVING or bool(
-        flags.get("insert") or flags.get("orientJoint")
+        flags.get("insert")
+        or flags.get("orientJoint")
+        or flags.get("option") == "curve"
     )
+
+
+def _tweaking(call: dict[str, Any]) -> bool:
+    """Whether a call moves vertices of a mesh, whose tweaks a scene in
+    another unit than centimetres rounds otherwise."""
+    if call["command"] == "scale" and call["flags"].get("worldSpace"):
+        # Scales the vertices under the nodes named
+        return True
+    if call["command"] not in ("move", "rotate", "scale"):
+        return False
+    return any(isinstance(word, str) and ".vtx[" in word for word in call["args"])
 
 
 # Numbers Maya computes from the points of meshes, which it holds as 32 bit
@@ -495,40 +509,39 @@ EDIT_FILES = sorted(SAMPLES.glob("*/*.edits.json"))
 # Cases Maya 2022 answers from its session, where it keeps the tangent of
 # a key that becomes the first after `cutKey` until it reads the file again
 SESSION_2022 = {
-    "curves": ["cut with ranges as text", "cut the keys of the selection"],
+    "curves": [
+        "cut with ranges as text",
+        "cut the keys of the selection",
+        # Maya 2022 gives a plug its place among the curves when it is locked
+        "key a whole node with locked and hidden plugs",
+        "set a driven key on a whole node with a locked plug",
+    ],
 }
 REFUSED = {
     "curves": [
         "set a weight",
-        "insert a key on a stepped curve",
-        "cut a curve by option",
-        "cut a range by option curve",
-        "scale keys in time about a pivot",
-        "delete what drives a plug, a shared node",
         "delete what drives a plug, a node of its own",
         "delete what drives a plug, a node with inputs",
         "delete what drives a plug, a keyed node",
-        "scale keys from a time on",
-        "ask for a lone driven key past 0",
         "key a plug driven through its compound",
+        "set a driven key on a whole node",
+        "key a whole node with a connected plug",
+        "cut a weighted curve by option",
+        "cut and close the gap",
     ],
-    "layers": [],
+    "layers": ["delete the base layer"],
     "rig": [
         "scaleConstraint staged then turned 1",
         "scaleConstraint staged on two targets 1",
         "list an aliased multi with no multi flag",
         "list history through every connection",
         "about the API version",
+        "delete every joint of a skin",
     ],
     "points": [
-        "duplicate a mesh with history",
         "duplicate with input connections",
-        "delete the history of a mesh",
-        "freeze the translation of a curve",
-        "freeze a group",
         "create a colour set on a skinned mesh",
         "instance then parent under a node",
-        "instance then parent the original",
         "instance a mesh with shaded faces",
         "instance then parent relative",
         "list an ordered selection with components",
@@ -540,9 +553,14 @@ REFUSED = {
         "remove the only parent of a shape",
         "remove an instance made of a transform",
         "reorder next to an instance",
-        "scale a node in the world",
-        "scale the points of a curve in the world",
         "smooth a curve for display",
+        "delete the history of a driven cube",
+        "delete the history of a skinned mesh",
+        "freeze a cube with history",
+        "freeze an instance",
+        "freeze a rotation driven whole",
+        "rotate vertices before and after their node",
+        "instance a joint with no child",
     ],
     "instances": [],
     "refedits": ["remove a connection edit", "remove the lock edits of a node"],
@@ -551,11 +569,8 @@ REFUSED = {
         "connect a name of two",
         "create an unknown type",
         "create under a shape",
-        "delete a history node",
-        "delete history",
         "parent a dg node",
         "parent under a dg node",
-        "parent keeping the place under a moved group",
         "parent an instance",
         "move a driven node",
         "turn relative names on",
@@ -579,35 +594,16 @@ REFUSED = {
         "remove a component",
         "add a component",
         "force faces",
-        "parent keeping the place under a rotated group",
-        "parent to the world keeping the place",
         "expression on a missing object",
-        "list every settable attribute",
         "add a proxy of a compound",
+        "deform a mesh with components in sets",
     ],
-    "transforms": [
-        "parent a joint keeping the place",
-        "group two nodes",
-        "group the selection",
-        "group a node with no shape",
-        "group a joint",
-        "rotate a child relative in world space",
-        "scale a child in world space",
-        "scale relative in world space about a pivot",
-        "scale relative in world space",
-    ],
+    "transforms": [],
     "units": [
         "animated",
         "animated time",
-        "double array",
-        "double array counted",
-        "int array",
-        "matrix data",
-        "matrix data loose",
-        "matrix attribute",
-        "vector array",
-        "point array",
         "lock a default node",
+        "matrix of a computed plug",
     ],
 }
 
@@ -652,11 +648,11 @@ def _differing(
     if any(_moving(call) for call in made):
         close = 1e-9
     for call in made:
-        if call["command"] in ("group", "polySphere") or call["flags"].get(
-            "centerPivots"
-        ):
-            # Pivots at the center of a box and the points of spheres come from
-            # 32 bit float math Maya rounds otherwise
+        loose = call["command"] in ("group", "polySphere", "makeIdentity")
+        if loose or _tweaking(call) or call["flags"].get("centerPivots"):
+            # Pivots at the center of a box, the points of spheres and those of
+            # frozen or moved meshes come from 32 bit float math Maya rounds
+            # otherwise
             close = 1e-6
     # Selecting a set selects its members, in an order files do not give
     members = False
@@ -1188,8 +1184,8 @@ def test_refused_edits_write_nothing() -> None:
     refusals: tuple[tuple[str, str, tuple[str, ...], dict[str, Any]], ...] = (
         ("points", "duplicate", ("skinned",), {}),
         ("points", "createDisplayLayer", ("nope",), {"name": "broken"}),
-        ("transforms", "group", ("pivoted", "kid"), {}),
-        ("rig", "aimConstraint", ("leader", "limited"), {"worldUpType": "none"}),
+        ("points", "group", ("skinned",), {}),
+        ("rig", "aimConstraint", ("leader", "limited"), {"worldUpType": "object"}),
         ("rig", "blendShape", ("bump", "blob"), {"origin": "user"}),
         (
             "rig",
@@ -1234,3 +1230,17 @@ def test_session_commands_answer_as_a_batch_session(tmp_path: Path) -> None:
     assert called == [True]
     with pytest.raises(RuntimeError, match="stop here"):
         cmds.error("stop here")
+    folder = cmds.internalVar(userTmpDir=True)
+    assert folder.endswith("/") and "\\" not in folder
+    assert Path(folder) == Path(tempfile.gettempdir())
+
+
+def test_periodic_surface_points_repeat() -> None:
+    """A surface closed along v stores its first three rows again at the
+    end, which follow the points they repeat."""
+    points = [0.0] * (4 * 11 * 3)
+    tube = geo.NurbsSurface(3, 3, 1, 8, 0, 2, False, 3, [], [], points, b"N")
+    assert geometry_edits._repeats(tube, 1 * 11 + 2) == [13, 21]
+    assert geometry_edits._repeats(tube, 1 * 11 + 5) == [16]
+    ring = tube._replace(form_u=2, spans_u=4, degree_u=3, form_v=0)
+    assert geometry_edits._repeats(ring, 2 * 11 + 5) == [27, 6 * 11 + 5]

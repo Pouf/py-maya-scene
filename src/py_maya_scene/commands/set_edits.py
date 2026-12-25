@@ -12,13 +12,12 @@ from .connections import instanced
 from .connections import sets as set_members
 from .edits import _new_name, _unwire, connect_attr, set_attr
 from .flags import check_flags, strings
-from .history import _start
 from .node_edits import create_node
-from .nodes import _intermediate, is_a, makes_member
+from .nodes import _intermediate, first_shape, is_a, long_name, makes_member
 
 if TYPE_CHECKING:
     from ..models.node import Node
-    from .connections import Wiring
+    from .connections import Plug, Wiring
     from .names import Names
 
 # Makes a node as `createNode` does, from its arguments and flags
@@ -263,14 +262,19 @@ _HIDDEN_SETS = {
 def _all_sets(names: Names) -> list[str]:
     """Every set, the last made first, with the sets of Maya's session
     that `ls` hides. Maya gives them all whatever `type` asks."""
-    found = []
+    # Maya lists the sets type by type, the last made of each first
+    found: dict[str, list[str]] = {
+        "objectSet": [],
+        "animLayer": [],
+        "shadingEngine": [],
+    }
     for node in reversed(names.nodes):
         if not is_a(node, "objectSet"):
             continue
-        if node.type not in ("objectSet", "shadingEngine"):
+        if node.type not in found:
             raise NotImplementedError(f"listSets with the {node.type} {node.name}")
-        found += [*_HIDDEN_SETS.get(node.name, ()), names.name(node)]
-    return found
+        found[node.type] += [*_HIDDEN_SETS.get(node.name, ()), names.name(node)]
+    return found["objectSet"] + found["animLayer"] + found["shadingEngine"]
 
 
 def list_sets(
@@ -304,8 +308,17 @@ def list_sets(
         if not node.is_transform:
             raise NotImplementedError(f"listSets -extendToShape of {node.name}")
         # Then the sets of its shape, of the node again when it has none
-        found += _sets_of(wiring(), _start(node, True), kind)
+        found += _sets_of(wiring(), first_shape(node), kind)
     return found or None
+
+
+def _blended_in(source: Plug, destination: Plug) -> bool:
+    """Whether a connection makes its source's node a member of an
+    animation layer, the message of a blend node into `blendNodes`."""
+    layer = destination.node
+    if layer.type != "animLayer" or source.attribute not in ("msg", "message"):
+        return False
+    return long_name(layer, destination.attribute.partition("[")[0]) == "blendNodes"
 
 
 def _sets_of(wiring: Wiring, node: Node, kind: Any) -> list[str]:
@@ -316,7 +329,9 @@ def _sets_of(wiring: Wiring, node: Node, kind: Any) -> list[str]:
     found: list[str] = []
     members = []
     for position, source, destination in wiring.entries(node):
-        if source.node is node and makes_member(source, destination):
+        if source.node is not node:
+            continue
+        if makes_member(source, destination) or _blended_in(source, destination):
             group = source.attribute.rpartition(".og[")[2].rstrip("]")
             order = int(group) + 1 if group.isdigit() else 0
             members.append((order, position, destination))

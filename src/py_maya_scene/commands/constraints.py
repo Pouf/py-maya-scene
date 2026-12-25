@@ -8,7 +8,7 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from ..binary.scene_chunks import angles_quaternion
-from .attributes import _internal, _resolved
+from .attributes import internal, resolved
 from .transforms import (
     Matrix,
     Quaternion,
@@ -76,12 +76,12 @@ def output(wiring: Wiring, attribute: Attribute) -> Any:
 def _three(wiring: Wiring, node: Node, name: str) -> list[float]:
     found = []
     for axis in _AXES:
-        found.append(_internal(wiring, node.attr(name + axis), frozenset()))
+        found.append(internal(wiring, node.attr(name + axis)))
     return found
 
 
 def _number(wiring: Wiring, node: Node, name: str) -> float:
-    return float(_resolved(wiring, node.attr(name), frozenset()))
+    return float(resolved(wiring, node.attr(name)))
 
 
 def _targets(wiring: Wiring, node: Node) -> list[int]:
@@ -208,15 +208,48 @@ class _Target:
     def order(self) -> int:
         return int(_number(self.wiring, self.node, f"{self.name}.tro"))
 
+    def unscaled(self) -> Matrix | None:
+        """What takes out the scale a target joint of a parent constraint
+        does not follow, the inverse of its inverse scale without its sign,
+        None for another target."""
+        if self.node.type != "parentConstraint":
+            return None
+        if not _number(self.wiring, self.node, f"{self.name}.tsc"):
+            return None
+        values = self.three("tis")
+        if not all(values):
+            raise NotImplementedError(
+                f"{self.node.name} with a target under a joint of no scale"
+            )
+        return scaling(*[abs(1.0 / value) for value in values])
+
+    def above(self, inward: Matrix) -> Matrix:
+        """What takes the target's own rotation to the space of the driven
+        node, the target's parent matrix times `inward`, the inverse parent
+        matrix of that node. An orient constraint scales it by the inverse
+        scale of a driven joint that follows no parent scale."""
+        found = multiply(self.frame, inward)
+        unscaled = self.unscaled()
+        if unscaled is not None:
+            found = multiply(unscaled, found)
+        node = self.node
+        if node.type == "orientConstraint" and _number(self.wiring, node, "ssc"):
+            found = multiply(found, scaling(*_three(self.wiring, node, "is")))
+        return found
+
+    def own_turn(self) -> Matrix:
+        """The rotation of the target in its parent, with its joint orient."""
+        turn = rotation(self.three("tr"), self.order())
+        if "tjo" in self.node._specs():
+            turn = multiply(turn, rotation(self.three("tjo")))
+        return turn
+
     def turn_into(self, inward: Matrix) -> Matrix:
         """The rotation of the target where the driven node is, `inward` the
         inverse parent matrix of that node. Maya takes the rotation of the
         target's parent matrix times that matrix, which under a sheared
         parent is not the rotations of the two in turn."""
-        own = rotation(self.three("tr"), self.order())
-        if "tjo" in self.node._specs():
-            own = multiply(own, rotation(self.three("tjo")))
-        return multiply(own, _turn(multiply(self.frame, inward)))
+        return multiply(self.own_turn(), _turn(self.above(inward)))
 
     def quaternion_into(self, inward: Matrix) -> Quaternion:
         """The rotation of `turn_into` as the quaternion Maya blends, made
@@ -226,29 +259,26 @@ class _Target:
         if "tjo" in self.node._specs():
             joint = angles_quaternion(self.three("tjo"), 0)
             found = quaternion_product(found, joint)
-        above = maya_angles(_turn(multiply(self.frame, inward)), 0)
+        above = maya_angles(_turn(self.above(inward)), 0)
         return quaternion_product(found, angles_quaternion(above, 0))
 
     def frame_turn(self) -> Matrix:
         """The scale and rotation of the target in the world, the frame a
         parent constraint keeps its offset in."""
-        turn = rotation(self.three("tr"), self.order())
-        own = multiply(scaling(*self.three("ts")), turn)
+        own = multiply(scaling(*self.three("ts")), self.own_turn())
+        unscaled = self.unscaled()
+        if unscaled is not None:
+            # Maya takes that scale out twice here, measured in Maya 2025
+            own = multiply(multiply(own, unscaled), unscaled)
         frame = multiply(own, self.frame)
         frame[12:15] = [0.0, 0.0, 0.0]
         return frame
 
     def scale(self) -> list[float]:
-        """The scale of the target in the world, axis by axis."""
-        lengths = _lengths(self.frame)
-        return [a * b for a, b in zip(self.three("ts"), lengths)]
-
-
-def _lengths(matrix: Matrix) -> list[float]:
-    found = []
-    for row in range(3):
-        found.append(math.sqrt(sum(matrix[row * 4 + k] ** 2 for k in range(3))))
-    return found
+        """The scale of the target in the world, axis by axis, its own
+        times the scale Maya splits its parent matrix into."""
+        above = decompose(self.frame)[0]
+        return [a * b for a, b in zip(self.three("ts"), above)]
 
 
 def _weighted(wiring: Wiring, node: Node) -> Iterator[_Target]:
@@ -293,7 +323,6 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
     total = sum(target.weight for target in targets)
     # From the world into the space of the driven node's parent
     inward = _matrix(wiring, node, "cpim")
-    parent = inverse(inward)
     found: dict[str, list[float]] = {}
     kind = node.type
     if kind == "poleVectorConstraint":
@@ -335,11 +364,17 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
                         f"{node.name} with a target scaled to {value}"
                     )
                 logs[axis] += target.weight * math.log(value)
-        lengths = _lengths(parent)
-        found["cs"] = [
-            offset[axis] * math.exp(logs[axis] / total) / lengths[axis]
-            for axis in range(3)
-        ]
+        # The scale of the inverse parent matrix, left out for a joint
+        # that follows no parent scale
+        shrink = [1.0, 1.0, 1.0]
+        if not ("tsc" in node._specs() and _number(wiring, node, "tsc")):
+            shrink = decompose(inward)[0]
+        found["cs"] = []
+        for axis in range(3):
+            value = offset[axis] * math.exp(logs[axis] / total)
+            if abs(shrink[axis]) > 1e-10:
+                value *= shrink[axis]
+            found["cs"].append(value)
     return found
 
 
@@ -358,9 +393,7 @@ def _rotation(
             before = angles_quaternion(target.three("tor"), order)
             quaternion = quaternion_product(before, quaternion)
         turns.append((target.weight, quaternion))
-    local = _blend(wiring, node, turns)
-    if "cjo" in node._specs():
-        local = multiply(local, inverse(rotation(_three(wiring, node, "cjo"))))
+    local = without_orient(wiring, node, _blend(wiring, node, turns))
     if parent and "udt" in node._specs() and _number(wiring, node, "udt"):
         raise NotImplementedError(f"{node.name} with a decomposition target")
     # One target in the rotate order of the driven node gives the angles
@@ -408,6 +441,14 @@ def orientation(wiring: Wiring, node: Node, inward: Matrix) -> Matrix:
         raise NotImplementedError(f"{node.name} with no target weighted")
     turns = [(target.weight, target.quaternion_into(inward)) for target in targets]
     return _blend(wiring, node, turns)
+
+
+def without_orient(wiring: Wiring, node: Node, turn: Matrix) -> Matrix:
+    """The rotation a constraint gives the rotate of a driven joint for the
+    rotation `turn` of its targets, the joint orient taken out."""
+    if "cjo" not in node._specs():
+        return turn
+    return multiply(turn, inverse(rotation(_three(wiring, node, "cjo"))))
 
 
 def _cross(a: list[float], b: list[float]) -> list[float]:
@@ -466,10 +507,12 @@ def _quaternion_turn(quaternion: tuple[float, float, float, float]) -> Matrix:
     ]  # fmt: skip
 
 
-def _world_up(wiring: Wiring, node: Node, place: list[float]) -> list[float]:
+def _world_up(wiring: Wiring, node: Node, place: list[float]) -> list[float] | None:
     """The direction the second axis turns to, in the world, by
-    `worldUpType`."""
+    `worldUpType`, None for none."""
     kind = int(_number(wiring, node, "wut"))
+    if kind == 4:
+        return None
     if kind == 0:
         up = [0.0, 1.0, 0.0]
     elif kind == 1:
@@ -482,7 +525,7 @@ def _world_up(wiring: Wiring, node: Node, place: list[float]) -> list[float]:
     elif kind == 3:
         up = _three(wiring, node, "wu")
     else:
-        raise NotImplementedError(f"{node.name} with no world up")
+        raise NotImplementedError(f"{node.name} with world up type {kind}")
     return _unit(up)
 
 
@@ -514,18 +557,21 @@ def aim_angles(
     # The world up comes into the parent's space as a normal does
     normals = inverse(inward)
     normals[12:15] = [0.0, 0.0, 0.0]
-    leaning = point(_world_up(wiring, node, place), _transposed(normals))
-    turned = _quaternion_turn(_arc(aim, toward))
-    turned_up = point(up, turned)
-    target_up = _cross(_cross(toward, leaning), toward)
-    own_up = _cross(_cross(toward, turned_up), toward)
-    twist = _arc(own_up, target_up)
-    if abs(twist[3]) <= 9.999999747378752e-06:
-        # A half turn about the direction of the targets
-        twist = (toward[0], toward[1], toward[2], twist[3])
-    whole = multiply(turned, _quaternion_turn(twist))
-    if "cjo" in node._specs():
-        whole = multiply(whole, inverse(rotation(_three(wiring, node, "cjo"))))
+    world_up = _world_up(wiring, node, place)
+    whole = _quaternion_turn(_arc(aim, toward))
+    if world_up is not None:
+        # With no world up the aim vector takes the shortest turn, and
+        # nothing turns the node about it
+        leaning = point(world_up, _transposed(normals))
+        turned_up = point(up, whole)
+        target_up = _cross(_cross(toward, leaning), toward)
+        own_up = _cross(_cross(toward, turned_up), toward)
+        twist = _arc(own_up, target_up)
+        if abs(twist[3]) <= 9.999999747378752e-06:
+            # A half turn about the direction of the targets
+            twist = (toward[0], toward[1], toward[2], twist[3])
+        whole = multiply(whole, _quaternion_turn(twist))
+    whole = without_orient(wiring, node, whole)
     order = int(_number(wiring, node, "cro"))
     angles = maya_angles(whole, order)
     offset = _three(wiring, node, "o")

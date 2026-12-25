@@ -10,11 +10,12 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..binary import geometry as geo
 from ..resolvers.file_attributes import maya_year
+from .connections import in_component_sets
 from .constraint_edits import _leaf
-from .display import _create
 from .edits import ALIAS_FLAGS, add_attr, connect_attr, named, next_name, set_attr
 from .flags import check_flags, pairs, strings
 from .geometry import _shape_named, points, topology
+from .node_edits import create_named
 from .nodes import _intermediate
 from .transforms import (
     IDENTITY,
@@ -210,13 +211,16 @@ def deformed(
     if len(shape.paths) > 1:
         # The original shape cannot be made under an instance
         raise NotImplementedError(f"{kind} of {shape.name}, an instance")
+    if in_component_sets(wiring(), shape):
+        # Maya sorts the components of the original shape in nodes of their own
+        raise NotImplementedError(f"{kind} of {shape.name}, with components in a set")
     scene = names.scene
-    node = _create(names, wiring, kind, name)
-    if between is not None:
-        between(node)
+    node = create_named(names, wiring, kind, name)
     stem = f"{shape.name.rpartition('|')[2]}Orig"
     orig_name = stem if not scene._names().get(stem) else next_name(scene, stem)
-    orig = _create(names, wiring, "mesh", orig_name, names.name(holder))
+    orig = create_named(names, wiring, "mesh", orig_name, names.name(holder))
+    if between is not None:
+        between(node)
     scene._copy_records(orig, shape)
     scene._drop_mesh(shape)
     orig_plug = names.name(orig)
@@ -290,7 +294,7 @@ def _stacked(
             if fed is None:
                 raise NotImplementedError(f"a deformer on {shape.name}, fed by Maya")
             break
-    node = _create(names, wiring, kind, name)
+    node = create_named(names, wiring, kind, name)
     if between is not None:
         between(node)
     node_name, orig_name = names.name(node), names.name(orig)
@@ -350,12 +354,14 @@ def cluster(
     made: dict[str, Node] = {}
 
     def handle(node: Node) -> None:
-        transform = _create(names, wiring, "transform", f"{names.name(node)}Handle")
+        transform = create_named(
+            names, wiring, "transform", f"{names.name(node)}Handle"
+        )
         made["transform"] = transform
         transform_name = names.name(transform)
         set_attr(wiring(), (f"{transform_name}.rotatePivot", *shown), {})
         set_attr(wiring(), (f"{transform_name}.scalePivot", *shown), {})
-        handle_shape = _create(
+        handle_shape = create_named(
             names,
             wiring,
             "clusterHandle",
@@ -522,10 +528,10 @@ def lattice(
             ("lattice", "Lattice", product(box, shaping)),
             ("baseLattice", "Base", box),
         ):
-            transform = _create(names, wiring, "transform", f"{stem}{part}")
+            transform = create_named(names, wiring, "transform", f"{stem}{part}")
             if matrix != IDENTITY:
                 write(wiring(), transform, split(matrix, 0))
-            made[part] = _create(
+            made[part] = create_named(
                 names, wiring, kind, f"{stem}{part}Shape", names.name(transform)
             )
             made[part + "Transform"] = transform
@@ -550,7 +556,7 @@ def lattice(
         set_attr(wiring(), (f"{base_name}.visibility",), {"keyable": False})
 
     if shape is None:
-        node = _create(names, wiring, "ffd", name)
+        node = create_named(names, wiring, "ffd", name)
         frames(node)
     else:
         node, _ = deformed(names, wiring, "ffd", name, shape, frames)

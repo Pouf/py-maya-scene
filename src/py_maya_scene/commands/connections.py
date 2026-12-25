@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from ..attribute_paths import leaf_name
+from ..attribute_paths import leaf_name, root_name
 from ..dag_paths import parent_path
+from ..models.attribute import full_path
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.type_details import attribute_details
@@ -325,6 +327,14 @@ _CONNECTIONS_FLAGS = (
 )
 
 
+def in_component_sets(wiring: Wiring, node: Node) -> bool:
+    """Whether components of the shape are members of sets."""
+    for _, source, _ in wiring.entries(node):
+        if source.node is node and ".og[" in instanced(source):
+            return True
+    return False
+
+
 def list_connections(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[str] | None:
@@ -343,19 +353,23 @@ def list_connections(
             asked_plugs.append(wiring.plug(f"{path}{dot}{attribute}"))
     for asked in asked_plugs:
         # Maya lists the connections plug by plug, in the order the plugs
-        # were first connected
+        # were first connected, those from a plug before the one into it
         by_plug: dict[str, list[tuple[Plug, Plug, bool]]] = {}
+        # Every connected plug of the node has its place, listed or not
+        connected = []
         for _, source, destination in wiring.entries(asked.node):
-            ours = destination.node is asked.node and _within(destination, asked)
-            if ours and flags.get("source", True):
-                key = _indexed(destination)
-                by_plug.setdefault(key, []).append((destination, source, True))
-            ours = source.node is asked.node and _within(source, asked)
-            if ours and flags.get("destination", True):
+            if source.node is asked.node:
                 key = _indexed(source)
-                by_plug.setdefault(key, []).append((source, destination, False))
-        for plug_pairs in by_plug.values():
-            pairs += plug_pairs
+                connected.append(key)
+                if _within(source, asked) and flags.get("destination", True):
+                    by_plug.setdefault(key, []).append((source, destination, False))
+            if destination.node is asked.node:
+                key = _indexed(destination)
+                connected.append(key)
+                if _within(destination, asked) and flags.get("source", True):
+                    by_plug.setdefault(key, []).append((destination, source, True))
+        for key in _plug_order(asked.node, list(dict.fromkeys(connected))):
+            pairs += sorted(by_plug.get(key, []), key=lambda pair: pair[2])
     types = []
     for flag in ("type", "exactType"):
         if flag in flags:
@@ -374,9 +388,9 @@ def list_connections(
         if "type" in flags and not any(is_a(node, node_type) for node_type in types):
             continue
         if flags.get("connections"):
-            listed.append(wiring.name(plug))
+            listed.append(_listed(wiring, plug))
         if flags.get("plugs"):
-            listed.append(wiring.name(other))
+            listed.append(_listed(wiring, other))
         elif node._is_shape and not flags.get("shapes"):
             # A shape goes by its transform, unless `shapes` asks for it
             parents = names.find(parent_path(other.path))
@@ -384,6 +398,43 @@ def list_connections(
         else:
             listed.append(names.name(node, other.path))
     return listed or None
+
+
+def _by_alias(node: Node, name: str) -> str:
+    """The name of a plug with its alias in place of the attribute, when it
+    has one."""
+    node_name, _, attribute = name.partition(".")
+    for alias, target in node.aliases().items():
+        if target == attribute:
+            return f"{node_name}.{alias}"
+    return name
+
+
+def _listed(wiring: Wiring, plug: Plug) -> str:
+    """The name `listConnections` gives a plug, by its alias on a node that
+    is not in the DAG."""
+    name = wiring.name(plug)
+    return name if plug.node.is_dag else _by_alias(plug.node, name)
+
+
+def _plug_order(node: Node, keys: list[str]) -> list[str]:
+    """The plugs of a node in the order Maya lists their connections, given
+    in the order they were first connected. The plugs of one attribute come
+    together where the first of them came, the elements of a multi by
+    index."""
+    specs = node._specs()
+    tops: dict[str, list[str]] = {}
+    for key in keys:
+        top, _ = full_path([(root_name(key), None)], specs)[0]
+        tops.setdefault(top, []).append(key)
+    found = []
+    for together in tops.values():
+        found += sorted(together, key=_indices)
+    return found
+
+
+def _indices(key: str) -> list[int]:
+    return [int(number) for number in re.findall(r"\[(\d+)\]", key)]
 
 
 def _beyond(wiring: Wiring, plug: Plug, is_source: bool) -> list[Plug]:
@@ -432,7 +483,7 @@ def connection_info(
             if spec is not None and spec.multi and not name.endswith("]"):
                 # Maya names the element a multi connected whole gives
                 name += "[0]"
-            return name
+            return _by_alias(sources[0].node, name)
         # A child of a connected compound answers with the source of its parent
         path = asked.node.attr(instanced(asked))._path
         nearest: tuple[int, Plug] | None = None
@@ -446,9 +497,14 @@ def connection_info(
             if len(driven) < len(path) and path[: len(driven)] == driven:
                 if nearest is None or len(driven) > nearest[0]:
                     nearest = (len(driven), source)
-        return wiring.name(nearest[1], indexed=True) if nearest else ""
+        if nearest is None:
+            return ""
+        return _by_alias(nearest[1].node, wiring.name(nearest[1], indexed=True))
     if flags.get("destinationFromSource"):
-        return [wiring.name(plug, indexed=True) for plug in destinations]
+        found = []
+        for plug in destinations:
+            found.append(_by_alias(plug.node, wiring.name(plug, indexed=True)))
+        return found
     raise NotImplementedError("connectionInfo with none of its query flags")
 
 

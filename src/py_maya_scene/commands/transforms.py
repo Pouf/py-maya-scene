@@ -9,15 +9,15 @@ centimetres, as Maya gives them.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, List, Sequence, Tuple
 
 from ..binary import scene_chunks as sc
 from ..dag_paths import parent_path
 from ..resolvers.file_attributes import type_chain
 from ..units import scene_value
-from .attributes import _drivers, _internal, _resolved
+from .attributes import _drivers, internal, resolved
 from .edits import set_attr
-from .flags import check_flags, numbers_and_names, strings
+from .flags import check_flags, strings
 from .nodes import is_a
 
 if TYPE_CHECKING:
@@ -255,7 +255,7 @@ def point(values: Sequence[float], matrix: Sequence[float]) -> list[float]:
 
 def _matrix(wiring: Wiring, node: Node, name: str) -> Matrix:
     """The matrix of a plug, the identity for a plug that holds none."""
-    value = _resolved(wiring, node.attr(name), frozenset())
+    value = resolved(wiring, node.attr(name))
     return list(IDENTITY) if value is None else [float(n) for n in value]
 
 
@@ -272,27 +272,25 @@ class Placement:
         self.values = {}
         for name in PLACING:
             self.values[name] = self._three(name)
-        self.order = int(_resolved(wiring, node.attr("rotateOrder"), frozenset()))
+        self.order = int(resolved(wiring, node.attr("rotateOrder")))
         # What undoes the scale of a joint's parent
         self.unscale = [1.0, 1.0, 1.0]
         if self.joint:
             self.values["jointOrient"] = self._three("jointOrient")
-            compensates = _resolved(
-                wiring, node.attr("segmentScaleCompensate"), frozenset()
-            )
+            compensates = resolved(wiring, node.attr("segmentScaleCompensate"))
             inverse_scale = (
                 self._three("inverseScale") if compensates else (1.0, 1.0, 1.0)
             )
             self.values["inverseScale"] = inverse_scale
+            if not all(inverse_scale):
+                raise NotImplementedError(f"the matrix of {node.name}, under no scale")
             self.unscale = [1.0 / value for value in inverse_scale]
             for name in ("shear", *_PIVOTS):
                 if any(self.values[name]):
                     raise NotImplementedError(
                         f"the matrix of the joint {node.name} with {name}"
                     )
-        self.inherits = bool(
-            _resolved(wiring, node.attr("inheritsTransform"), frozenset())
-        )
+        self.inherits = bool(resolved(wiring, node.attr("inheritsTransform")))
         self.offset = list(IDENTITY)
         if "opm" in node._specs():
             self.offset = _matrix(wiring, node, "offsetParentMatrix")
@@ -300,8 +298,21 @@ class Placement:
     def _three(self, name: str) -> tuple[float, float, float]:
         found = []
         for child in _children(name):
-            found.append(_internal(self.wiring, self.node.attr(child), frozenset()))
+            found.append(internal(self.wiring, self.node.attr(child)))
         return found[0], found[1], found[2]
+
+    def pivot(self, name: str, above: Sequence[float]) -> list[float]:
+        """Where the `rotatePivot` or the `scalePivot` goes through `above`,
+        the matrix of what is above the node."""
+        v = self.values
+        if name == "scalePivot":
+            return point(v["scalePivot"], multiply(self.matrix(), above))
+        moved = []
+        for at, shift, place in zip(
+            v["rotatePivot"], v["rotatePivotTranslate"], v["translate"]
+        ):
+            moved.append(at + shift + place)
+        return point(moved, above)
 
     def matrix(self) -> Matrix:
         """The node's own matrix, its `matrix` attribute, without the
@@ -393,7 +404,7 @@ def plug_matrix(wiring: Wiring, attribute: Attribute) -> Matrix:
         else:
             placed = Placement(wiring, node)
             # The parent matrix holds the offset parent matrix
-            found = multiply(placed.matrix(), _above(wiring, placed, path))
+            found = multiply(placed.matrix(), above_node(wiring, placed, path))
     return inverse(found) if short in _INVERSES else found
 
 
@@ -403,12 +414,12 @@ def _parent_side(wiring: Wiring, node: Node, path: str) -> Matrix:
     offset = list(IDENTITY)
     if "opm" in node._specs():
         offset = _matrix(wiring, node, "offsetParentMatrix")
-    if not _resolved(wiring, node.attr("inheritsTransform"), frozenset()):
+    if not resolved(wiring, node.attr("inheritsTransform")):
         return offset
     return multiply(offset, parent_matrix(wiring, path))
 
 
-def _above(wiring: Wiring, placed: Placement, path: str) -> Matrix:
+def above_node(wiring: Wiring, placed: Placement, path: str) -> Matrix:
     """What takes the node's place in its parent to the world, its offset
     parent matrix and its parent's world matrix."""
     if not placed.inherits:
@@ -548,6 +559,27 @@ def _turning(placed: Placement, above: Matrix) -> Matrix:
     return decompose(multiply(below, above))[2]
 
 
+def _reordered(angles: list[float], order: int, wanted: int) -> list[float]:
+    """Angles of one rotate order as those of another."""
+    if order == wanted:
+        return angles
+    return maya_angles(rotation(angles, order), wanted)
+
+
+def _world_turn(
+    wiring: Wiring, placed: Placement, path: str, given: list[float], order: int
+) -> list[float]:
+    """The angles a turn about the axes of the world has in the parent of a
+    node. Maya reads them from the turn between the parent's world matrix
+    and its inverse, scale and shear left in, after the joint orient of a
+    joint."""
+    frame = above_node(wiring, placed, path)
+    if placed.joint:
+        frame = multiply(rotation(placed.values["jointOrient"]), frame)
+    turn = product(frame, rotation(given, order), inverse(frame))
+    return maya_angles(_rotation_part(turn), order)
+
+
 def _plain(placed: Placement, node: Node) -> None:
     """Refuse a node whose values a matrix cannot be split into."""
     if placed.joint:
@@ -571,25 +603,135 @@ def split(matrix: Sequence[float], order: int) -> dict[str, list[float]]:
     }
 
 
+def _own_angles(placed: Placement, turn: Matrix) -> list[float]:
+    """The rotate of a node whose rotation is `turn` with its rotate axis and
+    the joint orient of a joint. Maya takes those out as xyz angles one after
+    the other, the joint orient first, and keeps the angles nearest the sum
+    each time, measured in Maya 2022 and 2025."""
+    found = maya_angles(turn, 0)
+    if placed.joint:
+        back = maya_angles(inverse(rotation(placed.values["jointOrient"])), 0)
+        found = _composed(found, back, 0)
+    back = maya_angles(inverse(rotation(placed.values["rotateAxis"])), 0)
+    return _reordered(_composed(back, found, 0), 0, placed.order)
+
+
+def local_values(placed: Placement, matrix: Sequence[float]) -> dict[str, list[float]]:
+    """The values that give a node `matrix` in its parent, as Maya sets them
+    for a node it moves and keeps in place, in centimetres and radians. The
+    pivots stay at the same points of the node, the pivot translations make
+    up for them and the scale pivot stays as it is. A joint takes no shear,
+    so it moves where one is needed."""
+    scale, shear, turn = decompose(matrix)
+    angles = _own_angles(placed, turn)
+    found = {"translate": list(matrix[12:15]), "rotate": angles, "scale": scale}
+    if placed.joint:
+        # Maya multiplies the scale by the inverse scale the joint is given
+        inverse_scale = placed.values["inverseScale"]
+        found["scale"] = [a * b for a, b in zip(scale, inverse_scale)]
+        return found
+    found["shear"] = shear
+    values = placed.values
+    if not any(any(values[name]) for name in _PIVOTS):
+        return found
+    if not all(values["scale"]):
+        raise NotImplementedError(f"the pivots of {placed.node.name}, of no scale")
+    sizing = multiply(scaling(*scale), shearing(*shear))
+    before = multiply(scaling(*values["scale"]), shearing(*values["shear"]))
+    pivot = values["scalePivot"]
+    # The point of the node the rotate pivot is at
+    held = []
+    for at, moved, middle in zip(
+        values["rotatePivot"], values["scalePivotTranslate"], pivot
+    ):
+        held.append(at - moved - middle)
+    held = [a + b for a, b in zip(point(held, inverse(before)), pivot)]
+    rotate_pivot = point(held, sizing)
+    turned = multiply(rotation(values["rotateAxis"]), rotation(angles, placed.order))
+    found["scalePivotTranslate"] = [a - b for a, b in zip(point(pivot, sizing), pivot)]
+    found["rotatePivot"] = rotate_pivot
+    found["rotatePivotTranslate"] = [
+        a - b for a, b in zip(point(rotate_pivot, turned), rotate_pivot)
+    ]
+    return found
+
+
+# How far from none the scale and shear between two parents may be for a
+# joint to keep its place by itself
+_RIGID = 1e-10
+
+
+def joint_holder(
+    placed: Placement, before: Matrix, target: Matrix | None
+) -> dict[str, list[float]] | None:
+    """The values of the transform Maya puts between a joint and its new
+    parent, whose world matrix is `target`, to keep the joint in place.
+    `before` is the matrix of what is above it now. None for another node,
+    and for a joint that keeps its place by its translate and joint orient,
+    when what is above it changes by no scale or shear."""
+    if not placed.joint or not placed.inherits:
+        return None
+    if placed.offset != IDENTITY:
+        raise NotImplementedError(f"parent of the joint {placed.node.name}, offset")
+    change = multiply(before, inverse(target or IDENTITY))
+    scale, shear, _ = decompose(change)
+    if all(abs(number - 1) <= _RIGID for number in scale):
+        if all(abs(number) <= _RIGID for number in shear):
+            return None
+    return split(change, 0)
+
+
+def _joint_values(placed: Placement, change: Matrix) -> dict[str, list[float]]:
+    """The translate and joint orient that keep a joint in place when what
+    is above it turns and moves by `change`."""
+    orient = multiply(rotation(placed.values["jointOrient"]), _rotation_part(change))
+    return {
+        "translate": point(placed.values["translate"], change),
+        "jointOrient": maya_angles(orient, 0),
+    }
+
+
 def kept_values(
-    wiring: Wiring, node: Node, target: Matrix | None
+    placed: Placement, before: Matrix, target: Matrix | None, grouped: bool = False
 ) -> dict[str, list[float]]:
     """The values that keep a node where it is in the world once it is under
-    a node whose world matrix is `target`, the world for None. Maya leaves
-    the locked ones as they are."""
-    placed = Placement(wiring, node)
-    _plain(placed, node)
-    world = multiply(placed.matrix(), _above(wiring, placed, node.path))
+    a node whose world matrix is `target`, the world for None, `before` the
+    matrix of what is above it now. Maya leaves the locked ones as they are.
+    `grouped` is for `group`, which gives a node that does not inherit the
+    values of one that does, and so moves it."""
+    node, wiring = placed.node, placed.wiring
     above = placed.offset
-    if placed.inherits and target is not None:
+    if (placed.inherits or grouped) and target is not None:
         above = multiply(above, target)
+    same_place = list(above) == list(before)
+    if same_place and not (placed.joint and grouped):
+        # What is above it is at the same place, the values stay
+        return {}
+    if placed.joint and not grouped:
+        values = _joint_values(placed, multiply(before, inverse(above)))
+    else:
+        if grouped and not placed.inherits:
+            # Not measured with pivots, a rotate axis or a joint
+            _plain(placed, node)
+        world = multiply(placed.matrix(), before)
+        values = local_values(placed, multiply(world, inverse(above)))
+    if same_place:
+        # `group` sets the values of a joint again, which moves one whose
+        # inverse scale is not 1
+        for name in list(values):
+            gaps = [abs(a - b) for a, b in zip(values[name], placed.values[name])]
+            if max(gaps) < 1e-9:
+                del values[name]
     found = {}
-    for name, numbers in split(multiply(world, inverse(above)), placed.order).items():
+    for name, numbers in values.items():
         top = node.attr(name)
-        if _drivers(wiring, top):
-            raise NotImplementedError(
-                f"parent of {node.path} that keeps its place, with {name} connected"
-            )
+        for _, source in _drivers(wiring, top):
+            if is_a(source.node, "animCurve") or is_a(source.node, "constraint"):
+                # Maya sets a value that lasts until the curve or the
+                # constraint gives its own again
+                raise NotImplementedError(
+                    f"parent of {node.path} that keeps its place, with {name} driven"
+                )
         if top.locked:
             continue
         for child in _children(name):
@@ -601,21 +743,26 @@ def kept_values(
     return found
 
 
-def write(wiring: Wiring, node: Node, values: dict[str, list[float]]) -> None:
-    """Set placing values given in centimetres and radians, as `setAttr`
-    does, but the locked or connected numbers, which Maya leaves as they are."""
-    names = wiring.names
-    units = names.scene.units
-    name = names.name(node)
-    for attribute in values:
+def check_driven(wiring: Wiring, node: Node, attributes: Iterable[str]) -> None:
+    """Refuse to set placing values a curve or a constraint drives, which
+    Maya keeps until it computes them again."""
+    name = wiring.names.name(node)
+    for attribute in attributes:
         for child in _children(attribute):
             for _, source in _drivers(wiring, node.attr(child)):
                 if is_a(source.node, "animCurve"):
-                    # Maya keeps the value until it reads the curve again
                     raise NotImplementedError(f"{name}.{child}, which is animated")
                 if is_a(source.node, "constraint"):
-                    # Maya keeps the value until the constraint computes again
                     raise NotImplementedError(f"{name}.{child}, which is constrained")
+
+
+def write(wiring: Wiring, node: Node, values: dict[str, list[float]]) -> None:
+    """Set placing values given in centimetres and radians, as `setAttr`
+    does, but the locked or connected numbers, which Maya leaves as they are."""
+    check_driven(wiring, node, values)
+    names = wiring.names
+    units = names.scene.units
+    name = names.name(node)
     for attribute, numbers in values.items():
         kind = _KINDS.get(attribute)
         size = units.size(kind)
@@ -692,7 +839,7 @@ def xform(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         write(wiring, node, {"rotate": maya_angles(turn, order)})
         set_attr(wiring, (f"{names.name(node)}.rotateOrder", order), {})
         placed = Placement(wiring, node)
-    above = _above(wiring, placed, path) if world else list(IDENTITY)
+    above = above_node(wiring, placed, path) if world else list(IDENTITY)
     if "matrix" in flags:
         _plain(placed, node)
         given = [float(number) for number in flags["matrix"]]
@@ -793,7 +940,7 @@ def _edit_pivots(
         return
     if placed.joint:
         raise NotImplementedError(f"xform edit of the pivots of the joint {node.name}")
-    above = _above(wiring, placed, path)
+    above = above_node(wiring, placed, path)
     matrix = placed.matrix()
     turn = multiply(rotation(v["rotateAxis"]), rotation(v["rotate"], placed.order))
     sizing = multiply(scaling(*v["scale"]), shearing(*v["shear"]))
@@ -843,7 +990,7 @@ def _query(
     angle: float,
 ) -> Any:
     v = placed.values
-    above = _above(wiring, placed, path) if world else list(IDENTITY)
+    above = above_node(wiring, placed, path) if world else list(IDENTITY)
     if flags.get("matrix"):
         return multiply(placed.matrix(), above) if world else placed.matrix()
     if flags.get("rotateOrder"):
@@ -864,16 +1011,12 @@ def _query(
     if flags.get("rotatePivot"):
         found = list(v["rotatePivot"])
         if world:
-            moved = [
-                a + b + c
-                for a, b, c in zip(found, v["rotatePivotTranslate"], v["translate"])
-            ]
-            found = point(moved, above)
+            found = placed.pivot("rotatePivot", above)
         return [scene_value(number, "linear", length) for number in found]
     if flags.get("scalePivot") or flags.get("pivots"):
         found = list(v["scalePivot"])
         if world:
-            found = point(found, multiply(placed.matrix(), above))
+            found = placed.pivot("scalePivot", above)
         found = [scene_value(number, "linear", length) for number in found]
         if flags.get("pivots"):
             # The scale pivot then the rotate pivot, measured in Maya 2025
@@ -949,14 +1092,29 @@ def _put_back(wiring: Wiring, kept: list[tuple[Node, Matrix]]) -> None:
     for child, world in kept:
         placed = Placement(wiring, child)
         _plain(placed, child)
-        local = multiply(world, inverse(_above(wiring, placed, child.path)))
+        local = multiply(world, inverse(above_node(wiring, placed, child.path)))
         write(wiring, child, split(local, placed.order))
 
 
-def move(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
+def _movable(
+    wiring: Wiring, words: list[str], attribute: str, flags: dict[str, Any]
+) -> list[tuple[Node, str]]:
+    """The nodes a command changes, refused before one changes when one of
+    them or a child to put back cannot be set."""
+    nodes = _moved(wiring, words)
+    for node, _ in nodes:
+        check_driven(wiring, node, (attribute,))
+        for child, world in _children_kept(wiring, node, flags):
+            _plain(Placement(wiring, child), child)
+            check_driven(wiring, child, split(world, 0))
+    return nodes
+
+
+def move(
+    wiring: Wiring, numbers: list[float], words: list[str], flags: dict[str, Any]
+) -> None:
     check_flags("move", flags, _MOVE_FLAGS)
     length = wiring.names.scene.units.size("linear")
-    numbers, words = numbers_and_names(args)
     axes = [
         axis for axis, flag in enumerate(("moveX", "moveY", "moveZ")) if flags.get(flag)
     ]
@@ -967,11 +1125,11 @@ def move(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
             f"move with {len(numbers)} numbers for {len(axes)} axes"
         )
     relative = bool(flags.get("relative"))
-    for node, path in _moved(wiring, words):
+    for node, path in _movable(wiring, words, "translate", flags):
         placed = Placement(wiring, node)
         kept = _children_kept(wiring, node, flags)
         current = list(placed.values["translate"])
-        above = _above(wiring, placed, path)
+        above = above_node(wiring, placed, path)
         if flags.get("objectSpace"):
             given = [0.0, 0.0, 0.0]
             for axis, number in zip(axes, numbers):
@@ -1034,8 +1192,49 @@ _TURN_FLAGS = {
 }
 
 
+def _turned(
+    wiring: Wiring,
+    placed: Placement,
+    path: str,
+    given: list[float],
+    flags: dict[str, Any],
+) -> list[float]:
+    """The rotate `rotate` gives a node, the angles given in its rotate
+    order, or in xyz order with `forceOrderXYZ`."""
+    world = bool(flags.get("worldSpace"))
+    current = list(placed.values["rotate"])
+    order = 0 if flags.get("forceOrderXYZ") else placed.order
+    if not flags.get("relative"):
+        if not world:
+            return _reordered(given, order, placed.order)
+        above = above_node(wiring, placed, path)
+        turn = multiply(rotation(given, order), inverse(_turning(placed, above)))
+        return maya_angles(turn, placed.order)
+    own = rotation(current, placed.order)
+    if flags.get("objectSpace") and not world:
+        # About the node's own axes, worked out in the order given
+        near = _reordered(current, placed.order, order)
+        near = [a + b for a, b in zip(given, near)]
+        turn = multiply(rotation(given, order), own)
+        return _reordered(nearest_angles(turn, near, order), order, placed.order)
+    if world:
+        # About the axes of the world, the angles read from the turn as what
+        # is above the node gives it
+        given = _world_turn(wiring, placed, path, given, order)
+    # About the axes of the parent. Of the angles that give the rotation,
+    # those nearest the sum
+    near = _reordered(given, order, placed.order)
+    near = [a + b for a, b in zip(current, near)]
+    turn = multiply(own, rotation(given, order))
+    return nearest_angles(turn, near, placed.order)
+
+
 def turn_or_scale(
-    command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+    command: str,
+    wiring: Wiring,
+    numbers: list[float],
+    words: list[str],
+    flags: dict[str, Any],
 ) -> None:
     """`rotate` or `scale`, the `command`. Absolute values are the node's
     own, whatever its parents, measured in Maya 2022 and 2025."""
@@ -1048,7 +1247,6 @@ def turn_or_scale(
         "pivot",
     )
     check_flags(command, flags, (*handled, *_TURN_FLAGS[command]))
-    numbers, words = numbers_and_names(args)
     axes = [axis for axis, letter in enumerate("XYZ") if flags.get(command + letter)]
     relative = bool(flags.get("relative"))
     world = bool(flags.get("worldSpace"))
@@ -1056,60 +1254,31 @@ def turn_or_scale(
         raise NotImplementedError(f"{command} of some axes with {sorted(flags)}")
     if not axes and len(numbers) != 3:
         raise NotImplementedError(f"{command} with {len(numbers)} numbers")
-    even = command == "scale" and relative and len(set(numbers)) == 1
-    if world and (relative or command == "scale") and not even:
-        # Maya leaves a node as it is when the factors differ
-        raise NotImplementedError(f"{command} in world space with {sorted(flags)}")
+    if command == "scale" and flags.get("preserveChildPosition") and 0 in numbers:
+        raise NotImplementedError("scale by 0 with preserveChildPosition")
     factor = wiring.names.scene.units.size("angle") if command == "rotate" else 1.0
     length = wiring.names.scene.units.size("linear")
-    for node, path in _moved(wiring, words):
+    for node, path in _movable(wiring, words, command, flags):
         placed = Placement(wiring, node)
         kept = _children_kept(wiring, node, flags)
         pinned = None
         if flags.get("pivot") is not None:
             # The point stays where it is, the pivot translations make up for it
-            above = _above(wiring, placed, path)
+            above = above_node(wiring, placed, path)
             given_point = [float(number) * length for number in flags["pivot"]]
             pinned = point(given_point, inverse(above))
             pinned = (pinned, point(pinned, inverse(placed.matrix())))
-        current = list(placed.values[command])
         given = [number * factor for number in numbers]
         if axes:
             # Maya takes the first number for the one axis named
+            current = list(placed.values[command])
             current[axes[0]] = given[0]
-            write(wiring, node, {command: current})
-        elif command == "scale":
-            if relative:
-                given = [a * b for a, b in zip(current, given)]
-            write(wiring, node, {"scale": given})
-        else:
-            own = rotation(current, placed.order)
-            if relative and flags.get("objectSpace"):
-                # About the node's own axes
-                turn = multiply(rotation(given, placed.order), own)
-            elif relative:
-                # About the axes of the parent, the angles in the node's rotate
-                # order, or in xyz order with `forceOrderXYZ`
-                order = 0 if flags.get("forceOrderXYZ") else placed.order
-                turn = multiply(own, rotation(given, order))
-            elif flags.get("forceOrderXYZ"):
-                raise NotImplementedError("rotate forceOrderXYZ but relative")
-            elif world:
-                above = _above(wiring, placed, path)
-                turn = multiply(
-                    rotation(given, placed.order), inverse(_turning(placed, above))
-                )
-            else:
-                write(wiring, node, {"rotate": given})
-                _put_back(wiring, kept)
-                continue
-            if relative:
-                # Of the angles that give the rotation, those nearest the sum
-                near = [a + b for a, b in zip(placed.values["rotate"], given)]
-                angles = nearest_angles(turn, near, placed.order)
-            else:
-                angles = maya_angles(turn, placed.order)
-            write(wiring, node, {"rotate": angles})
+            given = current
+        elif command == "rotate":
+            given = _turned(wiring, placed, path, given, flags)
+        elif relative:
+            given = [a * b for a, b in zip(placed.values["scale"], given)]
+        write(wiring, node, {command: given})
         if pinned is not None:
             _pin(wiring, node, command, *pinned)
         _put_back(wiring, kept)
@@ -1174,7 +1343,7 @@ def match_transform(
             continue
         _plain(placed, node)
         _plain(placed_target, target)
-        local = multiply(world, inverse(_above(wiring, placed, path)))
+        local = multiply(world, inverse(above_node(wiring, placed, path)))
         values = split(local, placed.order)
         if any(abs(value) > 1e-12 for value in values["shear"]):
             raise NotImplementedError(f"matchTransform of {word} to a sheared node")

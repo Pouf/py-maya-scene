@@ -12,16 +12,17 @@ from __future__ import annotations
 
 import math
 import re
-from typing import TYPE_CHECKING, Any, Tuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Tuple
 
 from ..attribute_paths import root_name
 from ..binary import geometry as geo
 from ..binary.scene_chunks import float32_or_infinity
 from ..dag_paths import parent_path
 from ..resolvers.file_attributes import type_chain
+from .attributes import resolved
 from .flags import check_flags, strings
 from .nodes import _intermediate
-from .primitives import created, ranges
+from .primitives import Created, Tag, created, ranges
 from .transforms import (
     Placement,
     inverse,
@@ -34,6 +35,7 @@ from .transforms import (
 )
 
 if TYPE_CHECKING:
+    from ..models.attribute import Attribute
     from ..models.node import Node
     from ..storage.base import Geometry
     from .connections import Wiring
@@ -77,6 +79,18 @@ def _input(wiring: Wiring, node: Node, names: tuple[str, ...]) -> Any:
     return None
 
 
+def geometry_input(shape: Node) -> tuple[str, ...]:
+    """The short and the long name of the plug a shape takes its geometry
+    from, none for another node."""
+    kind = _shape_kind(shape)
+    return () if kind is None else _INPUTS[kind]
+
+
+def has_history(wiring: Wiring, shape: Node) -> bool:
+    """Whether another node makes the geometry of a shape."""
+    return _input(wiring, shape, geometry_input(shape)) is not None
+
+
 def _shape_type(node: Node) -> str:
     kind = _shape_kind(node)
     if kind is None:
@@ -84,34 +98,82 @@ def _shape_type(node: Node) -> str:
     return kind
 
 
+class History(NamedTuple):
+    """The creator node that makes the geometry of a shape, with the place
+    of its connection, the plug it goes into and what it makes."""
+
+    position: int
+    creator: Node
+    plug: Attribute
+    created: Created
+
+
+def history(wiring: Wiring, shape: Node) -> History | None:
+    """What makes the geometry of a shape, None for a shape nothing makes,
+    whatever drives its other plugs. Refused for a history that is more than
+    one creator node this library computes."""
+    kind = _shape_kind(shape)
+    if kind is None:
+        return None
+    plug = shape.attr(_INPUTS[kind][0])
+    found = wiring.into(plug)
+    if found is None:
+        return None
+    position, source = found
+    made = created(wiring, source.node)
+    if made is not None:
+        if kind == ("mesh" if isinstance(made.geometry, geo.Mesh) else "nurbsCurve"):
+            return History(position, source.node, plug, made)
+    raise NotImplementedError(f"the geometry of {shape.name}, which Maya computes")
+
+
 def stored(wiring: Wiring, node: Node) -> Geometry:
     """The geometry a shape stores, refused for one Maya computes."""
-    kind = _shape_type(node)
-    driver = _input(wiring, node, _INPUTS[kind])
-    if driver is not None:
-        made = _created(wiring, driver.node)
-        if made is not None and _shape_kind(node) != _shape_kind_of(made):
-            made = None
-        if made is None:
-            raise NotImplementedError(
-                f"the geometry of {node.name}, which Maya computes"
-            )
-        return made
+    if _shape_kind(node) is None:
+        raise NotImplementedError(f"the geometry of {node.name}, a {node.type}")
+    made = history(wiring, node)
+    if made is not None:
+        return made.created.geometry
     found = node._record.geometry()
     if found is None:
         raise NotImplementedError(f"the geometry of {node.name}, which the file lacks")
     return found
 
 
-def _created(wiring: Wiring, creator: Node) -> geo.Mesh | geo.NurbsCurve | None:
-    """The geometry a creator node with nothing connected into it makes."""
-    if any(d.node is creator for _, _, d in wiring.entries(creator)):
-        return None
-    return created(creator)
+def keep_tags(shape: Node, tags: list[Tag]) -> None:
+    """Store the component tags a creator gives its mesh."""
+    if not tags:
+        return
+    shape.scene._add_size(shape, "gtag", len(tags))
+    for index, (tag, texts) in enumerate(tags):
+        shape.attr(f"gtag[{index}].gtagnm")._write(tag)
+        shape.attr(f"gtag[{index}].gtagcmp")._store_data(texts, "componentList")
 
 
-def _shape_kind_of(made: geo.Mesh | geo.NurbsCurve) -> str:
-    return "mesh" if isinstance(made, geo.Mesh) else "nurbsCurve"
+def keep_uvs(shape: Node, mesh: geo.Mesh) -> None:
+    """Store the UVs of the first set of a mesh in its shape."""
+    spread = mesh.uv_sets[0][1]
+    if spread:
+        pairs = [(spread[i], spread[i + 1]) for i in range(0, len(spread), 2)]
+        shape.attr("uvst[0].uvsp")._replace_elements(pairs)
+
+
+def keep_made(shape: Node, made: Created) -> None:
+    """Store in a shape the geometry a creator node made of it, as Maya
+    writes a primitive made with no history. With no tags a mesh loses those
+    it came with."""
+    geometry, tags = made
+    scene = shape.scene
+    if isinstance(geometry, geo.NurbsCurve):
+        scene._set_geometry(shape, geometry)
+        # A curve with no history tweaks no point
+        shape.attr("tweak")._write(False)
+        return
+    if not tags:
+        geometry = geometry._replace(sections=b"")
+    keep_tags(shape, tags)
+    keep_uvs(shape, geometry)
+    scene._add_mesh(shape, geometry, [0], [])
 
 
 def topology(wiring: Wiring, node: Node) -> geo.Mesh:
@@ -128,9 +190,9 @@ def topology(wiring: Wiring, node: Node) -> geo.Mesh:
             plug = _input(wiring, current, _INPUTS["mesh"])
             continue
         if source.type not in _KEEPING:
-            made = _created(wiring, source)
-            if isinstance(made, geo.Mesh):
-                return made
+            made = created(wiring, source)
+            if made is not None and isinstance(made.geometry, geo.Mesh):
+                return made.geometry
             raise NotImplementedError(
                 f"the topology of {node.name}, which {source.type} {source.name} makes"
             )
@@ -141,14 +203,22 @@ def topology(wiring: Wiring, node: Node) -> geo.Mesh:
     return found
 
 
+def tweaks(node: Node) -> dict[int, Point]:
+    """What a shape adds to its points, by index, in the scene's unit."""
+    found = {}
+    for index, moved in node.attr(_TWEAKS[_shape_type(node)])._element_values().items():
+        x, y, z = moved[0] if isinstance(moved, list) else moved
+        found[index] = (x, y, z)
+    return found
+
+
 def _controls(
-    wiring: Wiring, node: Node, single: bool = False
+    node: Node, found: Geometry, single: bool = False
 ) -> list[tuple[float, float, float, float]]:
     """The points of a shape in its own space with their weights, in
     centimetres, tweaks added, with `single` as Maya adds them, in 32 bit
     floats."""
     rounded = float32_or_infinity if single else float
-    found = stored(wiring, node)
     if isinstance(found, geo.Mesh):
         dimension, size = 3, 3
     elif isinstance(found, geo.Lattice):
@@ -162,15 +232,12 @@ def _controls(
         z = numbers[start + 2] if dimension == 3 else 0.0
         weight = numbers[start + dimension] if size > dimension else 1.0
         result.append((x, y, z, weight))
-    kind = _shape_type(node)
-    if kind not in _TWEAKS:
+    if _shape_type(node) not in _TWEAKS:
         return result
     linear = node.scene.units.size("linear")
-    for index in node.attr(_TWEAKS[kind])._element_indices():
+    for index, (x, y, z) in tweaks(node).items():
         if index >= len(result):
             continue
-        moved = node.attr(f"{_TWEAKS[kind]}[{index}]").value
-        x, y, z = moved[0] if isinstance(moved, list) else moved
         px, py, pz, weight = result[index]
         result[index] = (
             rounded(rounded(px) + rounded(x * linear)),
@@ -186,10 +253,12 @@ def _controls(
 def points(wiring: Wiring, node: Node, single: bool = False) -> list[Point]:
     """The points of a shape in its own space, in centimetres, tweaks added,
     with `single` in 32 bit floats as Maya holds them."""
-    result = []
-    for x, y, z, _ in _controls(wiring, node, single):
-        result.append((x, y, z))
-    return result
+    return points_of(node, stored(wiring, node), single)
+
+
+def points_of(node: Node, found: Geometry, single: bool = False) -> list[Point]:
+    """`points` of a shape whose geometry was read before."""
+    return [(x, y, z) for x, y, z, _ in _controls(node, found, single)]
 
 
 def _shape_named(names: Names, word: str) -> tuple[Node, str]:
@@ -208,21 +277,16 @@ def _shape_named(names: Names, word: str) -> tuple[Node, str]:
 
 
 def _component(names: Names, text: str) -> tuple[Node, str, str, list[list[int]]]:
-    """The shape, its path, the component kind and the indices per bracket
-    of a component name (`box.vtx[0:2]`, `sheet.cv[1][2]`)."""
-    name, dot, part = text.partition(".")
-    match = _COMPONENT.fullmatch(part) if dot else None
-    if match is None:
-        raise ValueError(f"No object matches name: {text}")
-    node, path = _shape_named(names, name)
+    """`component_of` with the indices between each pair of brackets."""
+    node, path, kind, brackets = component_of(names, text)
     indices = []
-    for bracket in re.findall(r"\[([^\]]*)\]", match.group(2)):
+    for bracket in brackets:
         first, colon, last = bracket.partition(":")
         if first == "*":
             raise NotImplementedError(f"the component {text}")
         start = int(first)
         indices.append(list(range(start, int(last) + 1)) if colon else [start])
-    return node, path, match.group(1), indices
+    return node, path, kind, indices
 
 
 def _picked(bracket: str, count: int, text: str) -> list[int]:
@@ -236,36 +300,66 @@ def _picked(bracket: str, count: int, text: str) -> list[int]:
     return picked
 
 
-def positions(wiring: Wiring, text: str, world: bool) -> list[float]:
-    """The points of components of a mesh, a curve or a lattice
-    (`ball.vtx[0:3]`, `rope.cv[*]`, `box.pt[*][*][*]`), in the world or in
-    the shape's own space, in centimetres one after the other."""
+def is_component(names: Names, text: str) -> bool:
+    """Whether a word names points of a shape (`rope.cv[*]`)."""
     name, dot, part = text.partition(".")
-    match = _COMPONENT.fullmatch(part)
+    if not dot or _COMPONENT.fullmatch(part) is None:
+        return False
+    return bool(names.pick(name))
+
+
+def component_of(names: Names, text: str) -> tuple[Node, str, str, list[str]]:
+    """The shape a component name is of, its path, the kind of component and
+    what is between each pair of brackets (`box.vtx[0:2]`, `sheet.cv[1][2]`)."""
+    name, dot, part = text.partition(".")
+    match = _COMPONENT.fullmatch(part) if dot else None
     if match is None:
         raise ValueError(f"No object matches name: {text}")
-    node, path = _shape_named(wiring.names, name)
-    kind = match.group(1)
+    node, path = _shape_named(names, name)
     brackets = re.findall(r"\[([^\]]*)\]", match.group(2))
-    # Maya holds the points of meshes as 32 bit floats
-    found = points(wiring, node, single=node.type == "mesh")
-    geometry = stored(wiring, node)
-    shape = _shape_type(node)
-    if isinstance(geometry, geo.Lattice) and kind == "pt" and len(brackets) == 3:
-        s, t, u = geometry.divisions
+    return node, path, match.group(1), brackets
+
+
+def point_indices(
+    found: Geometry, kind: str, brackets: list[str], text: str
+) -> list[int]:
+    """The indices of the points a component name picks in the geometry of
+    its shape. Control points (`cp`) are the vertices of a mesh and the CVs
+    of a curve. The CVs of a surface go by u then v (`sheet.cv[0:1][2]`). A
+    periodic curve or direction names its first points only."""
+    if isinstance(found, geo.Lattice) and kind == "pt" and len(brackets) == 3:
+        s, t, u = found.divisions
         across, up, deep = (_picked(b, n, text) for b, n in zip(brackets, (s, t, u)))
         # Maya goes along s first, then t, then u
-        order = [i + s * (j + t * k) for k in deep for j in up for i in across]
-    elif shape == "mesh" and kind in ("vtx", "pt") and len(brackets) == 1:
-        order = _picked(brackets[0], len(found), text)
-    elif shape == "nurbsCurve" and kind == "cv" and len(brackets) == 1:
-        assert isinstance(geometry, geo.NurbsCurve)
-        if geometry.form == 2:
-            # A periodic curve repeats its first points
-            found = found[: geometry.spans]
-        order = _picked(brackets[0], len(found), text)
-    else:
-        raise NotImplementedError(f"the component {text}")
+        return [i + s * (j + t * k) for k in deep for j in up for i in across]
+    if isinstance(found, geo.Mesh) and kind in ("vtx", "pt", "cp"):
+        if len(brackets) == 1:
+            return _picked(brackets[0], len(found.points) // 3, text)
+    if isinstance(found, geo.NurbsCurve) and kind in ("cv", "cp"):
+        if len(brackets) == 1:
+            count = found.spans + (0 if found.form == 2 else found.degree)
+            return _picked(brackets[0], count, text)
+    if isinstance(found, geo.NurbsSurface) and kind == "cv" and len(brackets) == 2:
+        row = found.spans_v + found.degree_v
+        along = found.spans_u + (0 if found.form_u == 2 else found.degree_u)
+        across_count = found.spans_v + (0 if found.form_v == 2 else found.degree_v)
+        order = []
+        for u in _picked(brackets[0], along, text):
+            for v in _picked(brackets[1], across_count, text):
+                order.append(u * row + v)
+        return order
+    raise NotImplementedError(f"the component {text}")
+
+
+def positions(wiring: Wiring, text: str, world: bool) -> list[float]:
+    """The points of components of a mesh, a curve, a surface or a lattice,
+    in the world or in the shape's own space, in centimetres one after the
+    other."""
+    node, path, kind, brackets = component_of(wiring.names, text)
+    geometry = stored(wiring, node)
+    order = point_indices(geometry, kind, brackets, text)
+    # Maya holds the points of meshes as 32 bit floats
+    found = points_of(node, geometry, isinstance(geometry, geo.Mesh))
     matrix = parent_matrix(wiring, path) if world else None
     flat = []
     for index in order:
@@ -418,13 +512,15 @@ def hull(wiring: Wiring, node: Node, spans: bool) -> list[Point]:
         for sign in (-1, 1):
             corner = []
             for axis in range(3):
-                corner.append((middle[axis] + sign * size[axis]) * linear)
+                # Maya takes the scale in centimetres for one in the scene's unit
+                reach = size[axis] * linear * linear
+                corner.append(middle[axis] * linear + sign * reach)
             result.append((corner[0], corner[1], corner[2]))
         return result
     if _shape_kind(node) is None:
         raise NotImplementedError(f"the bounding box of {node.name}, a {node.type}")
     found = stored(wiring, node)
-    controls = _controls(wiring, node)
+    controls = _controls(node, found)
     if isinstance(found, geo.NurbsCurve) and spans:
         return _projected(_bezier(found.knots, _homogeneous(controls), found.degree))
     if isinstance(found, geo.NurbsSurface):
@@ -445,8 +541,10 @@ def hull(wiring: Wiring, node: Node, spans: bool) -> list[Point]:
     return result
 
 
-def _visible(node: Node) -> bool:
-    if not node.attr("visibility").value:
+def shown(wiring: Wiring, node: Node) -> bool:
+    """Whether a node is visible by itself and no intermediate object,
+    whatever hides what is above it."""
+    if not resolved(wiring, node.attr("visibility")):
         return False
     return not (node._is_shape and _intermediate(node))
 
@@ -488,7 +586,7 @@ def exact_world_bounding_box(
             stack = [(node, path)]
             while stack:
                 current, at = stack.pop()
-                if visible_only and not _visible(current):
+                if visible_only and not shown(wiring, current):
                     continue
                 if current._is_shape:
                     shape = hull(wiring, current, True)
@@ -511,18 +609,36 @@ def object_center(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) 
     return found[asked[0]] if asked else found
 
 
+def _boxed(
+    wiring: Wiring, node: Node, inside: list[Point], matrix: list[float]
+) -> list[Point]:
+    """The corners of the box of a node through a matrix, `inside` the
+    points under it, its origin when there are none. The box of a joint
+    also reaches 0.866 of the joint's radius about its center, and holds
+    the joint's own place, measured in Maya 2022 and 2025."""
+    found = _corners(inside or [(0.0, 0.0, 0.0)], matrix)
+    if node.type != "joint":
+        return found
+    reach = 0.866 * float(resolved(wiring, node.attr("radius")))
+    low = [min(p[axis] for p in found) for axis in range(3)]
+    high = [max(p[axis] for p in found) for axis in range(3)]
+    middle = [(a + b) / 2 for a, b in zip(low, high)]
+    found.append((middle[0] - reach, middle[1] - reach, middle[2] - reach))
+    found.append((middle[0] + reach, middle[1] + reach, middle[2] + reach))
+    found.append(_placed((0.0, 0.0, 0.0), matrix))
+    return found
+
+
 def _inside(wiring: Wiring, node: Node, path: str) -> list[Point]:
     """The points whose box holds what is under a transform, in its own
     space: its visible shapes, and the corners of its visible children's
     boxes through their matrices, which leave out the offset parent matrix.
     A child with nothing under it counts as its origin."""
-    if node.type == "joint":
-        raise NotImplementedError(f"the bounding box of the joint {node.name}")
     found: list[Point] = []
-    if not _visible(node):
+    if not shown(wiring, node):
         return found
     for child in node.children:
-        if not _visible(child):
+        if not shown(wiring, child):
             continue
         if child._is_shape:
             found += hull(wiring, child, False)
@@ -533,7 +649,7 @@ def _inside(wiring: Wiring, node: Node, path: str) -> list[Point]:
         if not placed.inherits:
             # Where it is in the world, taken into this node's space
             matrix = multiply(matrix, inverse(world_matrix(wiring, node, path)))
-        found += _corners(inside or [(0.0, 0.0, 0.0)], matrix)
+        found += _boxed(wiring, child, inside, matrix)
     return found
 
 
@@ -541,23 +657,23 @@ def center(
     wiring: Wiring, members: list[Named], parent: str | None
 ) -> tuple[float, float, float]:
     """The center of the box of nodes in the space of the parent path, the
-    world for None, in the scene's unit."""
+    world for None, in the scene's unit. Hidden nodes have no part in it,
+    and the center of no box is the origin."""
     names = wiring.names
     found: list[Point] = []
+    back = inverse(world_matrix(wiring, *names.one(parent))) if parent else None
     for node, path in members:
-        inside = _inside(wiring, node, path) or [(0.0, 0.0, 0.0)]
+        if not shown(wiring, node):
+            continue
+        inside = _inside(wiring, node, path)
         placed = Placement(wiring, node)
-        if not placed.inherits:
-            # Maya moves it while it groups it
-            raise NotImplementedError(f"the box of {node.name}, which does not inherit")
-        if (parent_path(path) or None) == parent:
+        if placed.inherits and (parent_path(path) or None) == parent:
             matrix = placed.matrix()
         else:
-            above = world_matrix(wiring, *names.one(parent)) if parent else None
             matrix = world_matrix(wiring, node, path)
-            if above is not None:
-                matrix = multiply(matrix, inverse(above))
-        found += _corners(inside, matrix)
+            if back is not None:
+                matrix = multiply(matrix, back)
+        found += _boxed(wiring, node, inside, matrix)
     box = _box(found, names.scene.units.size("linear"))
     return (box[0] + box[3]) / 2, (box[1] + box[4]) / 2, (box[2] + box[5]) / 2
 

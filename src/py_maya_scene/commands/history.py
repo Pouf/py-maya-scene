@@ -10,7 +10,7 @@ from ..attribute_paths import leaf_name, root_name
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.type_details import affected_by
 from .flags import check_flags, strings
-from .nodes import _intermediate
+from .geometry import geometry_input, has_history, shown
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -31,13 +31,13 @@ _FLAGS = (
 )
 
 
-def _start(node: Node, leaf: bool) -> Node:
-    """A transform stands for its shape, which holds the history."""
-    if not leaf or not node.is_transform:
-        return node
-    for child in node.children:
-        if child._is_shape and not _intermediate(child):
-            return child
+def _start(wiring: Wiring, node: Node) -> Node:
+    """A transform stands for its shape, which holds the history, and for
+    itself when the shape is hidden."""
+    if node.is_transform:
+        for child in node.children:
+            if child._is_shape and shown(wiring, child):
+                return child
     return node
 
 
@@ -130,8 +130,12 @@ def list_history(
     seen: set[int] = set()
     for word in strings(args):
         node, _ = names.one(word)
-        start = _start(node, bool(leaf) or future)
-        queue: deque[tuple[Node, int, Reach]] = deque([(start, 0, None)])
+        start = _start(wiring, node) if leaf or future else node
+        through: Reach = None
+        if not future and has_history(wiring, start):
+            # What else drives a shape that another node makes is left out
+            through = frozenset(geometry_input(start))
+        queue: deque[tuple[Node, int, Reach]] = deque([(start, 0, through)])
         while queue:
             current, depth, reached = queue.popleft() if breadth else queue.pop()
             if id(current) in seen:

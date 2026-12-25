@@ -6,6 +6,7 @@ plugins the file requires loaded."""
 from __future__ import annotations
 
 import logging
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 from ..resolvers.file_attributes import maya_year
@@ -127,14 +128,56 @@ class Evaluation:
         return self.cycles
 
 
+def select_mode(args: tuple[Any, ...], flags: dict[str, Any]) -> bool:
+    """A batch session selects neither objects nor components, and takes
+    no mode."""
+    check_flags("selectMode", flags, ("query", "object", "component"))
+    return False
+
+
+def internal_var(args: tuple[Any, ...], flags: dict[str, Any]) -> str:
+    """The folder of temporary files, with the slashes Maya gives it."""
+    check_flags("internalVar", flags, ("userTmpDir",))
+    if not flags.get("userTmpDir"):
+        raise NotImplementedError(f"internalVar with {sorted(flags)}")
+    return tempfile.gettempdir().replace("\\", "/") + "/"
+
+
 class Interface:
-    """What `help -popupMode` and `displayPref -materialLoadingMode` hold,
-    which only Maya's windows read. A batch session starts with the popup
-    on and materials loaded at once."""
+    """What only Maya's windows and tools read, which no file keeps. A batch
+    session starts with the popup of `help` on, materials loaded at once,
+    `y` up, and tools that neither track the order of the selection nor
+    change it with the kind of selection."""
 
     def __init__(self) -> None:
         self.popup = True
         self.materials = "immediate"
+        self.up = "y"
+        self.selecting = {
+            "trackSelectionOrder": False,
+            "selectTypeChangeAffectsActive": False,
+        }
+
+    def up_axis(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+        check_flags("upAxis", flags, ("query", "axis"))
+        if "axis" not in flags:
+            raise NotImplementedError(f"upAxis with {sorted(flags)}")
+        if flags.get("query"):
+            return self.up
+        if flags["axis"] not in ("y", "z"):
+            raise NotImplementedError(f"upAxis -axis {flags['axis']!r}")
+        self.up = str(flags["axis"])
+        return None
+
+    def select_pref(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+        check_flags("selectPref", flags, ("query", *self.selecting))
+        asked = [name for name in flags if name != "query"]
+        if len(asked) != 1:
+            raise NotImplementedError(f"selectPref with {sorted(flags)}")
+        if flags.get("query"):
+            return self.selecting[asked[0]]
+        self.selecting[asked[0]] = bool(flags[asked[0]])
+        return None
 
     def help(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         check_flags("help", flags, ("query", "popupMode"))

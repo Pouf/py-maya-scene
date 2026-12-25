@@ -16,7 +16,7 @@ from .edits import (
 )
 from .flags import check_flags, strings
 from .geometry import center
-from .node_edits import create_node
+from .node_edits import create_named
 from .node_edits import parent as reparent
 from .nodes import _intermediate, is_a, is_startup
 
@@ -26,17 +26,16 @@ if TYPE_CHECKING:
     from .names import Names
 
 
-def _create(
-    names: Names,
-    wiring: Callable[[], Wiring],
-    node_type: str,
-    name: str,
-    parent: str | None = None,
-) -> Node:
-    flags = {"name": name} if parent is None else {"name": name, "parent": parent}
-    node = create_node(names.scene, names, wiring, (node_type,), flags)
-    assert node is not None  # not a shared node
-    return node
+def _shared_parent(paths: list[str]) -> str | None:
+    """The closest node above every path, None for the world."""
+    shared = parent_path(paths[0]).split("|")
+    for path in paths[1:]:
+        other = parent_path(path).split("|")
+        count = 0
+        while count < min(len(shared), len(other)) and shared[count] == other[count]:
+            count += 1
+        shared = shared[:count]
+    return "|".join(shared) or None
 
 
 def group(
@@ -45,9 +44,10 @@ def group(
     args: tuple[Any, ...],
     flags: dict[str, Any],
 ) -> Node:
-    """The group `group` makes, under `parent`, the world, or the parent the
-    nodes share, the world when they share none. Its pivots go to the center
-    of their box, and the nodes keep their place unless `relative`."""
+    """The group `group` makes, under `parent`, the world, or the closest
+    node above all the nodes, the world when there is none. The nodes keep
+    their place unless `relative`, and the pivots of the group go to the
+    center of the box they have once under it."""
     check_flags(
         "group", flags, ("empty", "name", "parent", "world", "relative", "absolute")
     )
@@ -64,27 +64,29 @@ def group(
             raise NotImplementedError(f"group under {found.name}, no transform")
         parent = at
     elif members and not flags.get("world"):
-        above = {parent_path(path) for _, path in members}
-        if len(above) == 1:
-            parent = above.pop() or None
+        parent = _shared_parent([path for _, path in members])
     if not members:
         # An empty group is a null
         name = named(names, flags, "null", True)
-        return _create(names, wiring, "transform", name, parent)
-    middle = center(wiring(), members, parent)
+        return create_named(names, wiring, "transform", name, parent)
+    # A box that cannot be worked out is refused before a node moves
+    center(wiring(), members, parent)
     name = named(names, flags, "group", True)
-    group_node = _create(names, wiring, "transform", name, parent)
-    for attribute in ("rotatePivot", "scalePivot"):
-        set_attr(wiring(), (f"{names.name(group_node)}.{attribute}", *middle), {})
+    group_node = create_named(names, wiring, "transform", name, parent)
     moved = [names.name(node) for node, _ in members]
     keep = {"relative": True} if flags.get("relative") else {}
     try:
-        reparent(names.scene, names, (*moved, names.name(group_node)), keep, wiring)
+        words = (*moved, names.name(group_node))
+        reparent(names.scene, names, words, keep, wiring, grouped=True)
     except (NotImplementedError, RuntimeError):
         # `parent` checks every node before it moves one, the group goes
         if not names.scene._child_nodes(group_node):
             names.scene._remove_nodes([group_node])
         raise
+    inside = [(node, node.path) for node, _ in members]
+    middle = center(wiring(), inside, group_node.path)
+    for attribute in ("rotatePivot", "scalePivot"):
+        set_attr(wiring(), (f"{names.name(group_node)}.{attribute}", *middle), {})
     return group_node
 
 
@@ -101,11 +103,11 @@ def space_locator(
         raise NotImplementedError("spaceLocator of names")
     scene = names.scene
     given = flags.get("name")
-    holder = _create(
+    holder = create_named(
         names, wiring, "transform", str(given) if given else next_name(scene, "locator")
     )
     shape_name = f"{holder.name}Shape" if given else next_name(scene, "locatorShape")
-    shape = _create(names, wiring, "locator", shape_name, holder.path)
+    shape = create_named(names, wiring, "locator", shape_name, holder.path)
     if flags.get("position") is not None:
         plug = f"{names.name(shape)}.localPosition"
         set_attr(wiring(), (plug, *[float(number) for number in flags["position"]]), {})
@@ -232,14 +234,16 @@ def _top_nodes(names: Names) -> list[Node]:
 
 def hide(
     names: Names, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> None:
-    """`allObjects` hides every node under the world, the default cameras too."""
+) -> list[Node]:
+    """`allObjects` hides every node under the world, the default cameras
+    too. Returns the nodes."""
     check_flags("hide", flags, ("allObjects",))
     if flags.get("allObjects"):
         nodes = _top_nodes(names)
     else:
         nodes = [node for word in strings(args) for node, _ in names.pick(word)]
     _show(wiring, nodes, False)
+    return nodes
 
 
 def show_hidden(
@@ -370,7 +374,7 @@ def create_display_layer(
     if not flags.get("empty"):
         # Before the layer is made, a name no node has makes none
         members = _members(names, strings(args), not flags.get("noRecurse"))
-    layer = _create(names, wiring, "displayLayer", str(name))
+    layer = create_named(names, wiring, "displayLayer", str(name))
     links = wiring()
     taken = set(manager.attr("dli")._element_indices())
     for _, source, _ in links.entries(manager):

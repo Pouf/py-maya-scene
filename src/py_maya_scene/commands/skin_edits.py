@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, NamedTuple
 from ..binary.scene_chunks import Xform
 from .connections import instanced
 from .deformer_edits import _deformer_name, deformed, rest_shape
-from .display import _create
 from .edits import _unwire, add_attr, connect_attr, next_name, set_attr
 from .flags import check_flags, pairs, strings
 from .geometry import _shape_named, points, topology
 from .ik_edits import _position
+from .node_edits import create_named
 from .rig import _skin_cluster, _sources, _value, _weights
 from .transforms import Placement, inverse, point, rotation, world_matrix
 
@@ -621,7 +621,7 @@ def _bind_pose(names: Names, wiring: Callable[[], Wiring], plan: _PosePlan) -> N
     if plan.pose is not None:
         return plan.pose
     scene = names.scene
-    made = _create(names, wiring, "dagPose", next_name(scene, "bindPose"))
+    made = create_named(names, wiring, "dagPose", next_name(scene, "bindPose"))
     made_name = names.name(made)
     members = plan.members
     for member, node in enumerate(members):

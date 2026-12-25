@@ -11,8 +11,8 @@ from .constraints import (
     _Target,
     evaluate,
     orientation,
+    without_orient,
 )
-from .display import _create
 from .edits import (
     add_attr,
     connect_attr,
@@ -22,7 +22,7 @@ from .edits import (
     set_attr,
 )
 from .flags import check_flags, strings
-from .node_edits import delete
+from .node_edits import create_named, delete, discard
 from .rig import _constraint_under, _sources
 from .transforms import (
     Placement,
@@ -30,8 +30,11 @@ from .transforms import (
     _parent_side,
     inverse,
     maya_angles,
+    multiply,
     point,
+    product,
     rotation,
+    scaling,
 )
 
 if TYPE_CHECKING:
@@ -97,6 +100,26 @@ _DRIVEN_PLUGS = {
         ("rotateOrder", "constraintRotateOrder"),
     ),
 }
+# What each kind also reads of a joint, as a target and as the driven node
+_JOINT_TARGET_PLUGS = {
+    "orientConstraint": (("jointOrient", "targetJointOrient"),),
+    "parentConstraint": (
+        ("jointOrient", "targetJointOrient"),
+        ("segmentScaleCompensate", "targetScaleCompensate"),
+        ("inverseScale", "targetInverseScale"),
+    ),
+}
+_JOINT_DRIVEN_PLUGS = {
+    "orientConstraint": (
+        ("jointOrient", "constraintJointOrient"),
+        ("inverseScale", "inverseScale"),
+    ),
+    "parentConstraint": (("jointOrient", "constraintJointOrient"),),
+    "aimConstraint": (
+        ("jointOrient", "constraintJointOrient"),
+        ("inverseScale", "inverseScale"),
+    ),
+}
 # The outputs of each kind, the constraint's then the driven node's
 _OUTPUTS = {
     "parentConstraint": (
@@ -136,7 +159,7 @@ def constrain(
     command: str,
     args: tuple[Any, ...],
     flags: dict[str, Any],
-) -> list[str]:
+) -> list[str] | None:
     """Make a constraint of the last node to the others, or with `edit`
     change the weights of targets or remove them."""
     check_flags(command, flags, _HANDLED)
@@ -156,7 +179,8 @@ def constrain(
             raise NotImplementedError(f"{command} of {driven.name} onto itself")
         raise RuntimeError("Object cannot be constrained to itself.")
     if flags.get("edit"):
-        return [_edit(wiring(), command, targets, driven, flags)]
+        edited = _edit(wiring(), command, targets, driven, flags)
+        return None if edited is None else [edited]
     if "->" in driven.path:
         raise RuntimeError("Invalid Object.")
     # Given a constraint of its type, or a node that has one, the command
@@ -168,11 +192,11 @@ def constrain(
                 existing = child
     if existing is not None:
         for node in targets:
-            if not node.is_transform or node.type == "joint":
+            if not node.is_transform:
                 raise NotImplementedError(f"{command} of {node.name}")
         return [_more_targets(names, wiring, command, existing, targets, flags)]
     for node in (driven, *targets):
-        if not node.is_transform or node.type == "joint":
+        if not node.is_transform:
             raise NotImplementedError(f"{command} of {node.name}")
     if (command == "poleVectorConstraint") != (driven.type == "ikHandle"):
         raise NotImplementedError(f"{command} of the {driven.type} {driven.name}")
@@ -206,7 +230,7 @@ def _make(
         scene = names.scene
         for child in scene._child_nodes(driven):
             if child.type == command:
-                delete(scene, wiring(), (names.name(child),), {})
+                discard(scene, wiring(), child)
         raise
 
 
@@ -244,7 +268,7 @@ def _build(
     if command == "poleVectorConstraint":
         _start_of(wiring(), driven)
     name = named(names, flags, f"{_leaf(driven_name)}_{command}")
-    node = _create(names, wiring, command, name, driven_name)
+    node = create_named(names, wiring, command, name, driven_name)
     name = names.name(node)
     for attribute in ("visibility", "translate", "rotate", "scale"):
         _hide(wiring(), node, attribute)
@@ -257,7 +281,7 @@ def _build(
                 continue
             plugs = (f"{name}.{source}{axis}", f"{driven_name}.{destination}{axis}")
             connect_attr(scene, wiring(), plugs, {})
-    for source, destination in _DRIVEN_PLUGS[command]:
+    for source, destination in _driven_plugs(wiring(), command, driven):
         connect_attr(
             scene, wiring(), (f"{driven_name}.{source}", f"{name}.{destination}"), {}
         )
@@ -270,6 +294,22 @@ def _build(
     _offsets(wiring(), node, driven, placed, command, flags)
     _set_rest(wiring(), node)
     return name
+
+
+def _driven_plugs(
+    wiring: Wiring, command: str, driven: Node
+) -> tuple[tuple[str, str], ...]:
+    """The plugs of the driven node a constraint reads, more for a joint."""
+    plugs = _DRIVEN_PLUGS[command]
+    if driven.type != "joint":
+        return plugs
+    if command == "scaleConstraint":
+        if wiring.driver(driven, "is", "inverseScale") is not None:
+            # A joint given the scale above it tells whether it follows it
+            first = ("segmentScaleCompensate", "constraintScaleCompensate")
+            return (first, *plugs)
+        return plugs
+    return (*plugs, *_JOINT_DRIVEN_PLUGS.get(command, ()))
 
 
 def _set_rest(wiring: Wiring, node: Node) -> None:
@@ -319,7 +359,10 @@ def _add_target(
     )
     if weight != 1.0:
         set_attr(wiring(), (f"{name}.w{index}", weight), {})
-    for source, destination in _TARGET_PLUGS[command]:
+    plugs = _TARGET_PLUGS[command]
+    if target.type == "joint":
+        plugs = (*plugs, *_JOINT_TARGET_PLUGS.get(command, ()))
+    for source, destination in plugs:
         plug = f"{name}.target[{index}].{destination}"
         connect_attr(scene, wiring(), (f"{target_name}.{source}", plug), {})
     plug = f"{name}.target[{index}].targetWeight"
@@ -383,7 +426,7 @@ def _check_driven(
 def _check_aim(names: Names, flags: dict[str, Any]) -> None:
     """Refuse the world up settings `_aim_settings` does not handle."""
     kind = flags.get("worldUpType")
-    if kind is not None and (kind not in _WORLD_UP_TYPES or kind == "none"):
+    if kind is not None and kind not in _WORLD_UP_TYPES:
         raise NotImplementedError(f"aimConstraint with worldUpType {kind}")
     if kind in ("object", "objectrotation"):
         if not flags.get("worldUpObject"):
@@ -474,20 +517,17 @@ def _offsets(
     order = placed.order
     inward = inverse(above)
     if command == "parentConstraint":
-        sums = [
-            a + b + c
-            for a, b, c in zip(
-                values["rotatePivot"],
-                values["rotatePivotTranslate"],
-                values["translate"],
-            )
-        ]
-        position = point(sums, above)
+        position = placed.pivot("rotatePivot", above)
+        # The rotation of the node, with the joint orient and the inverse
+        # scale of a joint, which Maya leaves in
+        whole = rotation(values["rotate"], order)
+        if placed.joint:
+            orient = rotation(values["jointOrient"])
+            whole = product(whole, orient, scaling(*placed.unscale))
         for index in _sources(wiring, node, "tg.tpm"):
             target = _Target(wiring, node, index)
-            offset = _kept_rotation(
-                values["rotate"], target.turn_into(inward), order, angle
-            )
+            kept = multiply(whole, inverse(target.turn_into(inward)))
+            offset = [v / angle for v in maya_angles(kept, order)]
             plug = f"{name}.target[{index}].targetOffsetRotate"
             set_attr(wiring, (plug, *offset), {})
             frame = target.frame_turn()
@@ -505,7 +545,7 @@ def _offsets(
     if command == "pointConstraint":
         offset = [(a - b) / linear for a, b in zip(values["translate"], found["ct"])]
     elif command == "orientConstraint":
-        turned = orientation(wiring, node, inward)
+        turned = without_orient(wiring, node, orientation(wiring, node, inward))
         offset = _kept_rotation(values["rotate"], turned, order, angle)
     else:
         offset = [a / b for a, b in zip(values["scale"], found["cs"])]
@@ -518,12 +558,16 @@ def _edit(
     targets: list[Node],
     driven: Node,
     flags: dict[str, Any],
-) -> str:
-    """Change the weights of targets, or remove them."""
+) -> str | None:
+    """Change the weights of targets, or remove them. A constraint goes with
+    its last target, and Maya then answers nothing."""
     names = wiring.names
     node = driven if driven.type == command else _constraint_under(driven, command)
     name = names.name(node)
     known = _sources(wiring, node, "tg.tpm") or _sources(wiring, node, "tg.tt")
+    if flags.get("remove") and set(known.values()) == set(targets):
+        delete(names.scene, wiring, (name,), {})
+        return None
     for target in targets:
         indices = [index for index, source in known.items() if source is target]
         if not indices:

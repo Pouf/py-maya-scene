@@ -6,9 +6,9 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any, Callable
 
-from .display import _create
 from .edits import connect_attr, named, next_name, set_attr
 from .flags import check_flags
+from .node_edits import create_named
 from .transforms import point, world_matrix
 
 if TYPE_CHECKING:
@@ -49,14 +49,14 @@ def ik_handle(
     linear = scene.units.size("linear")
     here = _position(wiring(), end)
     name = named(names, flags, "ikHandle")
-    handle = _create(names, wiring, "ikHandle", name)
+    handle = create_named(names, wiring, "ikHandle", name)
     name = names.name(handle)
     set_attr(wiring(), (f"{name}.translate", *[v / linear for v in here]), {})
     if solver == "ikRPsolver":
         set_attr(wiring(), (f"{name}.poleVector", *_pole(wiring(), chain)), {})
     set_attr(wiring(), (f"{name}.rootOnCurve", True), {})
     holder = chain[-2]
-    effector = _create(
+    effector = create_named(
         names, wiring, "ikEffector", next_name(scene, "effector"), names.name(holder)
     )
     effector_name = names.name(effector)
@@ -79,7 +79,7 @@ def ik_handle(
         connect_attr(scene, wiring(), (source, destination), {})
     found = names.find(solver)
     if not found:
-        made = _create(names, wiring, solver, solver)
+        made = create_named(names, wiring, solver, solver)
         connect_attr(
             scene,
             wiring(),

@@ -316,7 +316,28 @@ def _leaves(attribute: Attribute) -> list[Attribute]:
     if spec is None or not spec.children:
         return [attribute]
     node = attribute.node
-    return [node.attr(f"{attribute.name}.{child}") for child in spec.children]
+    if any(index is not None for _, index in attribute._path):
+        return [node.attr(f"{attribute.name}.{child}") for child in spec.children]
+    # Curves drive the children by their own names
+    return [node.attr(child) for child in spec.children]
+
+
+def nodes_named(names: Names, word: str) -> list[Node]:
+    """The nodes a word of a key command names, several for a pattern, from
+    the last one when it names a plug (`ctrl*.tx`), those that have it. A
+    shape goes with its transform when the pattern names both."""
+    name, dot, attribute = word.partition(".")
+    found = [node for node, _ in names.pick(name)]
+    if len(found) == 1:
+        return found
+    ids = {id(node) for node in found}
+    kept = []
+    for node in found:
+        if not (node._is_shape and id(node.parent) in ids):
+            kept.append(node)
+    if dot:
+        kept = [node for node in reversed(kept) if has_attribute(node, attribute)]
+    return kept
 
 
 def plugs_of(
@@ -331,21 +352,23 @@ def plugs_of(
     found: list[Attribute] = []
     for word in words:
         node_name, dot, attribute = word.partition(".")
-        node, _ = names.one(node_name)
+        nodes = nodes_named(names, word)
         if dot:
-            found += _leaves(node.attr(attribute))
+            for node in nodes:
+                found += _leaves(node.attr(attribute))
             continue
         if not attributes:
             raise NotImplementedError(f"keys of every keyable plug of {word}")
-        for name in attributes:
-            own = has_attribute(node, str(name))
-            for holder in _with_shapes(node):
-                if not has_attribute(holder, str(name)):
-                    continue
-                plugs = _leaves(holder.attr(str(name)))
-                found += plugs
-                if twice and not own:
+        for node in nodes:
+            for name in attributes:
+                own = has_attribute(node, str(name))
+                for holder in _with_shapes(node):
+                    if not has_attribute(holder, str(name)):
+                        continue
+                    plugs = _leaves(holder.attr(str(name)))
                     found += plugs
+                    if twice and not own:
+                        found += plugs
     return found
 
 
@@ -361,14 +384,16 @@ def curves_named(
         for plug in plugs_of(names, strings(args), flags):
             words.append(_plug_name(names, plug))
     found = curves_of(wiring, words, unlocked)
-    if flags.get("float") is None and flags.get("index") is None:
-        for curve in found:
-            if not curve.timed and len(curve.inputs) == 1 and curve.inputs[0] > 0:
-                # Maya passes over such a curve unless a range names its key
-                raise NotImplementedError(
-                    f"the keys of {curve.name}, one driven key past 0"
-                )
-    return found
+    if flags.get("float") is not None or flags.get("index") is not None:
+        return found
+    kept = []
+    for curve in found:
+        # Maya passes over a driven key curve of one key above 0 unless a
+        # range names its key
+        lone = not curve.timed and len(curve.inputs) == 1 and curve.inputs[0] > 0
+        if not lone:
+            kept.append(curve)
+    return kept
 
 
 def _plug_name(names: Names, plug: Attribute) -> str:
@@ -387,7 +412,16 @@ def curves_of(
     found = []
     for word in words:
         node_name, dot, _ = word.partition(".")
-        node, _ = names.one(node_name)
+        nodes = nodes_named(names, word)
+        if len(nodes) != 1:
+            # A pattern, which may name a curve and the node it drives
+            several = [f"{names.name(node)}{word[len(node_name) :]}" for node in nodes]
+            curves = {}
+            for curve in curves_of(wiring, several, unlocked, ordered):
+                curves.setdefault(id(curve.node), curve)
+            found += curves.values()
+            continue
+        node = nodes[0]
         if not dot and is_a(node, "animCurve"):
             found.append(Curve(node))
             continue
@@ -419,21 +453,33 @@ def curves_of(
                     order = _places(holder)
                     driving.sort(key=lambda pair: _place(order, pair[0]))
                 else:
-                    driving = _by_compound(holder, driving)
+                    driving = _by_compound(wiring, holder, driving)
             for _, curve_node in driving:
                 found.append(Curve(curve_node))
     return found
 
 
-def _by_compound(node: Node, driving: list[tuple[str, Node]]) -> list[tuple[str, Node]]:
+def _by_compound(
+    wiring: Wiring, node: Node, driving: list[tuple[str, Node]]
+) -> list[tuple[str, Node]]:
     """Curves in the order Maya 2022 lists them, the order they were
-    connected in, those of the children of one compound together where the
-    first of them came."""
+    connected in, those of the children of one compound together where its
+    first connection came, from the node or to it."""
     first: dict[str, int] = {}
+    for place, source, destination in wiring.entries(node):
+        for plug in (source, destination):
+            if plug.node is not node:
+                continue
+            try:
+                path = node.attr(plug.attribute)._path
+            except ValueError:  # a name no attribute can have
+                continue
+            first.setdefault(path[0][0], place)
+            first.setdefault(str(path), place)
     places = []
-    for place, (attribute, _) in enumerate(driving):
-        top = node.attr(attribute)._path[0][0]
-        places.append(first.setdefault(top, place))
+    for attribute, _ in driving:
+        path = node.attr(attribute)._path
+        places.append((first[path[0][0]], first[str(path)]))
     order = sorted(range(len(driving)), key=lambda index: places[index])
     return [driving[index] for index in order]
 
@@ -601,7 +647,7 @@ _TANGENT_FLAGS = (
 def key_tangent_query(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
-    """`keyTangent -query` of curves: the tangents as Maya gives them, x in
+    """`keyTangent -query` of curves, the tangents as Maya gives them, x in
     seconds and y in internal units, angles in degrees and weights in the
     scene's units."""
     check_flags("keyTangent", flags, _TANGENT_FLAGS)
@@ -637,8 +683,8 @@ def _tangent_answer(curve: Curve, index: int, flag: str) -> Any:
     if flag in ("ix", "iy", "ox", "oy"):
         return {"ix": in_x, "iy": in_y, "ox": out_x, "oy": out_y}[flag]
     x, y = (in_x, in_y) if flag in ("inAngle", "inWeight") else (out_x, out_y)
-    # In the scene's units, frames along time
-    frames = x * curve.fps if curve.timed else x
+    # In the scene's units, frames along the input, whatever it is
+    frames = x * curve.fps
     value = y / curve.size
     if flag in ("inAngle", "outAngle"):
         if frames == 0.0:

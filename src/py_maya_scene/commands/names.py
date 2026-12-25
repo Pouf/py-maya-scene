@@ -23,6 +23,12 @@ def parses(name: str) -> bool:
     return _NAME.fullmatch(name) is not None
 
 
+def spaces_of(name: str) -> list[str]:
+    """The namespaces a name is in, the outermost first."""
+    parts = name.split(":")[:-1]
+    return [":".join(parts[:count]) for count in range(1, len(parts) + 1)]
+
+
 class Names:
     """Every node Maya has for a scene, by the names its commands use. It
     reads the scene's own index of names, which edits keep in step."""
@@ -40,6 +46,11 @@ class Names:
         # or emptied since, which the file does not hold
         self.namespace = ""
         self.empty_namespaces: set[str] = set()
+
+    def keep(self, name: str) -> None:
+        """Note the namespaces of a name, which stay for the session once
+        no node is in them."""
+        self.empty_namespaces.update(spaces_of(name))
 
     def _named(self, last: str) -> list[Named]:
         """The nodes whose name is `last`, each with each of its paths."""
@@ -82,11 +93,9 @@ class Names:
         """The namespaces the nodes are in, with those above them."""
         self._fresh()
         if self._namespaces is None:
-            found = set()
+            found: set[str] = set()
             for node in self.nodes:
-                parts = node.name.split(":")[:-1]
-                for count in range(1, len(parts) + 1):
-                    found.add(":".join(parts[:count]))
+                found.update(spaces_of(node.name))
             self._namespaces = found
         return self._namespaces
 

@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import TYPE_CHECKING, Any, Sequence
 
 from ..attribute_paths import index_text, path_name
 from ..binary import scene_chunks as sc
-from ..binary.scene_chunks import COMPOUND
+from ..binary.scene_chunks import ARRAY_SIZES, COMPOUND, float32_or_infinity
 from ..convert.common import TAG_TYPES
 from ..data.command_flags import COMMAND_FLAGS
 from ..data.node_types import DEFAULT_NODES
@@ -36,10 +37,13 @@ from .attributes import (
     _limits,
     _own_limits,
     _plug,
-    _resolved,
+    default_values,
     get_attr,
     locked,
+    locked_above,
+    locked_around,
     mirrored,
+    resolved,
     stands_for,
     within_limits,
 )
@@ -67,6 +71,11 @@ if TYPE_CHECKING:
     from .names import Names
 
 _LOCKED = "setAttr: The attribute '{}' is locked or connected and cannot be modified."
+# A limit of a transform or its switch, with the plug it bounds
+_LIMIT = re.compile(r"[mx]([trs][xyz])[le]")
+_CHILD_LOCKED = (
+    "setAttr: A child attribute of '{}' is locked or connected and cannot be modified."
+)
 # `setAttr -type` names that spell numbers, which need no type
 _NUMBER_TYPES = frozenset(
     (
@@ -136,16 +145,86 @@ def _numbers(
     return found[0] if spec.kind in NUMBER_KINDS else tuple(found)
 
 
+def _unread(position: int, value: Any = None) -> RuntimeError:
+    text = "" if value is None else value
+    return RuntimeError(
+        f"setAttr: Error reading data element number {position}: {text}"
+    )
+
+
+def _array(values: tuple[Any, ...], kind: str) -> list[float]:
+    """The array of numbers `setAttr` reads. Its first value is the whole
+    array, or one number that makes an array of one."""
+    given = values[0]
+    items = list(given) if isinstance(given, (list, tuple)) else [given]
+    numbers = []
+    for item in items:
+        if not _is_number(item):
+            raise _unread(1, given)
+        if kind == "Int32Array":
+            # Maya drops what comes after the point
+            if not math.isfinite(item) or not -(2**31) <= int(item) < 2**31:
+                raise _unread(1, given)
+            numbers.append(float(int(item)))
+        elif kind == "floatArray":
+            numbers.append(float32_or_infinity(float(item)))
+        else:
+            numbers.append(float(item))
+    return numbers
+
+
+def _matrix(values: tuple[Any, ...], single: bool) -> list[float]:
+    """The matrix `setAttr` reads, from one list of 16 numbers or from 16
+    numbers given one by one."""
+    given = values[0]
+    if isinstance(given, str):
+        raise NotImplementedError("setAttr of a matrix from the values of a transform")
+    numbers = list(given) if isinstance(given, (list, tuple)) else list(values[:16])
+    if len(numbers) != 16 or not all(_is_number(number) for number in numbers):
+        raise _unread(1, given)
+    if single:
+        return [float32_or_infinity(float(number)) for number in numbers]
+    return [float(number) for number in numbers]
+
+
+def _tuples(values: tuple[Any, ...], size: int) -> list[tuple[float, ...]]:
+    """The vectors or points `setAttr` reads, their count first. A short
+    one is filled with 0, and with 1 at the fourth place."""
+    count = values[0]
+    if isinstance(count, (list, tuple)):
+        raise _unread(1, count)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise NotImplementedError(f"setAttr of an array counted {count!r}")
+    found = []
+    for position in range(1, count + 1):
+        if position >= len(values):
+            raise _unread(len(values) + 1)
+        item = values[position]
+        if not isinstance(item, (list, tuple)) or len(item) > size:
+            raise _unread(position + 1, item)
+        if not all(_is_number(number) for number in item):
+            raise _unread(position + 1, item)
+        numbers = [float(number) for number in item]
+        found.append(tuple(numbers + [0.0, 0.0, 0.0, 1.0][len(numbers) : size]))
+    return found
+
+
 def _data(
     attribute: Attribute, name: str, values: tuple[Any, ...], type_name: str
 ) -> Any:
     """The value `setAttr -type` gives an attribute of data."""
     assert attribute.spec is not None  # the caller read its kind
     kind = attribute.spec.kind
-    if type_name != kind:
+    if type_name != ("matrix" if kind == "fltMatrix" else kind):
         raise RuntimeError(
             f"setAttr: The attribute '{name}' does not accept data of type '{type_name}'."
         )
+    if kind in ("matrix", "fltMatrix"):
+        return _matrix(values, kind == "fltMatrix")
+    if kind in ("vectorArray", "pointArray"):
+        return _tuples(values, ARRAY_SIZES[kind])
+    if kind in ARRAY_SIZES:
+        return _array(values, kind)
     if kind == "string":
         value = values[0]
         if (
@@ -197,18 +276,30 @@ def _set_value(
         raise RuntimeError(
             f"setAttr: The attribute '{name}' is a multi. Its values must be set individually."
         )
-    for _, source in _drivers(wiring, attribute):
+    # Maya leaves out the compounds above the plug, but for elements
+    path = attribute._path
+    shown = [part for part in path[:-1] if part[1] is not None]
+    plug = f"{node.name}.{long_name(node, path_name([*shown, path[-1]]))}"
+    computed = None
+    under = False
+    for driven, source in _drivers(wiring, attribute):
         if is_a(source.node, "animCurve"):
-            # Maya keeps the value until it reads the curve again
-            raise NotImplementedError(f"setAttr on {name}, which is animated")
-        if is_a(source.node, "constraint"):
-            # Maya keeps the value until the constraint computes again
-            raise NotImplementedError(f"setAttr on {name}, which is constrained")
-        raise RuntimeError(_LOCKED.format(name))
-    if attribute.locked:
-        raise RuntimeError(_LOCKED.format(name))
-    if not spec.storable and attribute._is_numeric():
-        # Maya takes the number and computes the plug again
+            computed = "animated"
+        elif is_a(source.node, "constraint"):
+            computed = "constrained"
+        elif len(driven._path) > len(attribute._path):
+            under = True
+        else:
+            raise RuntimeError(_LOCKED.format(plug))
+    if locked_above(attribute):
+        raise RuntimeError(_LOCKED.format(plug))
+    if under or locked_around(attribute):
+        raise RuntimeError(_CHILD_LOCKED.format(plug))
+    if computed is not None:
+        # Maya keeps the value until it computes the plug again
+        raise NotImplementedError(f"setAttr on {name}, which is {computed}")
+    if not spec.storable:
+        # Maya takes the value and computes the plug again
         raise NotImplementedError(f"setAttr on {name}, which Maya computes")
     type_name = flags.get("type")
     if attribute._is_numeric():
@@ -219,6 +310,11 @@ def _set_value(
         value = _numbers(attribute, name, values, bool(flags.get("clamp")))
         value = within_limits(attribute, value)
     elif type_name is None:
+        added = node._added(spec.short_name)
+        matrix = spec.kind in ("matrix", "fltMatrix")
+        if matrix and added is not None and added.data_type is None:
+            # A matrix attribute, where matrix data gets the message below
+            raise RuntimeError("Maya command error")
         raise RuntimeError(
             f"setAttr: '{name}' is not a simple numeric attribute.  Its values "
             "must be set with a -type flag."
@@ -229,6 +325,20 @@ def _set_value(
         attribute._write(value)
     except ValueError as error:
         raise RuntimeError(f"setAttr: {error}") from None
+    for short in spec.children or (spec.short_name,):
+        limit = _LIMIT.fullmatch(short)
+        if limit is not None and node.is_transform:
+            _bring_within(wiring, node.attr(limit[1]))
+
+
+def _bring_within(wiring: Wiring, plug: Attribute) -> None:
+    """Bring the value of a plug within limits that changed. Maya does for
+    a locked plug too, and leaves a connected one."""
+    if _drivers(wiring, plug):
+        return
+    kept = within_limits(plug, plug.value)
+    if kept != plug.value:
+        plug._write(kept)
 
 
 def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
@@ -307,14 +417,30 @@ def _free_name(scene: Scene, node: Node, name: str) -> str:
     return numbered(name, taken)
 
 
+# The words of MEL Maya gives no node, measured in Maya 2022 and 2025
+MEL_WORDS = frozenset(
+    (
+        "alias break case catch catchQuiet continue default do else false float for "
+        "global if in int matrix no off on proc return shared source string switch "
+        "true vector while yes"
+    ).split()
+)
+
+
 def legal_name(text: str) -> str:
     """The name Maya makes of the one a command is given. A character names
-    cannot have becomes `_` and digits at the start go."""
+    cannot have becomes `_`, digits at the start go, and a word of MEL gets
+    a number as a name that is taken does."""
     namespace, _, name = text.lstrip("|").rpartition(":")
     name = re.sub(r"[^A-Za-z0-9_]", "_", name).lstrip("0123456789")
     if not name:
         raise RuntimeError("New name has no legal characters.")
     namespace = namespace.strip(":")
+    if name in MEL_WORDS:
+        if namespace:
+            # Maya then leaves the namespace out
+            raise NotImplementedError(f"the name {text}, a word of MEL")
+        name += "1"
     return f"{namespace}:{name}" if namespace else name
 
 
@@ -354,6 +480,7 @@ def rename(
         raise RuntimeError("Cannot rename a locked node.")
     name = _new_name(names, words[1])
     if name != node.name:
+        names.keep(node.name)
         node.rename(_free_name(scene, node, name), shapes=not flags.get("ignoreShape"))
     return node
 
@@ -714,7 +841,7 @@ def _kept(wiring: Wiring, element: Attribute) -> Any:
         raise NotImplementedError(
             f"disconnectAttr of {element}, which keeps its {spec.kind}"
         )
-    return _resolved(wiring, element, frozenset())
+    return resolved(wiring, element)
 
 
 def disconnect_attr(
@@ -822,9 +949,10 @@ def alias_attr(
             return None
         aliases = node.aliases()
         if not dot:
+            # Maya lists them by the name of the plug each stands for
             pairs = []
-            for alias, target in aliases.items():
-                pairs += [alias, target]
+            for alias in sorted(aliases, key=lambda name: aliases[name]):
+                pairs += [alias, aliases[alias]]
             return pairs or None
         target = _long_plug(node, attribute)
         for alias, aliased in aliases.items():
@@ -1234,6 +1362,12 @@ def add_proxy(
     ):
         # The limits and names of an attribute of the node type
         raise NotImplementedError(f"addAttr with a proxy of {plug}")
+    else:
+        defaults = default_values(stood)
+        if defaults is not None and defaults[0]:
+            if spec.kind in ("linear", "angle", "time"):
+                raise NotImplementedError(f"addAttr with a proxy of {plug}")
+            made["defaultValue"] = defaults[0]
     name = made.get("longName", made.get("shortName"))
     for taken in add_attr(scene, names, pending, args, made, True):
         connect_attr(scene, wiring, (plug, f"{names.name(taken)}.{name}"), {})

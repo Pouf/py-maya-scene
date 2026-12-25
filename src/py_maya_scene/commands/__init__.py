@@ -291,11 +291,16 @@ class Commands:
         return [names.name(node)]
 
     def hide(self, *args: Any, **flags: Any) -> None:
-        """Hide nodes, or with `all` every node under the world."""
+        """Hide nodes, or with `all` every node under the world. What is
+        hidden is no longer selected."""
         flags = long_flags("hide", flags)
-        display.hide(
+        hidden = display.hide(
             self._node_names(), self._connections(), self._or_selected(args), flags
         )
+        if flags.get("allObjects"):
+            self._selection.take()
+        else:
+            self._selection.drop(hidden)
 
     def showHidden(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Show nodes, with `above` their parents too, or with `all` every
@@ -409,22 +414,61 @@ class Commands:
     def move(self, *args: Any, **flags: Any) -> None:
         """Move transforms to a place in the world, or by an offset with
         `relative`, one axis with `moveX`, `moveY` or `moveZ`."""
-        flags = long_flags("move", flags)
-        transforms.move(self._connections(), self._or_selected(args, True), flags)
+        self._transform("move", args, flags)
 
     def rotate(self, *args: Any, **flags: Any) -> None:
         """Set the rotation of transforms with no turned parent, or add to
         it with `relative`."""
-        flags = long_flags("rotate", flags)
-        args = self._or_selected(args, True)
-        transforms.turn_or_scale("rotate", self._connections(), args, flags)
+        self._transform("rotate", args, flags)
 
     def scale(self, *args: Any, **flags: Any) -> None:
         """Set the scale of transforms with no turned or scaled parent, or
         multiply it with `relative`."""
-        flags = long_flags("scale", flags)
-        args = self._or_selected(args, True)
-        transforms.turn_or_scale("scale", self._connections(), args, flags)
+        self._transform("scale", args, flags)
+
+    def _transform(
+        self, command: str, args: tuple[Any, ...], flags: dict[str, Any]
+    ) -> None:
+        """Move, turn or scale transforms and the points named as
+        components."""
+        flags = long_flags(command, flags)
+        numbers, words = numbers_and_names(self._or_selected(args, True))
+        names, wiring = self._node_names(), self._connections()
+        points, others = [], []
+        for word in words:
+            (points if geometry.is_component(names, word) else others).append(word)
+        # `move` takes the points from where the transforms have put them
+        after = command == "move"
+        if command == "rotate" and points and others:
+            # `rotate` goes by the last place each word has
+            ordered = list(dict.fromkeys(reversed(words)))
+            after = ordered[0] in points
+            turns = [(word in points) == after for word in ordered]
+            if turns != sorted(turns, reverse=True):
+                raise NotImplementedError("rotate of points before and after a node")
+        changes = []
+        if points:
+            # Points that are refused are refused before a transform changes
+            changes = geometry_edits.transform_points(
+                command, wiring, numbers, points, flags
+            )
+        by_points = (
+            command == "scale" and flags.get("worldSpace") and len(set(numbers)) > 1
+        )
+        if others and by_points:
+            geometry_edits.scale_under(wiring, numbers, others, flags, changes)
+            return
+        if others or not words:
+            if command == "move":
+                transforms.move(wiring, numbers, others, flags)
+            else:
+                transforms.turn_or_scale(command, wiring, numbers, others, flags)
+        if points and others and after:
+            changes = geometry_edits.transform_points(
+                command, wiring, numbers, points, flags
+            )
+        for change in changes:
+            change()
 
     def rename(self, *args: Any, **flags: Any) -> str:
         """Rename a node and return its new name. As in Maya, a name a
@@ -792,6 +836,24 @@ class Commands:
     def displayPref(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """`materialLoadingMode` of the viewport, which changes nothing here."""
         return self._interface.display_pref(args, long_flags("displayPref", flags))
+
+    def upAxis(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """The axis that points up, `y` at first, which no file keeps."""
+        return self._interface.up_axis(args, long_flags("upAxis", flags))
+
+    def selectMode(self, *args: Any, **flags: Any) -> bool:  # noqa: N802
+        """Whether tools select objects or components, neither in a batch
+        session."""
+        return session.select_mode(args, long_flags("selectMode", flags))
+
+    def selectPref(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """`trackSelectionOrder` and `selectTypeChangeAffectsActive`, which
+        only Maya's tools read."""
+        return self._interface.select_pref(args, long_flags("selectPref", flags))
+
+    def internalVar(self, *args: Any, **flags: Any) -> str:  # noqa: N802
+        """`userTmpDir`, the folder of temporary files."""
+        return session.internal_var(args, long_flags("internalVar", flags))
 
     def hilite(self, *args: Any, **flags: Any) -> None:
         """Mark nodes as hilited, with `replace`, `toggle` and `unHilite`.

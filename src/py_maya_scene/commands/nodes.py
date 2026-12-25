@@ -348,6 +348,16 @@ def _intermediate(node: Node) -> bool:
     return node._is_shape and bool(node.attr("intermediateObject").value)
 
 
+def first_shape(node: Node) -> Node:
+    """The first shape of a transform that is no intermediate object, hidden
+    or not, or the node."""
+    if node.is_transform:
+        for child in node.children:
+            if child._is_shape and not _intermediate(child):
+                return child
+    return node
+
+
 def absent_attributes(node: Node) -> set[str]:
     """Short names of the attributes plugins add to the type of the node,
     for the plugins the scene does not require. Maya has them once the
@@ -551,7 +561,7 @@ def list_relatives(
     asked = []
     for name in strings(args):
         for node, path in names.pick(name):
-            if node.is_dag or not is_a(node, "objectSet"):
+            if node.is_dag or node.type == "animLayer" or not is_a(node, "objectSet"):
                 asked.append((node, path))
                 continue
             # Maya takes a set for its members, and components for their shape
