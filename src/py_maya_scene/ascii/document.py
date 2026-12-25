@@ -18,7 +18,7 @@ import re
 import sys
 from array import array
 from collections import OrderedDict
-from typing import Iterator, NamedTuple
+from typing import Collection, Iterator, NamedTuple
 
 from ..mel import unquote
 
@@ -199,8 +199,7 @@ class Document:
         for position in sorted(replacements, reverse=True):
             token = tokens[position]
             text = text[: token.start] + replacements[position] + text[token.end :]
-        self._edited[index] = text
-        self._tokens_cached -= len(self._tokens_cache.pop(index, ()))
+        self.replace(index, text)
 
     def insert_after(self, index: int, text: str) -> int:
         """Add the statement `text`, with the whitespace before it, right after
@@ -218,10 +217,54 @@ class Document:
         self._edited[added] = text
         anchor = self._anchors.get(index, index)
         followers = self._inserted.setdefault(anchor, [])
-        position = followers.index(index) + 1 if index in followers else len(followers)
-        followers.insert(position, added)
+        if followers and followers[-1] == index:
+            followers.append(added)
+        else:
+            # Right after a parsed statement comes before what was added after it
+            position = followers.index(index) + 1 if index in followers else 0
+            followers.insert(position, added)
         self._anchors[added] = anchor
         return added
+
+    def append_after(self, index: int, text: str) -> int:
+        """Add the statement `text` after everything added after the parsed
+        statement `index`, and return the new statement's index."""
+        followers = self._inserted.get(index)
+        return self.insert_after(followers[-1] if followers else index, text)
+
+    def order(self, indices: Collection[int]) -> list[int]:
+        """The statements `indices` in the order the file has them."""
+        wanted = set(indices)
+        found = []
+        for anchor in sorted({self._anchors.get(index, index) for index in wanted}):
+            if anchor in wanted:
+                found.append(anchor)
+            for added in self._inserted.get(anchor, ()):
+                if added in wanted:
+                    found.append(added)
+        return found
+
+    def remove_tokens(self, index: int, first: int, last: int) -> None:
+        """Drop the tokens `first` to `last` of statement `index`, with the
+        whitespace before them."""
+        text = self.statement(index)
+        tokens = self.tokens(index)
+        text = text[: tokens[first - 1].end] + text[tokens[last].end :]
+        self.replace(index, text)
+
+    def replace(self, index: int, text: str) -> None:
+        """Write `text` in place of statement `index`, which keeps its command."""
+        self._edited[index] = text
+        self._tokens_cached -= len(self._tokens_cache.pop(index, ()))
+
+    def remove(self, index: int) -> None:
+        """Drop statement `index`. Indices of other statements do not change,
+        and its own names no command."""
+        self._edited[index] = ""
+        if "" not in self._command_names:
+            self._command_names.append("")
+        self._commands[index] = self._command_names.index("")
+        self._tokens_cached -= len(self._tokens_cache.pop(index, ()))
 
     def decode(self, raw: str) -> str:
         """A string value as read from the document, in the file's code page."""

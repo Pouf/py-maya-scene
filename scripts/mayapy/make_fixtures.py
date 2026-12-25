@@ -17,6 +17,7 @@ from __future__ import print_function, unicode_literals
 
 import io
 import os
+import random
 import sys
 
 import maya.standalone
@@ -555,6 +556,597 @@ holder = cmds.createNode("network", name="holder")
 cmds.addAttr(holder, longName="watch", attributeType="double")
 cmds.connectAttr("|a|planeShape->|curve1.tx", holder + ".watch")
 save("underworld")
+
+# queries: what the query commands answer that no other scene holds, plugs
+# driven by other plugs, the flags and limits of added attributes, enum
+# names, sets of components, each kind of data, compounds and multis,
+# plugs that take any data, nodes in the default lists of materials and
+# textures or out of them, and animation curves read where no key is
+# interpolated. In metres so that lengths differ from `.mb`
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="m", angle="deg")
+source = cmds.createNode("transform", name="source")
+cmds.setAttr(source + ".t", 1.5, 2, 3)
+cmds.setAttr(source + ".r", 30, 0, 0)
+cmds.setAttr(source + ".s", 2, 1, 1)
+cmds.setAttr(source + ".ro", 3)
+cmds.setAttr(source + ".ro", keyable=True)
+cmds.setAttr(source + ".v", False)
+direct = cmds.createNode("transform", name="direct")
+cmds.connectAttr(source + ".tx", direct + ".tx")
+whole = cmds.createNode("transform", name="whole")
+cmds.connectAttr(source + ".t", whole + ".t")
+mixed = cmds.createNode("transform", name="mixed")
+cmds.setAttr(mixed + ".t", 7, 8, 9)
+cmds.connectAttr(source + ".ty", mixed + ".ty")
+chained = cmds.createNode("transform", name="chained")
+cmds.connectAttr(direct + ".tx", chained + ".tz")
+crossed = cmds.createNode("transform", name="crossed")
+cmds.connectAttr(source + ".tx", crossed + ".sy")
+cmds.connectAttr(source + ".rx", crossed + ".sz")
+cmds.connectAttr(source + ".sx", crossed + ".tx")
+cmds.connectAttr(source + ".v", crossed + ".v")
+cmds.connectAttr(source + ".ro", crossed + ".ro")
+shown = cmds.createNode("transform", name="shown")
+cmds.addAttr(shown, longName="hiddenOne", attributeType="double", hidden=True)
+cmds.addAttr(shown, longName="noRead", attributeType="double", readable=False)
+cmds.addAttr(shown, longName="noWrite", attributeType="double", writable=False)
+cmds.addAttr(shown, longName="tint", attributeType="float3", usedAsColor=True)
+for channel in "RGB":
+    cmds.addAttr(shown, longName="tint" + channel, attributeType="float", parent="tint")
+cmds.addAttr(
+    shown,
+    longName="choice",
+    attributeType="enum",
+    enumName="low:mid=5:high",
+    keyable=True,
+)
+cmds.setAttr(shown + ".choice", 5)
+cmds.addAttr(
+    shown,
+    longName="ranged",
+    attributeType="doubleLinear",
+    minValue=0.5,
+    maxValue=2,
+    softMinValue=0.75,
+    softMaxValue=1.5,
+    defaultValue=1,
+)
+cmds.addAttr(
+    shown, longName="turn", attributeType="doubleAngle", minValue=-90, maxValue=90
+)
+cmds.addAttr(shown, longName="link", attributeType="message")
+cmds.addAttr(shown, longName="atMatrix", attributeType="matrix")
+cmds.addAttr(shown, longName="driven", attributeType="double")
+cmds.connectAttr(source + ".sx", shown + ".driven")
+cmds.connectAttr(source + ".message", shown + ".link")
+block = cmds.polyCube(name="block", constructionHistory=False)[0]
+cmds.sets(block + ".f[0:2]", name="faceSet")
+cmds.sets(block + ".vtx[0]", block + ".vtx[3]", name="vertexSet")
+cmds.sets(source, block + ".e[1]", name="mixedSet")
+# Each kind of data, with a value and with none
+kinds = cmds.createNode("network", name="kinds")
+KIND_VALUES = (
+    ("string", '"text"'),
+    ("stringArray", '2 "a" "b"'),
+    ("doubleArray", "2 1.5 2.5"),
+    ("floatArray", "2 1.5 0.1"),
+    ("Int32Array", "2 1 -2"),
+    ("Int64Array", "2 1 -2"),
+    ("vectorArray", "2 1 2 3 4 5 6"),
+    ("pointArray", "2 1 2 3 1 4 5 6 1"),
+    ("matrixArray", "1 1 0 0 0 0 1 0 0 0 0 1 0 1 2 3 1"),
+    ("componentList", '2 "vtx[0]" "vtx[3:5]"'),
+    ("matrix", "1 0 0 0 0 1 0 0 0 0 1 0 1 2 3 1"),
+)
+for data_type, words in KIND_VALUES:
+    title = data_type[0].upper() + data_type[1:]
+    cmds.addAttr(kinds, longName="empty" + title, dataType=data_type)
+    cmds.addAttr(kinds, longName="held" + title, dataType=data_type)
+    mel.eval('setAttr -type "%s" kinds.held%s %s' % (data_type, title, words))
+cmds.addAttr(kinds, longName="emptyLattice", dataType="lattice")
+cmds.addAttr(kinds, longName="emptyMesh", dataType="mesh")
+cmds.addAttr(kinds, longName="heldMesh", dataType="mesh")
+cmds.connectAttr(block + "Shape.outMesh", kinds + ".heldMesh")
+
+
+# Compounds and multis, which getAttr shows as numbers or refuses
+def add_compound(node, name, children, multi=False):
+    cmds.addAttr(
+        node,
+        longName=name,
+        attributeType="compound",
+        numberOfChildren=len(children),
+        multi=multi,
+    )
+    for suffix, flags in children:
+        cmds.addAttr(node, longName=name + suffix, parent=name, **flags)
+
+
+DOUBLE = {"attributeType": "double"}
+LONG = {"attributeType": "long"}
+compounds = cmds.createNode("network", name="compounds")
+add_compound(compounds, "pair", [("A", DOUBLE), ("B", LONG)])
+add_compound(
+    compounds,
+    "whole",
+    [("A", LONG), ("B", {"attributeType": "short"}), ("C", {"attributeType": "bool"})],
+)
+add_compound(
+    compounds,
+    "picks",
+    [("A", {"attributeType": "enum", "enumName": "x:y"}), ("B", LONG)],
+)
+add_compound(
+    compounds,
+    "measures",
+    [
+        ("A", DOUBLE),
+        ("B", {"attributeType": "doubleAngle"}),
+        ("C", {"attributeType": "doubleLinear"}),
+        ("D", {"attributeType": "time"}),
+    ],
+)
+add_compound(
+    compounds,
+    "toggles",
+    [("A", {"attributeType": "bool"}), ("B", {"attributeType": "bool"})],
+)
+add_compound(compounds, "labelled", [("A", DOUBLE), ("B", {"dataType": "string"})])
+add_compound(compounds, "linked", [("A", DOUBLE), ("B", {"attributeType": "message"})])
+cmds.addAttr(compounds, longName="nested", attributeType="compound", numberOfChildren=2)
+cmds.addAttr(compounds, longName="nestedV", attributeType="double3", parent="nested")
+for axis in "XYZ":
+    cmds.addAttr(
+        compounds, longName="nestedV" + axis, attributeType="double", parent="nestedV"
+    )
+cmds.addAttr(compounds, longName="nestedW", attributeType="double", parent="nested")
+cmds.addAttr(compounds, longName="holds", attributeType="compound", numberOfChildren=2)
+cmds.addAttr(
+    compounds, longName="holdsList", attributeType="double", multi=True, parent="holds"
+)
+cmds.addAttr(compounds, longName="holdsOne", attributeType="double", parent="holds")
+add_compound(compounds, "pairs", [("A", DOUBLE), ("B", DOUBLE)], multi=True)
+add_compound(compounds, "noPairs", [("A", DOUBLE), ("B", DOUBLE)], multi=True)
+cmds.addAttr(compounds, longName="numbers", attributeType="double", multi=True)
+cmds.addAttr(compounds, longName="noNumbers", attributeType="double", multi=True)
+cmds.addAttr(compounds, longName="wholes", attributeType="long", multi=True)
+cmds.addAttr(compounds, longName="switches", attributeType="bool", multi=True)
+cmds.addAttr(compounds, longName="followers", attributeType="double", multi=True)
+cmds.addAttr(compounds, longName="texts", dataType="string", multi=True)
+cmds.addAttr(compounds, longName="noTexts", dataType="string", multi=True)
+cmds.addAttr(compounds, longName="vectors", attributeType="double3", multi=True)
+for axis in "XYZ":
+    cmds.addAttr(
+        compounds, longName="vectors" + axis, attributeType="double", parent="vectors"
+    )
+cmds.addAttr(compounds, longName="links", attributeType="message", multi=True)
+cmds.setAttr(compounds + ".pair", 1.5, 2)
+cmds.setAttr(compounds + ".whole", 3, 4, True)
+cmds.setAttr(compounds + ".picksA", 1)
+cmds.setAttr(compounds + ".togglesA", True)
+cmds.setAttr(compounds + ".measures", 1, 90, 2, 12)
+cmds.setAttr(compounds + ".labelledA", 1.5)
+cmds.setAttr(compounds + ".labelledB", "x", type="string")
+cmds.setAttr(compounds + ".nestedV", 1, 2, 3)
+cmds.setAttr(compounds + ".nestedW", 4)
+cmds.setAttr(compounds + ".holdsList[0]", 1)
+cmds.setAttr(compounds + ".holdsList[2]", 2)
+cmds.setAttr(compounds + ".holdsOne", 3)
+cmds.setAttr(compounds + ".pairs[0]", 1, 2)
+cmds.setAttr(compounds + ".pairs[3]", 3, 4)
+cmds.setAttr(compounds + ".numbers[0]", 1)
+cmds.setAttr(compounds + ".numbers[4]", 2)
+cmds.setAttr(compounds + ".wholes[0]", 3)
+cmds.setAttr(compounds + ".wholes[2]", 4)
+cmds.setAttr(compounds + ".switches[1]", True)
+cmds.setAttr(compounds + ".followers[0]", 1)
+cmds.connectAttr(source + ".sx", compounds + ".followers[1]")
+cmds.setAttr(compounds + ".texts[0]", "a", type="string")
+cmds.setAttr(compounds + ".texts[2]", "b", type="string")
+cmds.setAttr(compounds + ".vectors[0]", 1, 2, 3)
+cmds.setAttr(compounds + ".vectors[2]", 4, 5, 6)
+cmds.connectAttr(source + ".message", compounds + ".links[0]")
+# Plugs that take any data, each driven by another kind of plug
+picked = cmds.createNode("choice", name="picked")
+PICKED = (
+    source + ".tx",
+    source + ".t",
+    source + ".rx",
+    source + ".ro",
+    source + ".v",
+    source + ".message",
+    kinds + ".heldString",
+    kinds + ".heldStringArray",
+    kinds + ".heldDoubleArray",
+    kinds + ".heldComponentList",
+    kinds + ".heldMatrix",
+    kinds + ".heldInt64Array",
+    block + "Shape.outMesh",
+    block + ".instObjGroups[0]",
+    compounds + ".pair",
+    compounds + ".measures",
+    compounds + ".measuresD",
+    compounds + ".nested",
+    compounds + ".labelled",
+    compounds + ".wholes[0]",
+    shown + ".tint",
+    compounds + ".linked",
+    compounds + ".picks",
+    compounds + ".toggles",
+)
+for index, plug in enumerate(PICKED):
+    cmds.connectAttr(plug, "%s.input[%d]" % (picked, index))
+# Maya lists as materials and textures the nodes of its default lists,
+# whatever their types, and no shader or texture made out of them
+cmds.createNode("lambert", name="plainLambert")
+cmds.createNode("file", name="plainFile")
+cmds.shadingNode("lambert", asShader=True, name="listedLambert")
+cmds.shadingNode("checker", asTexture=True, name="listedChecker")
+cmds.connectAttr(
+    cmds.createNode("multiplyDivide", name="utilityInMaterials") + ".message",
+    "defaultShaderList1.shaders",
+    nextAvailable=True,
+)
+cmds.connectAttr(
+    cmds.createNode("lambert", name="lambertInTextures") + ".message",
+    "defaultTextureList1.textures",
+    nextAvailable=True,
+)
+# Animation curves at the time the scene is saved at, after the last key,
+# at a key and before the first one
+timed = cmds.createNode("transform", name="timed")
+for attribute, keys in (
+    ("tx", ((1, 1), (5, 2))),
+    ("ty", ((2, 7), (10, 8), (20, 9))),
+    ("rz", ((20, 45), (30, 90))),
+):
+    for time, value in keys:
+        cmds.setKeyframe(timed + "." + attribute, time=time, value=value)
+cmds.currentTime(10)
+save("queries")
+
+# refs_nested: a reference whose own references hold edits made from here
+cmds.file(new=True, force=True)
+cmds.file("$PY_MAYA_SAMPLES/refs.mb", reference=True, namespace="outer")
+nest = cmds.spaceLocator(name="nestLoc")[0]
+cmds.setAttr("outer:localLoc.scaleX", 9)
+cmds.setAttr("outer:a:refCube.translateY", 4)
+cmds.connectAttr("outer:b:refCube.scale", nest + ".scale")
+cmds.parent("outer:a:refCube", cmds.group(empty=True, name="nestGrp"))
+save("refs_nested")
+
+# transforms: where transforms put what is under them, with pivots and their
+# translations, shear, rotate orders and axes, joints that compensate their
+# parent's scale or not, an offset parent matrix, a child that does not
+# inherit its parent's transform and a mesh with a moved vertex. In
+# millimetres and radians, so that lengths and angles differ from `.mb`
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="mm", angle="rad")
+pivoted = cmds.createNode("transform", name="pivoted")
+for attribute, values in (
+    ("translate", (10, 20, 30)),
+    ("rotate", (0.3, -0.5, 1.1)),
+    ("scale", (1.5, 2, 0.5)),
+    ("shear", (0.2, -0.1, 0.3)),
+    ("rotatePivot", (4, -2, 6)),
+    ("scalePivot", (-3, 5, 1)),
+    ("rotatePivotTranslate", (1, 2, 3)),
+    ("scalePivotTranslate", (-1, 0.5, 2)),
+    ("rotateAxis", (0.2, 0.4, -0.3)),
+):
+    cmds.setAttr(pivoted + "." + attribute, *values)
+cmds.setAttr(pivoted + ".rotateOrder", 2)
+kid = cmds.createNode("transform", name="kid", parent=pivoted)
+cmds.setAttr(kid + ".translate", 5, -6, 7)
+cmds.setAttr(kid + ".rotate", -0.4, 0.8, 0.2)
+cmds.setAttr(kid + ".scale", 0.5, 1.5, 2)
+box = cmds.polyCube(name="box", constructionHistory=False)[0]
+box = cmds.parent(box, kid, relative=True)[0]
+cmds.setAttr(box + ".translate", 2, 0, -1)
+cmds.move(3, 4, 5, box + ".vtx[2]", relative=True, objectSpace=True)
+offset = cmds.createNode("transform", name="offset", parent=pivoted)
+cmds.setAttr(
+    offset + ".offsetParentMatrix",
+    *[0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0, 1],
+    type="matrix",
+)
+cmds.setAttr(offset + ".translate", 1, 1, 1)
+loose = cmds.createNode("transform", name="loose", parent=pivoted)
+cmds.setAttr(loose + ".inheritsTransform", False)
+cmds.setAttr(loose + ".translate", 7, 8, 9)
+for order in range(6):
+    turned = cmds.createNode("transform", name="order%d" % order)
+    cmds.setAttr(turned + ".rotateOrder", order)
+    cmds.setAttr(turned + ".rotate", 0.5, -0.7, 1.2)
+cmds.select(clear=True)
+root = cmds.joint(name="root", position=(0, 10, 0))
+elbow = cmds.joint(name="elbow", position=(20, 30, 5))
+tip = cmds.joint(name="tip", position=(40, 20, -10))
+cmds.joint(root, edit=True, orientJoint="xyz", secondaryAxisOrient="yup", children=True)
+cmds.setAttr(root + ".rotate", 0.1, 0.2, 0.3)
+cmds.setAttr(root + ".scale", 2, 1, 1)
+cmds.setAttr(elbow + ".rotate", -0.3, 0.1, 0.5)
+cmds.setAttr(elbow + ".rotateAxis", 0.1, 0, 0.2)
+cmds.setAttr(elbow + ".scale", 1, 0.5, 1.5)
+cmds.setAttr(tip + ".segmentScaleCompensate", False)
+cmds.select(clear=True)
+save("transforms")
+
+# points: the points and topology of shapes. Plain and tweaked meshes, a mesh
+# Maya computes, a skinned mesh and its original, a curve, a surface and a
+# lattice with moved points, an instance, a hidden mesh, a group of cubes, and
+# extra UV and colour sets. In millimetres so that points differ from `.mb`
+cmds.file(new=True, force=True)
+cmds.currentUnit(linear="mm", angle="deg")
+plain = cmds.polyCube(
+    name="plainCube", width=20, height=10, depth=30, constructionHistory=False
+)[0]
+cmds.setAttr(plain + ".translate", 5, 0, -5)
+cmds.setAttr(plain + ".rotate", 10, 20, 30)
+cmds.polyUVSet(plain, create=True, uvSet="second")
+cmds.polyColorSet(plain, create=True, colorSet="paint", representation="RGB")
+tweaked = cmds.polyCube(name="tweaked", subdivisionsX=2, constructionHistory=False)[0]
+cmds.setAttr(tweaked + ".translate", -20, 0, 0)
+cmds.move(3, 4, 5, tweaked + ".vtx[1]", relative=True, objectSpace=True)
+cmds.move(-1, 0, 2, tweaked + ".vtx[4]", relative=True, objectSpace=True)
+history = cmds.polyCube(name="history", width=3)[0]
+cmds.setAttr(history + ".translate", 0, 20, 0)
+skinned = cmds.polyCube(name="skinned", subdivisionsY=3, constructionHistory=False)[0]
+cmds.select(clear=True)
+skin_root = cmds.joint(name="skinRoot", position=(0, -1, 0))
+skin_tip = cmds.joint(name="skinTip", position=(0, 1, 0))
+cmds.skinCluster(skin_root, skin_tip, skinned, name="skinned_skin")
+cmds.setAttr(skin_tip + ".rotateZ", 30)
+curve = cmds.curve(
+    name="wavy", degree=3, point=[(0, 0, 0), (10, 5, 0), (20, 0, 5), (30, 10, 0)]
+)
+cmds.move(0, 3, 0, curve + ".cv[1]", relative=True)
+surface = cmds.nurbsPlane(
+    name="sheet", patchesU=2, patchesV=2, width=20, constructionHistory=False
+)[0]
+cmds.move(0, 4, 0, surface + ".cv[1][1]", relative=True)
+latticed = cmds.polyCube(name="latticed", constructionHistory=False)[0]
+cmds.setAttr(latticed + ".translate", 0, 0, 30)
+cmds.lattice(latticed, divisions=(2, 3, 2), name="cage")
+cmds.move(1, 2, 0, "cageLattice.pt[1][1][1]", relative=True)
+solo = cmds.polyCube(name="solo", constructionHistory=False)[0]
+cmds.setAttr(solo + ".translate", 0, 0, -30)
+cmds.instance(solo, name="soloInstance")
+cmds.setAttr("soloInstance.translate", 10, 0, -30)
+hidden = cmds.polyCube(name="hidden", constructionHistory=False)[0]
+cmds.setAttr(hidden + ".translate", 50, 50, 50)
+cmds.setAttr(hidden + ".visibility", False)
+inside = cmds.polyCube(name="inA", constructionHistory=False)[0]
+other = cmds.polyCube(name="inB", constructionHistory=False)[0]
+cmds.setAttr(other + ".translate", 4, 2, 0)
+cubes = cmds.group(inside, other, name="cubes")
+cmds.setAttr(cubes + ".translate", 0, -20, 0)
+cmds.select(clear=True)
+save("points")
+
+# curves: animation curves, one per tangent type, infinity type and weighting,
+# a rotation curve, a breakdown, a driven key and a curve nothing drives. Keys
+# at uneven times and values, so that spline, clamped and plateau differ
+cmds.file(new=True, force=True)
+cmds.currentUnit(time="film")
+KEYS = [(1, 0.0), (5, 4.0), (9, 3.5), (14, 8.0), (20, 8.0), (24, -2.0)]
+TANGENTS = [
+    "spline",
+    "linear",
+    "flat",
+    "step",
+    "stepnext",
+    "clamped",
+    "plateau",
+    "auto",
+]
+if int(cmds.about(apiVersion=True)) >= 20240000:
+    TANGENTS += ["autoease", "automix"]
+
+
+def keyed(name, attribute="translateX", keys=KEYS):
+    holder = cmds.createNode("transform", name=name)
+    for frame, value in keys:
+        cmds.setKeyframe(holder, attribute=attribute, time=frame, value=value)
+    curve = cmds.listConnections(holder + "." + attribute, source=True)[0]
+    return cmds.rename(curve, name + "Curve")
+
+
+for tangent in TANGENTS:
+    curve = keyed(tangent)
+    cmds.keyTangent(curve, edit=True, inTangentType=tangent, outTangentType=tangent)
+curve = keyed("mixed")
+cmds.keyTangent(
+    curve, edit=True, index=(1, 1), inTangentType="linear", outTangentType="flat"
+)
+cmds.keyTangent(
+    curve, edit=True, index=(3, 3), inTangentType="clamped", outTangentType="step"
+)
+cmds.keyTangent(
+    curve, edit=True, index=(4, 4), inTangentType="plateau", outTangentType="spline"
+)
+curve = keyed("fixed")
+cmds.keyTangent(curve, edit=True, index=(2, 2), inAngle=30, outAngle=-20)
+cmds.keyTangent(curve, edit=True, index=(3, 3), lock=False)
+cmds.keyTangent(curve, edit=True, index=(3, 3), inAngle=60, outAngle=10)
+for weighted in ("weightedSpline", "weightedFixed"):
+    curve = keyed(weighted)
+    cmds.keyTangent(curve, edit=True, weightedTangents=True)
+    if weighted == "weightedFixed":
+        cmds.keyTangent(curve, edit=True, weightLock=False)
+        cmds.keyTangent(
+            curve,
+            edit=True,
+            index=(1, 1),
+            inAngle=20,
+            inWeight=2,
+            outAngle=-10,
+            outWeight=5,
+        )
+        cmds.keyTangent(curve, edit=True, index=(4, 4), outWeight=0.5)
+# setInfinity edits plugs, not curves
+for infinity in ("constant", "linear", "cycle", "cycleRelative", "oscillate"):
+    curve = keyed(infinity + "Infinity", keys=KEYS[:4])
+    plug = infinity + "Infinity.translateX"
+    cmds.setInfinity(plug, preInfinite=infinity, postInfinite=infinity)
+curve = keyed("linearEnds", keys=KEYS[:4])
+cmds.keyTangent(curve, edit=True, inTangentType="linear", outTangentType="linear")
+cmds.setInfinity("linearEnds.translateX", preInfinite="linear", postInfinite="linear")
+keyed(
+    "turned", attribute="rotateY", keys=[(1, 0.0), (6, 90.0), (12, 45.0), (18, 400.0)]
+)
+keyed("scaled", attribute="scaleZ", keys=[(1, 1.0), (10, 3.0), (16, 0.5)])
+curve = keyed("broken", keys=KEYS[:5])
+cmds.keyframe(curve, edit=True, index=(2, 2), breakdown=True)
+keyed("single", keys=[(7, 3.0)])
+driver = cmds.createNode("transform", name="driver")
+cmds.setAttr(driver + ".translateY", 2.5)
+drivenNode = cmds.createNode("transform", name="driven")
+for value, result in ((0.0, 0.0), (1.0, 10.0), (4.0, -5.0)):
+    cmds.setDrivenKeyframe(
+        drivenNode + ".translateX",
+        currentDriver=driver + ".translateY",
+        driverValue=value,
+        value=result,
+    )
+cmds.currentTime(11)
+save("curves")
+
+# rig: a joint chain with an IK handle, constraints of each kind, limits, a
+# skinned mesh with painted weights, a blend shape and a camera with a film
+# back. Maya's own rig nodes, for the queries scripts make of rigs
+cmds.file(new=True, force=True)
+cmds.select(clear=True)
+hip = cmds.joint(name="hip", position=(0, 10, 0))
+knee = cmds.joint(name="knee", position=(0, 5, 1))
+ankle = cmds.joint(name="ankle", position=(0, 0, 0))
+cmds.joint(hip, edit=True, orientJoint="xyz", secondaryAxisOrient="yup", children=True)
+handle = cmds.ikHandle(
+    name="legIk", startJoint=hip, endEffector=ankle, solver="ikRPsolver"
+)
+cmds.select(clear=True)
+leader = cmds.createNode("transform", name="leader")
+cmds.setAttr(leader + ".translate", 1, 2, 3)
+other = cmds.createNode("transform", name="other")
+cmds.setAttr(other + ".translate", -2, 0, 1)
+follower = cmds.createNode("transform", name="follower")
+cmds.parentConstraint(leader, other, follower, maintainOffset=True, name="followParent")
+pointed = cmds.createNode("transform", name="pointed")
+cmds.pointConstraint(leader, pointed, name="pointAt")
+oriented = cmds.createNode("transform", name="oriented")
+cmds.orientConstraint(leader, other, oriented, name="orientTo")
+aimed = cmds.createNode("transform", name="aimed")
+cmds.aimConstraint(leader, aimed, name="aimAt", aimVector=(0, 1, 0))
+scaled = cmds.createNode("transform", name="scaled")
+cmds.scaleConstraint(other, scaled, name="scaleTo")
+limited = cmds.createNode("transform", name="limited")
+cmds.transformLimits(
+    limited,
+    translationX=(-1, 2),
+    enableTranslationX=(True, True),
+    rotationY=(-45, 30),
+    enableRotationY=(False, True),
+)
+cmds.select(clear=True)
+body = cmds.polyCylinder(
+    name="body", height=10, subdivisionsHeight=4, constructionHistory=False
+)[0]
+cmds.setAttr(body + ".translateY", 5)
+cmds.skinCluster(
+    hip, knee, ankle, body, name="bodySkin", toSelectedBones=True, maximumInfluences=2
+)
+cmds.skinPercent(
+    "bodySkin", body + ".vtx[0]", transformValue=[(hip, 0.25), (knee, 0.75)]
+)
+blob = cmds.polySphere(name="blob", constructionHistory=False)[0]
+bump = cmds.polySphere(name="bump", constructionHistory=False)[0]
+cmds.move(0, 1, 0, bump + ".vtx[0:10]", relative=True)
+cmds.blendShape(bump, blob, name="blobShapes")
+cmds.setAttr("blobShapes.w[0]", 0.4)
+camera = cmds.camera(
+    name="shotCam",
+    focalLength=50,
+    horizontalFilmAperture=1.417,
+    verticalFilmAperture=0.945,
+)
+cmds.setAttr(camera[1] + ".lensSqueezeRatio", 1.2)
+cmds.select(clear=True)
+save("rig")
+
+
+# layers: a keyed cube in a base layer and two animation layers, one under
+# the other, weighted, muted and locked, for the queries of layers
+cmds.file(new=True, force=True)
+box = cmds.polyCube(name="box", constructionHistory=False)[0]
+cmds.setKeyframe(box + ".tx", time=1, value=0)
+cmds.setKeyframe(box + ".tx", time=10, value=5)
+upper = cmds.animLayer("layerA")
+cmds.animLayer(upper, edit=True, attribute=[box + ".tx", box + ".ty"])
+cmds.setKeyframe(box + ".tx", time=1, value=1, animLayer=upper)
+cmds.setKeyframe(box + ".ty", time=1, value=2, animLayer=upper)
+lower = cmds.animLayer("layerB", parent=upper)
+cmds.animLayer(lower, edit=True, attribute=[box + ".tz"])
+cmds.setKeyframe(box + ".tz", time=5, value=3, animLayer=lower)
+cmds.animLayer(upper, edit=True, weight=0.5)
+cmds.animLayer(lower, edit=True, mute=True, lock=True)
+save("layers")
+
+# constraints: orient and parent constraints on nodes turned wide, in every
+# rotate order, with offsets, two targets, targets under turned parents,
+# sheared parents on either side and an offset parent matrix. The rotations
+# Maya gives and the last rotation each constraint stores
+cmds.file(new=True, force=True)
+fixed = random.Random(23)
+
+
+def spread(wide):
+    return [fixed.uniform(-wide, wide) for _ in range(3)]
+
+
+def turned(name, wide, parent=None, order=0, sheared=False):
+    if parent:
+        node = cmds.createNode("transform", name=name, parent=parent)
+    else:
+        node = cmds.createNode("transform", name=name)
+    cmds.setAttr(node + ".rotateOrder", order)
+    cmds.setAttr(node + ".rotate", *spread(wide))
+    cmds.setAttr(node + ".translate", *spread(5))
+    if sheared:
+        cmds.setAttr(node + ".scale", *[fixed.uniform(0.5, 2) for _ in range(3)])
+        cmds.setAttr(node + ".shear", *spread(0.4))
+    return node
+
+
+for index in range(48):
+    kind = (cmds.parentConstraint, cmds.orientConstraint)[index % 2]
+    order = int(fixed.random() * 6)
+    above = turned("above%d" % index, 170, sheared=index % 6 == 4)
+    driven = turned("driven%d" % index, 60, above, order)
+    if index % 12 == 10:
+        frame = turned("frame%d" % index, 90)
+        matrix = cmds.xform(frame, query=True, matrix=True)
+        cmds.setAttr(driven + ".offsetParentMatrix", matrix, type="matrix")
+        cmds.delete(frame)
+    holder = None
+    if index % 4 == 3:
+        holder = turned("holder%d" % index, 170, sheared=index % 8 == 3)
+    wide = 300 if index % 16 < 8 else 100
+    order = int(fixed.random() * 6)
+    targets = [turned("target%d_0" % index, wide, holder, order)]
+    if index % 8 >= 6:
+        # A second target turned near the first, as rigs blend them
+        near = turned("target%d_1" % index, 0, holder, order)
+        first = cmds.getAttr(targets[0] + ".rotate")[0]
+        cmds.setAttr(near + ".rotate", *[a + b for a, b in zip(first, spread(40))])
+        targets.append(near)
+    made = kind(*(targets + [driven]), maintainOffset=index % 4 >= 2)[0]
+    if len(targets) == 2:
+        aliases = kind(made, query=True, weightAliasList=True)
+        cmds.setAttr(made + "." + aliases[1], round(fixed.uniform(0.2, 2.0), 2))
+    # Maya stores the rotation it gave last once it has given one
+    cmds.getAttr(driven + ".rotate")
+save("constraints")
 
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match

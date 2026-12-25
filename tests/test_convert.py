@@ -14,7 +14,7 @@ from py_maya_scene.binary import Chunk, GroupChunk, read_mb, walk
 from py_maya_scene.binary import geometry as geo
 from py_maya_scene.binary import scene_chunks as sc
 from py_maya_scene.binary.plugin_data import StrandChannel, StrandData
-from py_maya_scene.convert.common import AT_CODES, DT_TAGS, MESH_ATTRIBUTES, is_mesh
+from py_maya_scene.convert.common import is_mesh
 from py_maya_scene.data.attribute_specs import ATTRIBUTE_SPECS
 from py_maya_scene.data.node_types import (
     ATTRIBUTE_NAMES,
@@ -25,6 +25,7 @@ from py_maya_scene.data.node_types import (
 from py_maya_scene.mel import check_words
 from py_maya_scene.models import Scene
 from py_maya_scene.resolvers import schema
+from py_maya_scene.storage.ma import AT_CODES, DT_TAGS, MESH_ATTRIBUTES
 from py_maya_scene.storage.mb import MbScene
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
@@ -552,6 +553,15 @@ ADDED_TYPES = [
             "745f6d617472697841727261790000000000"
         ),
     ),
+    # An enum under a compound, its parent comes before its enum names
+    (
+        'addAttr -ci true -sn "picksA" -ln "picksA" -min 0 -max 1 -en "x:y" -at "enum" -p "picks"',
+        (
+            "61454e4d00f8026e00000001000000007069636b7341007069636b7341007069"
+            "636b7300783a79000000000000000000000000003ff000000000000044424c45"
+            "0000000000000000"
+        ),
+    ),
 ]
 
 
@@ -606,8 +616,9 @@ def test_added_attribute_kinds_match_in_both_formats(tmp_path: Path) -> None:
     for added in binary.node("holder")._record.added_attributes():
         binary_kinds[added.long_name] = added.kind
     assert binary_kinds == kinds
-    assert kinds["dt_float3"] == kinds["dt_floatArray"] == "data"
+    assert kinds["dt_float3"] == kinds["dt_matrixArray"] == "data"
     assert kinds["dt_doubleArray"] == "doubleArray"
+    assert kinds["dt_floatArray"] == "floatArray"
     assert kinds["at_reflectance"] == "float3"
 
 

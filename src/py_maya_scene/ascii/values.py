@@ -6,11 +6,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Sequence
 
+from ..attribute_paths import index_text
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.plugin_data import STRAND_WIDTHS, StrandChannel, StrandData
 from ..mel import bare_word, float_literal, number, number_literal, quote
 from ..units import scene_value
+
+# The numbers Maya writes in one statement of a long list
+NUMBERS_PER_STATEMENT = 500
 
 if TYPE_CHECKING:
     from .document import Document
@@ -22,15 +26,6 @@ _MESH_BLOCKS = {
     '"creaseEdges"': ('"e"', 2),
     '"creaseVerts"': ('"v"', 3),
     '"holeFaces"': ('"f"', 1),
-}
-# Numbers per element of the array types
-ARRAY_SIZES = {
-    "doubleArray": 1,
-    "floatArray": 1,
-    "Int32Array": 1,
-    "pointArray": 4,
-    "vectorArray": 3,
-    "matrixArray": 16,
 }
 
 
@@ -118,6 +113,21 @@ def strings_words(strings: list[str], braces: bool = False) -> str:
     if braces:
         return "{" + ",".join(quote(t) for t in strings) + "}"
     return " ".join([str(len(strings))] + [quote(t) for t in strings])
+
+
+def array_words(value_type: str, data: Sequence[float | tuple[float, ...]]) -> str:
+    """The words of an array of numbers, vectors, points or matrices, its
+    count first."""
+    numbers: list[float] = []
+    for item in data:
+        numbers += list(item) if isinstance(item, tuple) else [item]
+    if value_type == "Int32Array":
+        texts = [str(int(n)) for n in numbers]
+    elif value_type == "floatArray":
+        texts = [float_literal(n) for n in numbers]
+    else:
+        texts = [number_literal(n) for n in numbers]
+    return " ".join([str(len(data))] + texts)
 
 
 # Matrices
@@ -229,9 +239,10 @@ def read_edits(
     """Reference edits, and the position of each string with whether it is quoted.
 
     `.ma` writes the groups of both sections in one list, without counts. The
-    first section ends with the owner's own group (seen in every fixture and
-    in production files). Maya 2018 to 2022 write the node of an addAttr edit
-    as a bare word (`1 |grp|ns:node "note" ...`).
+    first section names each reference node once, so the second starts with
+    the first node named again. With no node named twice the first section
+    ends with the owner's own group. Maya 2018 to 2022 write the node of an
+    addAttr edit as a bare word (`1 |grp|ns:node "note" ...`).
     """
     words = Words(texts, "reference edits")
     slots: list[tuple[int, bool]] = []
@@ -261,6 +272,12 @@ def read_edits(
             edits.append(sc.ReferenceEdit(kind, side, strings))
         groups.append((node, edits))
     split = next((i + 1 for i, (node, _) in enumerate(groups) if node == owner), 0)
+    seen = set()
+    for position, (node, _) in enumerate(groups):
+        if node in seen:
+            split = position
+            break
+        seen.add(node)
     return sc.ReferenceEdits(owner, [groups[:split], groups[split:]]), slots
 
 
@@ -946,3 +963,73 @@ def _old_mesh_words(mesh: geo.Mesh, linear: float, where: str) -> str:
             "\t\t" + "\t".join(['"lt"', str(len(loop))] + [str(i) for i in face_ids])
         )
     return " \n" + "\n".join(lines) + "\t"
+
+
+def mesh_statements(
+    words: list[str],
+    mesh: geo.Mesh,
+    linear: float,
+    uv_indices: list[int | None],
+    colour_indices: list[int | None],
+) -> list[str]:
+    """The `vt`, `ed`, `n`, `fc`, `cd`, `cvd`, `pd` and `hfd` statements of a
+    mesh shape's own mesh, in the order Maya writes them, each starting with
+    `words`. Points in centimetres, written in `linear` units."""
+    statements: list[str] = []
+
+    def ranged(
+        attribute: str,
+        items: list[list[str]],
+        per: int,
+        extra: str = "",
+        capacity: int | None = None,
+    ) -> None:
+        head = f"-s {len(items)} "
+        if capacity is not None:
+            head += f"-ch {capacity} "
+        for start in range(0, len(items), per):
+            part = items[start : start + per]
+            target = quote(f".{attribute}{index_text(start, start + len(part) - 1)}")
+            texts: list[str] = []
+            for item in part:
+                texts += item
+            size = head if start == 0 else ""
+            statements.append(
+                " ".join(words) + f" {size}{target}{extra} " + " ".join(texts)
+            )
+
+    points = [
+        [float_literal(v / linear) for v in mesh.points[i : i + 3]]
+        for i in range(0, len(mesh.points), 3)
+    ]
+    ranged("vt", points, NUMBERS_PER_STATEMENT // 3)
+    edges = []
+    for i in range(0, len(mesh.edges), 2):
+        first, second = mesh.edges[i], mesh.edges[i + 1]
+        hard = bool(first & geo.HARD)
+        edges.append([str(first & ~geo.HARD), str(second), "0" if hard else "1"])
+    ranged("ed", edges, NUMBERS_PER_STATEMENT // 3)
+    if mesh.normals:
+        normals = [
+            [float_literal(v) for v in mesh.normals[i : i + 3]]
+            for i in range(0, len(mesh.normals), 3)
+        ]
+        ranged("n", normals, NUMBERS_PER_STATEMENT // 3, ' -type "float3"')
+    faces = poly_faces_words(mesh, uv_indices, colour_indices)
+    ranged("fc", faces, NUMBERS_PER_STATEMENT, ' -type "polyFaces"', len(mesh.faces))
+
+    def component_data(
+        attribute: str, label: str, block: geo.ComponentData | None
+    ) -> str:
+        target = quote(f".{attribute}")
+        value = component_data_words(label, block)
+        return " ".join(words + [target, '-type "dataPolyComponent"', value])
+
+    statements.append(component_data("cd", "Edge", mesh.edge_creases))
+    statements.append(component_data("cvd", "Vertex", mesh.vertex_creases))
+    pins: list[geo.ComponentData | None] = list(mesh.pins)
+    for index in range(max(len(uv_indices), 1)):
+        block = pins[index] if index < len(pins) else None
+        statements.append(component_data(f"pd[{index}]", "UV", block))
+    statements.append(component_data("hfd", "Face", mesh.invisible_faces))
+    return statements

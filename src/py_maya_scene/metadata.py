@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import re
 import zlib
+from typing import TYPE_CHECKING
 
 from .mel import quote, unquote
+
+if TYPE_CHECKING:
+    from typing import Collection
 
 # Maya computes `upathcrc` on the path in the system code page, also in `.mb`
 # files whose text is UTF-8 (measured on Maya 2018 to 2024, code page 1252)
@@ -102,3 +106,23 @@ class ContentTable:
     @property
     def text(self) -> str:
         return "\n".join(self._lines)
+
+    def remove(self, rows: Collection[ContentRow]) -> None:
+        """Drop rows, each with the line of its number, and number the rows
+        left again."""
+        dropped = {id(row) for row in rows}
+        lines = set()
+        for row in self.rows:
+            if id(row) in dropped:
+                lines.update((row._line - 1, row._line))
+        self.rows = [row for row in self.rows if id(row) not in dropped]
+        kept = []
+        places = {}
+        for index, line in enumerate(self._lines):
+            if index not in lines:
+                places[index] = len(kept)
+                kept.append(line)
+        for number, row in enumerate(self.rows):
+            row._line = places[row._line]
+            kept[row._line - 1] = str(number)
+        self._lines = kept

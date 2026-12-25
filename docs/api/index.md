@@ -29,6 +29,10 @@ Links to other scene files:
 - [Reference](reference.md) - A reference, at any depth
 - [Reference Edits](other/reference_edits.md) - The edits a file makes to referenced nodes
 
+### [Commands](commands.md)
+
+`Scene.cmds`, the query and edit commands of `maya.cmds` on the file, with Maya's names, flags, return values and errors.
+
 ### Other
 
 Values returned by the scene:

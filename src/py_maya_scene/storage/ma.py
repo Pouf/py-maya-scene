@@ -6,28 +6,49 @@ single tokens, so the rest of a statement keeps Maya's own layout.
 
 from __future__ import annotations
 
-from typing import Callable, List, Sequence, cast
+import re
+from collections import Counter
+from typing import Any, Callable, Collection, List, Sequence, cast
 
 from ..ascii import Document, Token
 from ..ascii.values import (
-    ARRAY_SIZES,
+    array_words,
+    curve_words,
+    edits_words,
+    lattice_words,
+    matrix_words,
+    mesh_statements,
+    poly_faces_words,
     read_array,
+    read_component_data,
+    read_curve,
     read_edits,
+    read_lattice,
     read_matrix,
+    read_poly_faces,
+    read_sparse,
     read_strings,
+    read_surface,
+    sparse_words,
+    strings_words,
+    surface_words,
 )
-from ..attribute_paths import check_path
+from ..attribute_paths import check_path, root_name, split_range
+from ..binary import geometry as geo
+from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import (
     ADDED_TYPES,
     COMPOUND_TAGS,
     DATA_KINDS,
     AddedAttribute,
+    Attr,
     DataValue,
     ReferenceEdits,
+    float32_or_infinity,
     group_numbers,
 )
 from ..data.node_types import DEFAULT_NODES, PARENT_TYPES
-from ..mel import bare_word, number, number_literal, quote
+from ..mel import bare_word, number, number_literal, quote, raw_literal
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.schema import TYPE_IDS
 from ..units import Units, short_unit_name
@@ -35,6 +56,7 @@ from .base import (
     AttributeRecord,
     AttributeValue,
     ConnectionRecord,
+    Geometry,
     InstanceRecord,
     NodeRecord,
     Numbers,
@@ -45,6 +67,7 @@ from .base import (
     Replacer,
     SceneStorage,
     file_type_for,
+    remove_items,
 )
 
 # Statements that belong to the node created or selected just before them
@@ -52,8 +75,6 @@ _NODE_STATEMENTS = ("setAttr", "addAttr", "rename", "lockNode")
 _VALUE_TYPES = {"string": "STR", "stringArray": "STR#", "dataReferenceEdits": "REFE"}
 # `setAttr -type` of values made of numbers alone, None for no type
 _NUMBER_TYPES = (None, *COMPOUND_TAGS)
-# Array types read as values. `.mb` does not decode `FLT#` yet, so neither does `.ma`
-_ARRAY_SIZES = {k: v for k, v in ARRAY_SIZES.items() if k != "floatArray"}
 
 
 # Long spellings of the flags read here, for the commands that read them,
@@ -162,6 +183,12 @@ def _has_flag(document: Document, index: int, flag: str) -> bool:
 def _literal(document: Document, text: str, quoted: bool = True) -> str:
     """Token text for `text`: a string literal (or a bare word), in the file's code page."""
     return document.encode(quote(text) if quoted else bare_word(text))
+
+
+def _raw(document: Document, token: str) -> str:
+    """The text of a token with its escapes kept, as Maya keeps the keys
+    and values of `fileInfo`."""
+    return document.decode(token[1:-1] if token.startswith('"') else token)
 
 
 def _short_flag(text: str, flags: dict[str, str]) -> str | None:
@@ -294,6 +321,14 @@ class AddAttr:
             self.values.setdefault(flag, []).append(document.read(following))
             position += 2
 
+    @classmethod
+    def of(cls, values: dict[str, list[str]]) -> AddAttr:
+        """The flags of a statement to come, by short spelling."""
+        arguments = cls.__new__(cls)
+        arguments.values = values
+        arguments.unknown = []
+        return arguments
+
     def text(self, flag: str) -> str | None:
         found = self.values.get(flag)
         return found[-1] if found else None
@@ -316,6 +351,189 @@ def _record_type(value_type: str | None) -> str:
     return _VALUE_TYPES.get(value_type, value_type)
 
 
+# `ATTR` type code > `addAttr -at` name, and the reverse
+AT_NAMES = {code: types[0] for code, types in sc.ADDED_TYPES.items()}
+AT_CODES = {name: code for code, name in AT_NAMES.items()}
+# Value tag > `addAttr -dt` and `setAttr -type` name, and the reverse
+DT_NAMES = sc.DATA_TYPES
+DT_TAGS = sc.DATA_TAGS
+# Codes with a default value, and the type blocks of every code, as Maya writes them
+_NUMBER_CODES = frozenset(
+    (b"aBOL", b"aBYT", b"aCHR", b"aSI1", b"aLI1", b"aFLT", b"aDBL", b"aAGL")
+    + (b"aLNR", b"aAGF", b"aLNF", b"aTIM", b"aENM")
+)
+_COMPATIBLE = {
+    b"aDB2": b"DBL2FLT2LNG2SRT2",
+    b"aFL2": b"FLT2DBL2LNG2SRT2",
+    b"aLI2": b"LNG2FLT2DBL2SRT2",
+    b"aSI2": b"SRT2FLT2DBL2LNG2",
+    b"aDB3": b"DBL3FLT3SRT3LNG3",
+    b"aFL3": b"FLT3DBL3SRT3LNG3",
+    b"aSI3": b"SRT3FLT3DBL3LNG3",
+    b"aLI3": b"LNG3SRT3FLT3DBL3",
+    b"aRTC": b"RRGBFLT3DBL3SRT3LNG3",
+    b"aSPM": b"SRGBFLT3DBL3SRT3LNG3",
+    b"aDB4": b"DBL4",
+    b"aCPD": b"CMPD",
+}
+_ONE_BLOCK = {
+    b"aMSG": b"aMSG",
+    b"aMTX": b"MATR",
+    b"aFMX": b"MATR",
+    b"aTIM": b"aTIM\0\0\0\0",
+}
+
+
+def _blocks(code: bytes) -> bytes:
+    if code in _COMPATIBLE:
+        tags = _COMPATIBLE[code]
+        return sc.encode_u32(len(tags) // 4) + tags
+    return _ONE_BLOCK.get(code, b"\0\0\0\0")
+
+
+def addattr_words(attr: Attr) -> list[str]:
+    """The `addAttr` arguments of an `ATTR`, in Maya's order."""
+    words = []
+    if attr.has(sc.USED_AS_PROXY):
+        words.append("-uap")
+    for flag, text in (
+        (sc.READABLE, "-r false"),
+        (sc.WRITABLE, "-w false"),
+        (sc.STORABLE, "-s false"),
+    ):
+        if not attr.has(flag):
+            words.append(text)
+    if attr.disconnect_behaviour != 2:
+        words.append(f"-dcb {attr.disconnect_behaviour}")
+    for flag, text in (
+        (sc.INTERNAL_SET, "-is true"),
+        (sc.CACHED_INTERNALLY, "-ci true"),
+        (sc.USED_AS_FILENAME, "-uaf"),
+        (sc.HIDDEN, "-h true"),
+        (sc.KEYABLE, "-k true"),
+        (sc.USED_AS_COLOR, "-uac"),
+        (sc.MULTI, "-m"),
+        (sc.INDEX_MATTERS_OFF, "-im false"),
+    ):
+        if attr.has(flag):
+            words.append(text)
+    words += [f"-sn {quote(attr.short_name)}", f"-ln {quote(attr.long_name)}"]
+    if attr.nice_name is not None:
+        words.append(f"-nn {quote(attr.nice_name)}")
+    words += [f"-ct {quote(c)}" for c in attr.categories]
+    if attr.default and attr.code != b"aTIM":
+        words.append(f"-dv {number_literal(attr.default)}")
+    for value, limit in (
+        (attr.minimum, "-min"),
+        (attr.maximum, "-max"),
+        (attr.soft_minimum, "-smn"),
+        (attr.soft_maximum, "-smx"),
+    ):
+        if value is not None:
+            words.append(f"{limit} {number_literal(value)}")
+    if attr.enum_names is not None:
+        words.append(f"-en {quote(attr.enum_names)}")
+    if attr.code == b"aTYP":
+        if attr.blocks not in DT_NAMES:
+            raise ValueError(f"unknown added data type {attr.blocks!r}")
+        words.append(f"-dt {quote(DT_NAMES[attr.blocks])}")
+    else:
+        if attr.code not in AT_NAMES:
+            raise ValueError(f"unknown added attribute type {attr.code!r}")
+        words.append(f"-at {quote(AT_NAMES[attr.code])}")
+    if attr.parent is not None:
+        words.append(f"-p {quote(attr.parent)}")
+    if attr.code in _COMPATIBLE:
+        words.append(f"-nc {attr.children}")
+    return words
+
+
+def attr_from_addattr(arguments: AddAttr) -> Attr:
+    """The `ATTR` Maya stores for an `addAttr` statement."""
+    if arguments.unknown:
+        raise NotImplementedError(f"addAttr {arguments.unknown[0]}")
+    data_type = arguments.text("-dt")
+    attribute_type = arguments.text("-at")
+    if data_type is not None:
+        code = b"aTYP"
+        if data_type not in DT_TAGS:
+            raise ValueError(f"unknown added data type {data_type!r}")
+        blocks = DT_TAGS[data_type]
+        children = 1
+    else:
+        attribute_type = attribute_type or "double"
+        if attribute_type not in AT_CODES:
+            raise ValueError(f"unknown added attribute type {attribute_type!r}")
+        code = AT_CODES[attribute_type]
+        blocks = _blocks(code)
+        if code == b"aCPD":
+            children = int(arguments.text("-nc") or 0)
+        elif code in (b"aRTC", b"aSPM"):
+            children = 3
+        elif code in _COMPATIBLE:
+            children = int(attribute_type[-1])
+        else:
+            children = 2 if code == b"aTIM" else 1
+    flags = bytearray(4)
+
+    def put(flag: tuple[int, int], state: bool) -> None:
+        if state:
+            flags[flag[0]] |= flag[1]
+
+    dcb = int(arguments.text("-dcb") or 2)
+    if dcb not in sc.DISCONNECT_BITS:
+        raise ValueError(f"unknown addAttr disconnect behaviour {dcb}")
+    flags[1] |= sc.DISCONNECT_BITS[dcb]
+    put(sc.USED_AS_PROXY, arguments.state("-uap", False))
+    put(sc.USED_AS_FILENAME, arguments.state("-uaf", False))
+    put(sc.CATEGORIES, "-ct" in arguments.values)
+    put(sc.READABLE, arguments.state("-r", True))
+    put(sc.WRITABLE, arguments.state("-w", True))
+    put(sc.STORABLE, arguments.state("-s", True))
+    put(sc.INDEX_MATTERS_OFF, not arguments.state("-im", True))
+    put(sc.ENUM_NAMES, arguments.text("-en") is not None)
+    put(sc.USED_AS_COLOR, arguments.state("-uac", False))
+    put(sc.SOFT_MINIMUM, arguments.text("-smn") is not None)
+    put(sc.SOFT_MAXIMUM, arguments.text("-smx") is not None)
+    put(sc.HIDDEN, arguments.state("-h", False))
+    put(sc.KEYABLE, arguments.state("-k", False))
+    put(sc.NICE_NAME, arguments.text("-nn") is not None)
+    put(sc.MULTI, arguments.state("-m", False))
+    put(sc.MINIMUM, arguments.text("-min") is not None)
+    put(sc.MAXIMUM, arguments.text("-max") is not None)
+    put(sc.DEFAULT, code in _NUMBER_CODES)
+    put(sc.COMPOUND, code in _COMPATIBLE)
+    put(sc.PARENT, arguments.text("-p") is not None)
+    put(sc.CACHED_INTERNALLY, arguments.state("-ci", False))
+    put(sc.INTERNAL_SET, arguments.state("-is", False))
+    long_name = arguments.text("-ln") or arguments.text("-sn")
+    short_name = arguments.text("-sn") or long_name
+    if long_name is None or short_name is None:
+        raise ValueError("addAttr with no attribute name")
+    default = None
+    if code in _NUMBER_CODES:
+        # Maya drops the default of a time attribute
+        default = 0.0 if code == b"aTIM" else (arguments.number("-dv") or 0.0)
+    return Attr(
+        code,
+        bytes(flags),
+        children,
+        blocks,
+        long_name,
+        short_name,
+        arguments.text("-nn"),
+        arguments.text("-en") if code == b"aENM" else None,
+        arguments.text("-p"),
+        0,
+        arguments.number("-min"),
+        arguments.number("-max"),
+        arguments.number("-smn"),
+        arguments.number("-smx"),
+        tuple(arguments.values.get("-ct", ())),
+        default,
+    )
+
+
 class MaAttribute(AttributeRecord):
     """A `setAttr` statement."""
 
@@ -333,6 +551,18 @@ class MaAttribute(AttributeRecord):
     @property
     def type(self) -> str:
         return _record_type(self._parts().value_type())
+
+    def size(self) -> int | None:
+        parts = self._parts()
+        position = parts.flags.get("-s")
+        if position is None or not parts.flags_only:
+            return None
+        return int(number(parts.tokens[position].text))
+
+    def sparse(self) -> list[list[tuple[int, float]]]:
+        parts = self._parts()
+        _, positions = parts.value()
+        return read_sparse([parts.tokens[p].text for p in positions])
 
     def get_value(self) -> AttributeValue:
         parts = self._parts()
@@ -378,7 +608,16 @@ class MaAttribute(AttributeRecord):
             current, slots = read_edits(self._document, edit_texts)
             before, after = current.strings(), value.strings()
             if len(before) != len(after):
-                raise NotImplementedError("adding or removing reference edits in .ma")
+                # Edits came or went, the whole value is written again, with
+                # bare words where the file has some, as Maya wrote them
+                # before 2024
+                bare = any(not quoted for _, quoted in slots)
+                words = edits_words(value, "2022" if bare else "2024")
+                text = self._document.statement(self._index)
+                first, last = tokens[positions[0]], tokens[positions[-1]]
+                rewritten = text[: first.start] + words + text[last.end :]
+                self._document.replace(self._index, rewritten)
+                return
             self._document.replace_tokens(
                 self._index,
                 {
@@ -456,29 +695,58 @@ class MaAttribute(AttributeRecord):
         texts = [tokens[p].text for p in positions]
         if value_type == "matrix":
             return read_matrix(texts)
-        if value_type not in _ARRAY_SIZES:
+        if value_type not in sc.ARRAY_SIZES:
             return None
-        size = _ARRAY_SIZES[value_type]
+        size = sc.ARRAY_SIZES[value_type]
         values = read_array(texts, size)
+        if value_type == "floatArray":
+            values = [float32_or_infinity(value) for value in values]
         return values if size == 1 else group_numbers(values, size)
+
+    def components(self) -> list[str] | None:
+        parts = self._parts()
+        value_type, positions = parts.value()
+        if value_type != "componentList":
+            return None
+        texts = [parts.tokens[p].text for p in positions]
+        return read_strings(self._document, texts)
 
     def mentions(self, text: str) -> bool:
         return self._document.contains(self._index, self._document.encode(text))
+
+
+def _read_lattice(texts: list[str], linear: float) -> geo.Lattice:
+    # Lattice points are in the lattice's own normalised space, with no unit
+    return read_lattice(texts)
+
+
+# The `cc` values of shapes, by `setAttr -type`
+_GEOMETRY_READERS = {
+    "nurbsCurve": read_curve,
+    "nurbsSurface": read_surface,
+    "lattice": _read_lattice,
+}
 
 
 class MaNode(NodeRecord):
     """A `createNode` (or `select -ne`) statement and the statements after it."""
 
     def __init__(
-        self, document: Document, index: int, end: int, storage: MaScene
+        self, document: Document, index: int, body: Sequence[int], storage: MaScene
     ) -> None:
         self._document = document
         self._index = index
-        self._end = end
+        # The node's statements after the first, a list once the node was
+        # added or moved
+        self._body = body
         self._storage = storage
         self._tokens_cache: list[Token] | None = None
+        # addAttr statements added to the node, after its other ones
+        self._attributes: list[int] = []
         # setAttr statements added to the node, after its last one
         self._added: list[int] = []
+        # A lockNode statement added to the node, which stays its last one
+        self._lock: int | None = None
 
     def _tokens(self) -> list[Token]:
         if self._tokens_cache is None:
@@ -487,7 +755,9 @@ class MaNode(NodeRecord):
 
     def _statements(self) -> list[int]:
         """Indices of the node's own statements, added ones included."""
-        return list(range(self._index + 1, self._end)) + self._added
+        found = list(self._body) + self._attributes
+        found += self._added
+        return found if self._lock is None else found + [self._lock]
 
     def _flag(self, flag: str) -> str | None:
         return _flag_text(self._document, self._tokens(), flag)
@@ -506,6 +776,10 @@ class MaNode(NodeRecord):
         return self._document.command(self._index) == "select"
 
     @property
+    def shared(self) -> bool:
+        return not self.is_default and _has_flag(self._document, self._index, "-s")
+
+    @property
     def name(self) -> str:
         if self.is_default:
             # `select -ne :time1;`
@@ -520,9 +794,25 @@ class MaNode(NodeRecord):
     def parent_name(self) -> str | None:
         return None if self.is_default else self._flag("-p")
 
-    def set_parent_name(self, value: str) -> None:
-        self._replace_flag("-p", value)
-        self._storage._parents = None
+    def set_parent_name(self, value: str | None) -> None:
+        document = self._document
+        self._storage._count_parent(self.parent_name, -1)
+        self._storage._count_parent(value, 1)
+        position = _flag_value(self._tokens(), "-p")
+        if value is None:
+            if position is not None:
+                document.remove_tokens(self._index, position - 1, position)
+        elif position is None:
+            # After the name, where Maya writes it
+            named = _flag_value(self._tokens(), "-n")
+            if named is None:
+                raise ValueError("createNode with no name")
+            name = self._tokens()[named].text
+            parent = _literal(document, value)
+            document.replace_tokens(self._index, {named: f"{name} -p {parent}"})
+        else:
+            document.replace_tokens(self._index, {position: _literal(document, value)})
+        self._tokens_cache = None
 
     @property
     def type_name(self) -> str:
@@ -539,7 +829,7 @@ class MaNode(NodeRecord):
 
     @property
     def uuid(self) -> str | None:
-        for index in range(self._index + 1, self._end):
+        for index in self._body:
             if self._document.command(index) == "rename":
                 tokens = self._document.tokens(index)
                 position = _flag_value(tokens, "-uid")
@@ -561,17 +851,340 @@ class MaNode(NodeRecord):
         ):
             return "dagNode" in type_chain(node_type)
         # A plugin type unknown to the schema tables: DAG if something is under it
-        return self.name in self._storage._parent_names()
+        return self._storage._parent_names()[self.name] > 0
 
     @property
     def is_transform(self) -> bool:
         return not self.is_default and "transform" in type_chain(self.type_name)
 
+    def _lock_statement(self) -> int | None:
+        """The last `lockNode` statement of the node."""
+        found = None
+        for index in self._statements():
+            if self._document.command(index) == "lockNode":
+                found = index
+        return found
+
+    @property
+    def locked(self) -> bool:
+        index = self._lock_statement()
+        if index is None:
+            return False
+        # `lockNode -l 1`, and `lockNode` alone locks too
+        return _flag_text(self._document, self._document.tokens(index), "-l") != "0"
+
+    def set_locked(self, value: bool) -> None:
+        if self.is_default:
+            raise NotImplementedError("Maya does not store the lock of a default node")
+        document = self._document
+        index = self._lock_statement()
+        if index is None:
+            if value:
+                text = document.newline + "lockNode -l 1 ;"
+                self._lock = document.insert_after(self._last(True), text)
+            return
+        position = _flag_value(document.tokens(index), "-l")
+        if position is None:
+            document.replace_tokens(
+                index, {0: "lockNode -l 1" if value else "lockNode -l 0"}
+            )
+        else:
+            document.replace_tokens(index, {position: "1" if value else "0"})
+
+    def add_attribute(self, attr: Attr) -> None:
+        document = self._document
+        text = " ".join(addattr_words(attr))
+        self._storage.check_text(text, False)
+        after = self._attributes[-1] if self._attributes else self._named()
+        statement = f"{document.newline}\taddAttr {document.encode(text)};"
+        self._attributes.append(document.insert_after(after, statement))
+
+    def _addattr(self, long_name: str) -> tuple[int, AddAttr] | None:
+        """The `addAttr` statement of an attribute the file adds, with its flags."""
+        document = self._document
+        for index in self._statements():
+            if document.command(index) != "addAttr":
+                continue
+            arguments = AddAttr(document, document.tokens(index))
+            if (arguments.text("-ln") or arguments.text("-sn")) == long_name:
+                return index, arguments
+        return None
+
+    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+        document = self._document
+        if value_type == "matrix":
+            words = matrix_words(value)
+        elif value_type in sc.ARRAY_SIZES:
+            words = array_words(value_type, value)
+        elif value_type == "componentList":
+            words = strings_words(value)
+        else:
+            raise NotImplementedError(f"storing {value_type} values")
+        target = _literal(document, "." + name)
+        text = document.newline + f'\tsetAttr {target} -type "{value_type}" {words};'
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def _alias_statement(self) -> int | None:
+        document = self._document
+        for index in self._statements():
+            if document.command(index) == "setAttr" and document.contains(
+                index, '-type "attributeAlias"'
+            ):
+                return index
+        return None
+
+    def aliases(self) -> list[str]:
+        index = self._alias_statement()
+        if index is None:
+            return []
+        document = self._document
+        statement = SetAttrStatement(document, document.tokens(index))
+        return read_strings(document, [token.text for token in statement.values])
+
+    def set_aliases(self, pairs: list[str]) -> None:
+        document = self._document
+        # Maya 2022 writes aliases as `{"alias","attribute",...}`
+        words = strings_words(pairs, self._storage.version[:4] < "2025")
+        text = document.newline + f'\tsetAttr ".aal" -type "attributeAlias" {words};'
+        index = self._alias_statement()
+        if index is not None:
+            document.replace(index, text)
+            return
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def drop_mesh(self) -> None:
+        document = self._document
+        for index in list(self._statements()):
+            if document.command(index) != "setAttr":
+                continue
+            name = SetAttrStatement(document, document.tokens(index)).name
+            root = root_name(name)
+            data = ".uvsp" in name or ".clsp" in name
+            if root in MESH_ATTRIBUTES or root == "pt" or data:
+                self._drop(index)
+
+    def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
+        document = self._document
+        words = sparse_words(elements, number_literal)
+        text = document.newline + f"\tsetAttr {_literal(document, '.' + name)} {words};"
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def add_size(self, name: str, count: int) -> None:
+        document = self._document
+        text = document.newline + f'\tsetAttr -s {count} ".{name}";'
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def set_geometry(self, geometry: Geometry) -> None:
+        linear = self._storage.units.centimetres
+        if isinstance(geometry, geo.NurbsCurve):
+            words = '-type "nurbsCurve" ' + curve_words(geometry, linear)
+        elif isinstance(geometry, geo.NurbsSurface) and geometry.trim == b"N":
+            words = '-type "nurbsSurface" ' + surface_words(geometry, linear)
+        elif isinstance(geometry, geo.Lattice):
+            words = '-type "lattice" ' + lattice_words(geometry)
+        else:
+            raise NotImplementedError(f"storing {type(geometry).__name__} geometry")
+        document = self._document
+        text = document.newline + '\tsetAttr ".cc" ' + words + ";"
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            statement = SetAttrStatement(document, document.tokens(index))
+            if statement.name == "cc":
+                document.replace(index, text)
+                return
+        self._added.append(document.insert_after(self._last(False), text))
+
+    def set_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        document = self._document
+        found = []
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            statement = SetAttrStatement(document, document.tokens(index))
+            if statement.name.startswith("fc["):
+                found.append((first_index(statement), index, statement))
+        if not found:
+            raise NotImplementedError("a mesh with no stored faces")
+        found.sort()
+        faces = poly_faces_words(mesh, list(uv_indices), list(colour_indices))
+        texts = [word for face in faces for word in face]
+        words: list[str] = []
+        for _, _, statement in found:
+            words += [token.text for token in statement.values]
+        if words == texts:
+            self._sets_before_geometry()
+            return
+        # One statement of every face, which Maya reads as it reads its own
+        target = quote(f".fc[0:{len(faces) - 1}]")
+        head = f"\tsetAttr -s {len(faces)} -ch {len(mesh.faces)} {target}"
+        text = document.newline + head + ' -type "polyFaces" ' + " ".join(texts) + ";"
+        document.replace(found[0][1], text)
+        for _, index, _ in found[1:]:
+            document.remove(index)
+        self._sets_before_geometry()
+
+    def _sets_before_geometry(self) -> None:
+        """Move the colour set records that come after the mesh's geometry to
+        before it, since Maya gives faces the colours of the sets it read."""
+        document = self._document
+        previous = self._index
+        first = None
+        moving = []
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                if first is None:
+                    previous = index
+                continue
+            name = SetAttrStatement(document, document.tokens(index)).name
+            root = root_name(name)
+            if first is None and root in MESH_ATTRIBUTES:
+                first = index
+            elif first is None:
+                previous = index
+            elif root in ("clst", "ccls"):
+                moving.append(index)
+        moved = []
+        for index in moving:
+            text = document.statement(index)
+            self._drop(index)
+            previous = document.insert_after(previous, text)
+            moved.append(previous)
+        self._added[:0] = moved
+
+    def add_mesh(
+        self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
+    ) -> None:
+        document = self._document
+        linear = self._storage.units.centimetres
+        uvs: list[int | None] = list(uv_indices)
+        colours: list[int | None] = list(colour_indices)
+        for statement in mesh_statements(["setAttr"], mesh, linear, uvs, colours):
+            text = document.newline + "\t" + statement + ";"
+            self._added.append(document.insert_after(self._last(False), text))
+
+    def copy_record(self, record: AttributeRecord, name: str) -> None:
+        assert isinstance(record, MaAttribute)  # a record of this storage
+        document = self._document
+        added = document.insert_after(
+            self._last(False), document.statement(record._index)
+        )
+        parts = SetAttr(document, document.tokens(added))
+        replacements = {parts.name_position: _literal(document, "." + name)}
+        document.replace_tokens(added, replacements)
+        self._added.append(added)
+
+    def copy_records(self, source: NodeRecord) -> None:
+        assert isinstance(source, MaNode)  # a record of this storage
+        document = self._document
+        for index in source._statements():
+            if document.command(index) not in ("addAttr", "setAttr"):
+                continue
+            text = document.statement(index)
+            added = document.insert_after(self._last(False), text)
+            self._added.append(added)
+
+    def geometry(self) -> Geometry | None:
+        document = self._document
+        linear = self._storage.units.centimetres
+        mesh = MeshStatements()
+        found = False
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            statement = SetAttrStatement(document, document.tokens(index))
+            if statement.name == "cc" and statement.value_type in _GEOMETRY_READERS:
+                texts = [token.text for token in statement.values]
+                return _GEOMETRY_READERS[statement.value_type](texts, linear)
+            found = mesh.add(statement) or found
+        return mesh.mesh(document, linear) if found else None
+
+    def added_attr(self, long_name: str) -> Attr | None:
+        found = self._addattr(long_name)
+        return None if found is None else attr_from_addattr(found[1])
+
+    def rename_records(self, names: Collection[str], new: str) -> None:
+        document = self._document
+        for index in self._statements():
+            if document.command(index) != "setAttr":
+                continue
+            parts = SetAttr(document, document.tokens(index))
+            root = root_name(parts.name)
+            if root in names:
+                text = _literal(document, "." + new + parts.name[len(root) :])
+                document.replace_tokens(index, {parts.name_position: text})
+
+    def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
+        document = self._document
+        found = self._addattr(old_long or attr.long_name)
+        assert found is not None  # an attribute the file adds
+        index = found[0]
+        text = " ".join(addattr_words(attr))
+        self._storage.check_text(text, False)
+        old = document.statement(index)
+        lead = old[: old.index("addAttr")]
+        document.replace(index, f"{lead}addAttr {document.encode(text)};")
+
+    def remove_attributes(self, long_names: Collection[str]) -> None:
+        document = self._document
+        for index in self._statements():
+            if document.command(index) != "addAttr":
+                continue
+            arguments = AddAttr(document, document.tokens(index))
+            if (arguments.text("-ln") or arguments.text("-sn")) in long_names:
+                self._drop(index)
+
+    def remove_records(self, records: Collection[AttributeRecord]) -> None:
+        gone = set()
+        for record in records:
+            assert isinstance(record, MaAttribute)  # a record of this storage
+            self._document.remove(record._index)
+            gone.add(record._index)
+        for added in (self._attributes, self._added):
+            added[:] = [index for index in added if index not in gone]
+
+    def _drop(self, index: int) -> None:
+        self._document.remove(index)
+        for added in (self._attributes, self._added):
+            if index in added:
+                added.remove(index)
+
+    def _named(self) -> int:
+        """The last statement that names the node or one of its attributes.
+        Added `addAttr` statements go after it, before the `setAttr` ones."""
+        after = self._index
+        for index in self._body:
+            if self._document.command(index) in ("rename", "addAttr"):
+                after = index
+        return after
+
+    def _last(self, locks: bool) -> int:
+        """The statement the node's next one goes after. Records go before
+        a `lockNode`, which Maya reads last, since a locked node refuses
+        locks on its attributes."""
+        if self._added:
+            return self._added[-1]
+        index = self._index
+        for position in range(len(self._body) - 1, -1, -1):
+            index = self._body[position]
+            if locks or self._document.command(index) != "lockNode":
+                break
+            index = self._index
+        if self._attributes and index == self._named():
+            # Added attributes come right after it
+            return self._attributes[-1]
+        return index
+
     def attributes(self) -> list[AttributeRecord]:
+        document = self._document
+        # Aliases are names, as `ATAL` chunks in a `.mb`, no value
         return [
-            MaAttribute(self._document, index)
+            MaAttribute(document, index)
             for index in self._statements()
-            if self._document.command(index) == "setAttr"
+            if document.command(index) == "setAttr"
+            and not document.contains(index, '-type "attributeAlias"')
         ]
 
     def string_attributes(self) -> list[AttributeRecord]:
@@ -613,15 +1226,14 @@ class MaNode(NodeRecord):
                 number_kind = kinds[position % len(kinds)] if kinds else None
                 words.append(number_literal(item, boolean=number_kind == "bool"))
         text = document.newline + "\t" + " ".join(words) + ";"
-        after = self._added[-1] if self._added else self._end - 1
-        index = document.insert_after(after, text)
+        index = document.insert_after(self._last(False), text)
         self._added.append(index)
         return MaAttribute(document, index)
 
     def added_attributes(self) -> list[AddedAttribute]:
         document = self._document
         found = []
-        for index in range(self._index + 1, self._end):
+        for index in self._statements():
             if document.command(index) != "addAttr":
                 continue
             arguments = AddAttr(document, document.tokens(index))
@@ -638,6 +1250,7 @@ class MaNode(NodeRecord):
             else:
                 attribute_type = arguments.text("-at") or "double"
                 kind = _ADDED_KINDS.get(attribute_type, "other")
+            behaviour = arguments.number("-dcb")
             # Maya writes both names, a script may write one for both
             found.append(
                 AddedAttribute(
@@ -650,6 +1263,21 @@ class MaNode(NodeRecord):
                     arguments.state("-k", False),
                     arguments.state("-s", True),
                     arguments.number("-dv"),
+                    arguments.state("-h", False),
+                    arguments.state("-r", True),
+                    arguments.state("-w", True),
+                    arguments.state("-uac", False),
+                    arguments.text("-en"),
+                    arguments.number("-min"),
+                    arguments.number("-max"),
+                    arguments.number("-smn"),
+                    arguments.number("-smx"),
+                    data_type,
+                    arguments.state("-im", True),
+                    2 if behaviour is None else int(behaviour),
+                    arguments.text("-nn"),
+                    tuple(arguments.values.get("-ct", ())),
+                    arguments.state("-uap", False),
                 )
             )
         return found
@@ -690,6 +1318,10 @@ class MaReference(ReferenceRecord):
     @property
     def namespace(self) -> str:
         return self._value("-ns") or self._value("-rpr") or ""
+
+    @property
+    def prefixed(self) -> bool:
+        return self._value("-ns") is None and self._value("-rpr") is not None
 
     @property
     def node(self) -> str:
@@ -846,21 +1478,28 @@ class MaScene(SceneStorage):
         self._nodes: list[NodeRecord] = []
         self._references: list[ReferenceRecord] = []
         self._top_references: list[int] = []
+        # The `connectAttr` statements as parsed, for the records
         self._connections: list[int] = []
         self._relationships: list[int] = []
         self._instances: list[int] = []
+        self._instance_anchors: list[NodeRecord | None] = []
         self._file_info: list[int] = []
         self._requires: list[int] = []
         self._current_unit: int | None = None
         self._metadata: int | None = None
-        self._parents: set[str] | None = None
+        # How many nodes name each name as their parent
+        self._parents: Counter[str] | None = None
+        self._connection_records: list[ConnectionRecord] | None = None
+        # The parsed statement added nodes go after
+        self._node_anchor: int | None = None
         node_start = None
         for index in range(len(document)):
             command = document.command(index)
             if node_start is not None and command in _NODE_STATEMENTS:
                 continue
             if node_start is not None:
-                self._nodes.append(MaNode(document, node_start, index, self))
+                body = range(node_start + 1, index)
+                self._nodes.append(MaNode(document, node_start, body, self))
                 node_start = None
             if command == "createNode" or (
                 command == "select" and _has_flag(document, index, "-ne")
@@ -877,6 +1516,7 @@ class MaScene(SceneStorage):
                 self._relationships.append(index)
             elif command == "parent" and _has_flag(document, index, "-add"):
                 self._instances.append(index)
+                self._instance_anchors.append(self._nodes[-1] if self._nodes else None)
             elif command == "fileInfo":
                 self._file_info.append(index)
             elif command == "requires":
@@ -886,16 +1526,21 @@ class MaScene(SceneStorage):
             elif command == "applyMetadata":
                 self._metadata = index
         if node_start is not None:
-            self._nodes.append(MaNode(document, node_start, len(document), self))
+            body = range(node_start + 1, len(document))
+            self._nodes.append(MaNode(document, node_start, body, self))
 
-    def _parent_names(self) -> set[str]:
+    def _parent_names(self) -> Counter[str]:
         if self._parents is None:
-            self._parents = set()
+            self._parents = Counter()
             for node in self._nodes:
                 parent = node.parent_name
                 if parent is not None:
-                    self._parents.add(parent.rsplit("|", 1)[-1])
+                    self._parents[parent.rsplit("|", 1)[-1]] += 1
         return self._parents
+
+    def _count_parent(self, parent: str | None, change: int) -> None:
+        if self._parents is not None and parent is not None:
+            self._parents[parent.rsplit("|", 1)[-1]] += change
 
     @property
     def version(self) -> str:
@@ -918,6 +1563,28 @@ class MaScene(SceneStorage):
                 names[field] = short_unit_name(text)
         return Units(**names)
 
+    def set_file_info(self, key: str, value: str) -> None:
+        document = self._document
+        self.check_text(key, False)
+        self.check_text(value, False)
+        literal = document.encode(raw_literal(value))
+        for index in self._file_info:
+            if _raw(document, document.tokens(index)[1].text) == key:
+                document.replace_tokens(index, {2: literal})
+                return
+        if not self._file_info:
+            raise NotImplementedError("a first fileInfo entry")
+        words = f"fileInfo {document.encode(raw_literal(key))} {literal};"
+        added = document.insert_after(self._file_info[-1], document.newline + words)
+        self._file_info.append(added)
+
+    def remove_file_info(self, key: str) -> None:
+        document = self._document
+        for index in list(self._file_info):
+            if _raw(document, document.tokens(index)[1].text) == key:
+                document.remove(index)
+                self._file_info.remove(index)
+
     @property
     def file_info(self) -> dict[str, str]:
         info = {}
@@ -925,8 +1592,8 @@ class MaScene(SceneStorage):
             tokens = self._document.tokens(index)
             if len(tokens) < 3:
                 raise ValueError("fileInfo with no value")
-            info[self._document.read(tokens[1].text)] = self._document.read(
-                tokens[2].text
+            info[_raw(self._document, tokens[1].text)] = _raw(
+                self._document, tokens[2].text
             )
         return info
 
@@ -957,17 +1624,191 @@ class MaScene(SceneStorage):
     def nodes(self) -> list[NodeRecord]:
         return self._nodes
 
+    def _after_nodes(self) -> tuple[int, int]:
+        """Where the next node goes: the parsed statement it is added after,
+        the last of the last node the file creates, and its place in the
+        records. The statement is chosen once, so that added nodes stay in
+        the order they were added."""
+        for position in range(len(self._nodes) - 1, -1, -1):
+            if not self._nodes[position].is_default:
+                break
+        else:
+            raise NotImplementedError("a first node")
+        if self._node_anchor is None:
+            last = cast(MaNode, self._nodes[position])
+            self._node_anchor = last._index + len(last._body)
+        return self._node_anchor, position + 1
+
+    def add_node(
+        self,
+        node_type: str,
+        name: str,
+        parent: str | None,
+        uuid: str,
+        transform: bool,
+        shared: bool,
+    ) -> NodeRecord:
+        document = self._document
+        self.check_text(name, False)
+        words = ["createNode", _literal(document, node_type, quoted=False)]
+        if shared:
+            words.append("-s")
+        words += ["-n", _literal(document, name)]
+        if parent is not None:
+            self.check_text(parent, False)
+            words += ["-p", _literal(document, parent)]
+        anchor, position = self._after_nodes()
+        first = f"{document.newline}{' '.join(words)};"
+        index = document.append_after(anchor, first)
+        named = f'{document.newline}\trename -uid "{uuid}";'
+        record = MaNode(document, index, [document.append_after(anchor, named)], self)
+        self._nodes.insert(position, record)
+        self._count_parent(parent, 1)
+        return record
+
+    def add_default(self, name: str) -> NodeRecord:
+        document = self._document
+        last = self._nodes[-1] if self._nodes else None
+        if not isinstance(last, MaNode) or not last.is_default:
+            raise NotImplementedError("a first default node")
+        after = document.order([last._index, *last._statements()])[-1]
+        index = document.insert_after(after, f"{document.newline}select -ne :{name};")
+        record = MaNode(document, index, [], self)
+        self._nodes.append(record)
+        return record
+
+    def remove_nodes(self, records: Collection[NodeRecord]) -> None:
+        for record in records:
+            assert isinstance(record, MaNode)  # a record of this storage
+            self._count_parent(record.parent_name, -1)
+            self._document.remove(record._index)
+            for index in record._statements():
+                self._document.remove(index)
+        remove_items(self._nodes, records)
+
+    def move_last(self, records: Sequence[NodeRecord]) -> None:
+        document = self._document
+        remove_items(self._nodes, records)
+        anchor, position = self._after_nodes()
+        for record in records:
+            assert isinstance(record, MaNode)  # a record of this storage
+            indices = document.order([record._index, *record._statements()])
+            # A statement removed before has no text left
+            texts = [document.statement(index) for index in indices]
+            for index in indices:
+                document.remove(index)
+            moved = [document.append_after(anchor, text) for text in texts if text]
+            record._index = moved[0]
+            record._body = moved[1:]
+            record._attributes = []
+            record._added = []
+            record._lock = None
+            record._tokens_cache = None
+        self._nodes[position:position] = records
+
     def references(self) -> list[ReferenceRecord]:
         return self._references
 
     def connections(self) -> list[ConnectionRecord]:
-        return [MaConnection(self._document, i) for i in self._connections]
+        if self._connection_records is None:
+            self._connection_records = [
+                MaConnection(self._document, i) for i in self._connections
+            ]
+        return self._connection_records
+
+    def add_connection(
+        self, source: str, destination: str, next_available: bool
+    ) -> ConnectionRecord:
+        document = self._document
+        self.check_text(source, False)
+        self.check_text(destination, False)
+        records = self.connections()
+        if not records:
+            raise NotImplementedError("a first connection")
+        words = f"connectAttr {_literal(document, source)} {_literal(document, destination)}"
+        if next_available:
+            words += " -na"
+        last = cast(MaConnection, records[-1])
+        index = document.insert_after(last._index, f"{document.newline}{words};")
+        record = MaConnection(document, index)
+        records.append(record)
+        return record
+
+    def remove_connections(self, records: Collection[ConnectionRecord]) -> None:
+        for record in records:
+            assert isinstance(record, MaConnection)  # a record of this storage
+            self._document.remove(record._index)
+        remove_items(self.connections(), records)
 
     def relationships(self) -> list[RelationshipRecord]:
         return [MaRelationship(self._document, i) for i in self._relationships]
 
+    def add_relationship(
+        self, kind: str, node: str, plugs: Sequence[str]
+    ) -> RelationshipRecord:
+        document = self._document
+        for text in (node, *plugs):
+            self.check_text(text, False)
+        if not self._relationships:
+            raise NotImplementedError("a first relationship")
+        words = [_literal(document, word) for word in (kind, node, *plugs)]
+        statement = f"{document.newline}relationship {' '.join(words)};"
+        index = document.insert_after(self._relationships[-1], statement)
+        self._relationships.append(index)
+        return MaRelationship(document, index)
+
+    def remove_relationship(self, record: RelationshipRecord) -> None:
+        assert isinstance(record, MaRelationship)  # a record of this storage
+        self._document.remove(record._index)
+        self._relationships.remove(record._index)
+
     def instances(self) -> list[InstanceRecord]:
         return [MaInstance(self._document, i) for i in self._instances]
+
+    def instance_anchors(self) -> list[NodeRecord | None]:
+        return list(self._instance_anchors)
+
+    def _instance_place(self, anchor: NodeRecord) -> int:
+        """Where a record after the node `anchor` goes among the instance
+        records, which stay in file order."""
+        order = {id(record): position for position, record in enumerate(self._nodes)}
+        mine = order[id(anchor)]
+        place = 0
+        for position, known in enumerate(self._instance_anchors):
+            if known is None or order.get(id(known), -1) <= mine:
+                place = position + 1
+        return place
+
+    def add_instance(self, child: str, parent: str, after: NodeRecord) -> None:
+        document = self._document
+        self.check_text(child, False)
+        self.check_text(parent, False)
+        assert isinstance(after, MaNode)  # a record of this storage
+        index = document.order([after._index, *after._statements()])[-1]
+        for anchor, known in zip(self._instance_anchors, self._instances):
+            if anchor is after:
+                index = known
+        words = f"parent -s -nc -r -add {_literal(document, child)} {_literal(document, parent)}"
+        added = document.insert_after(index, f"{document.newline}{words};")
+        place = self._instance_place(after)
+        self._instances.insert(place, added)
+        self._instance_anchors.insert(place, after)
+
+    def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
+        document = self._document
+        anchor, position = self._after_nodes()
+        last = self._nodes[position - 1]
+        for record in records:
+            assert isinstance(record, MaInstance)  # a record of this storage
+            text = document.statement(record._index)
+            document.remove(record._index)
+            spot = self._instances.index(record._index)
+            del self._instances[spot]
+            del self._instance_anchors[spot]
+            index = document.append_after(anchor, text)
+            place = self._instance_place(last)
+            self._instances.insert(place, index)
+            self._instance_anchors.insert(place, last)
 
     def metadata(self) -> str | None:
         if self._metadata is None:
@@ -1013,10 +1854,17 @@ class MaScene(SceneStorage):
             return new
 
         for index in self._file_info:
-            if len(document.tokens(index)) < 3:
+            tokens = document.tokens(index)
+            if len(tokens) < 3:
                 raise ValueError("fileInfo with no value")
-            swap(index, 1, replacer.text)
-            swap(index, 2, replacer.text)
+            # Keys and values are stored with their escapes, in both formats
+            for position in (1, 2):
+                old = _raw(document, tokens[position].text)
+                new = replacer.text(old)
+                if new != old:
+                    self.check_text(new, False)
+                    literal = document.encode(raw_literal(new))
+                    pending.setdefault(index, {})[position] = literal
         references = [r._index for r in cast(List[MaReference], self._references)]
         for index in references + self._top_references:
             tokens = document.tokens(index)
@@ -1057,9 +1905,9 @@ class MaScene(SceneStorage):
                     new_strings = replacer.edits(edits).strings()
                     for (slot, _), text in zip(slots, new_strings):
                         store(index, positions[slot], text)
-        for index in self._connections:
-            for position in MaConnection(document, index)._strings():
-                swap(index, position, replacer.plug)
+        for connection in cast(List[MaConnection], self.connections()):
+            for position in connection._strings():
+                swap(connection._index, position, replacer.plug)
         for index in self._relationships:
             tokens = document.tokens(index)
             if len(tokens) < 3:
@@ -1079,3 +1927,192 @@ class MaScene(SceneStorage):
 
     def to_bytes(self) -> bytes:
         return self._document.to_bytes()
+
+
+# The statements of a mesh's geometry, which `.mb` keeps in one `MESH` chunk
+MESH_ATTRIBUTES = frozenset(("vt", "ed", "n", "fc", "cd", "cvd", "pd", "hfd"))
+_MESH_READS = MESH_ATTRIBUTES | {"uvst", "clst", "cuvs", "ccls", "gtag"}
+
+
+class SetAttrStatement:
+    """A `setAttr` statement. Its value type is the one of the range it
+    continues when it states none."""
+
+    def __init__(self, document: Document, tokens: list[Token]) -> None:
+        parts = SetAttr(document, tokens)
+        if parts.unknown:
+            raise NotImplementedError(f"setAttr {parts.unknown[0]}")
+        self.locked = bool(parts.state("-l"))
+        self.altered = "-av" in parts.flags
+        self.keyable = parts.state("-k")
+        self.channel_box = parts.state("-cb")
+        size = parts.flags.get("-s")
+        self.size = None if size is None else int(tokens[size].text)
+        self.name = parts.name
+        self.value_type, positions = parts.value()
+        self.values = [tokens[p] for p in positions]
+
+    def first(self) -> Token:
+        """The first word of the value."""
+        if not self.values:
+            raise ValueError(f"no value in setAttr {self.name}")
+        return self.values[0]
+
+
+def first_index(statement: SetAttrStatement) -> int:
+    first = split_range(statement.name)[1]
+    return 0 if first is None else first
+
+
+class MeshStatements:
+    """The statements of a mesh that `.mb` gathers in its `MESH` chunk, and
+    those its UV and colour sets, current sets, tweaks and component tags
+    come from."""
+
+    def __init__(self) -> None:
+        # By name without its last index (`vt`, `uvst[0].uvsp`), and by name
+        self.statements: dict[str, list[SetAttrStatement]] = {}
+        self.by_name: dict[str, SetAttrStatement] = {}
+        self.tweaked = False
+
+    def add(self, statement: SetAttrStatement) -> bool:
+        """Keep the statements the `MESH` chunk is built from. True for those
+        it holds, which have no record of their own."""
+        name = statement.name
+        root = name.split(".")[0].partition("[")[0]
+        geometry = root in MESH_ATTRIBUTES
+        if root == "pt":
+            self.tweaked = True
+        if root in _MESH_READS:
+            self.statements.setdefault(split_range(name)[0], []).append(statement)
+            self.by_name[name] = statement
+        return geometry
+
+    def numbers(self, base: str, size: int) -> list[float]:
+        """The numbers of a ranged attribute (`vt[0:165]`, ...), by element index."""
+        found: dict[int, list[float]] = {}
+        for statement in self.statements.get(base, []):
+            values = [number(t.text) for t in statement.values]
+            found[first_index(statement)] = values[: len(values) - len(values) % size]
+        count = 0
+        for first, values in found.items():
+            count = max(count, first + len(values) // size)
+        numbers = [0.0] * (count * size)
+        for first, values in found.items():
+            numbers[first * size : first * size + len(values)] = values
+        return numbers
+
+    def strings(self, document: Document, pattern: str) -> dict[int, str]:
+        """Strings of `uvst[i].uvsn`-like statements, by index."""
+        found = {}
+        for base, statements in self.statements.items():
+            match = re.fullmatch(pattern, base)
+            if match:
+                found[int(match.group(1))] = document.read(statements[-1].first().text)
+        return found
+
+    def text(self, document: Document, name: str) -> str | None:
+        statement = self.by_name.get(name)
+        return None if statement is None else document.read(statement.first().text)
+
+    def block(self, name: str, kind: int) -> geo.ComponentData | None:
+        """A `dataPolyComponent` value, `Index_Data <component> <count>`, then
+        index and value pairs, or indices alone for faces."""
+        statement = self.by_name.get(name)
+        if statement is None or not statement.values:
+            return None
+        return read_component_data([t.text for t in statement.values], kind)
+
+    def faces(
+        self, uv_order: list[int], colour_order: list[int]
+    ) -> tuple[list[int], list[list[int]], list[list[int]]]:
+        """Face words and per set UV and colour indices from the `polyFaces` statements."""
+        words: list[str] = []
+        for statement in sorted(self.statements.get("fc", []), key=first_index):
+            for token in statement.values:
+                words.append(token.text)
+        return read_poly_faces(words, uv_order, colour_order)
+
+    @property
+    def name(self) -> str:
+        """The attribute the geometry goes in, `ci` once the shape is tweaked."""
+        return "ci" if self.tweaked else "o"
+
+    def mesh(self, document: Document, linear: float) -> geo.Mesh:
+        """The geometry, points in centimetres, `linear` the scene's unit in them."""
+        points = [v * linear for v in self.numbers("vt", 3)]
+        edges: list[int] = []
+        numbers = self.numbers("ed", 3)
+        for value in numbers:
+            if not float(value).is_integer():
+                raise ValueError(f"mesh edge word {value}")
+        for start in range(0, len(numbers), 3):
+            first, second, smooth = (int(v) for v in numbers[start : start + 3])
+            edges += [first if smooth else first | geo.HARD, second]
+        uv_names = self.strings(document, r"uvst\[(\d+)\]\.uvsn")
+        colour_names = self.strings(document, r"clst\[(\d+)\]\.clsn")
+        uv_order, colour_order = sorted(uv_names), sorted(colour_names)
+        faces, uv_ids, colour_ids = self.faces(uv_order, colour_order)
+        uv_sets = []
+        for position, index in enumerate(uv_order):
+            uvs = self.numbers(f"uvst[{index}].uvsp", 2)
+            uv_sets.append((uv_names[index], uvs, uv_ids[position]))
+        colour_sets = []
+        for position, index in enumerate(colour_order):
+            rprt = self.by_name.get(f"clst[{index}].rprt")
+            stated = number(rprt.first().text) if rprt else 4.0
+            # Alpha, RGB or RGBA
+            if stated not in (1.0, 3.0, 4.0):
+                raise ValueError(f"colour set representation {stated}")
+            representation = int(stated)
+            values = self.numbers(f"clst[{index}].clsp", representation)
+            colours: list[float] = []
+            for start in range(0, len(values), representation):
+                colour = values[start : start + representation]
+                if representation == 3:
+                    colour = colour + [1.0]
+                elif representation == 1:
+                    colour = [0.0, 0.0, 0.0] + colour
+                colours += colour
+            ids = colour_ids[position]
+            if not colours and all(number < 0 for number in ids):
+                # Maya stores no ids for a set with no colours
+                ids = []
+            colour_sets.append((colour_names[index], representation, colours, ids))
+        current_uv = self.text(document, "cuvs")
+        current_colour = self.text(document, "ccls")
+        uv_list = [uv_names[i] for i in uv_order]
+        colour_list = [colour_names[i] for i in colour_order]
+        # Maya loads the pin blocks that hold pins onto the sets in turn
+        pins: list[geo.ComponentData] = []
+        for pin in sorted(self.statements.get("pd", []), key=first_index):
+            block = self.block(pin.name, 2)
+            if block is not None and len(pins) < len(uv_order):
+                pins.append(block)
+        tags = []
+        tag_names = self.strings(document, r"gtag\[(\d+)\]\.gtagnm")
+        for index in sorted(tag_names):
+            statement = self.by_name.get(f"gtag[{index}].gtagcmp")
+            texts = (
+                [document.read(t.text) for t in statement.values[1:]]
+                if statement
+                else []
+            )
+            tags.append((tag_names[index], sc.encode_components(texts, True)))
+        mesh = geo.Mesh(
+            points,
+            edges,
+            faces,
+            self.numbers("n", 3),
+            0,
+            uv_list.index(current_uv) if current_uv in uv_list else 0,
+            uv_sets,
+            colour_list.index(current_colour) if current_colour in colour_list else 0,
+            colour_sets,
+            self.block("cd", 2),
+            self.block("cvd", 3),
+            self.block("hfd", 1),
+            pins,
+            geo.encode_mesh_tags(tags),
+        )
+        return mesh

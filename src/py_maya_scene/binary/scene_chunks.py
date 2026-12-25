@@ -319,7 +319,7 @@ def xform_numbers(xform: Xform) -> list[float]:
 def xform_from_numbers(numbers: Sequence[float]) -> Xform:
     """An `xform` from the 37 numbers `.ma` writes after `"xform"`."""
     n = [float(v) for v in numbers]
-    if n[6] not in range(len(_ROTATE_ORDERS)):
+    if n[6] not in range(len(ROTATE_ORDERS)):
         raise ValueError(f"xform rotate order {n[6]}")
     return Xform(
         tuple(n[0:3]),
@@ -340,15 +340,24 @@ def xform_from_numbers(numbers: Sequence[float]) -> Xform:
 
 DataValue = Union[List[float], List[Tuple[float, ...]], Xform]
 # Axes of each rotate order, the first one applied first
-_ROTATE_ORDERS = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
+ROTATE_ORDERS = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
 
 
 def rotation_quaternion(xform: Xform) -> tuple[float, float, float, float]:
     """The rotation of an `xform` as a quaternion (x, y, z, w), which `.mb`
     stores after the inverse scale and `.ma` leaves out."""
+    return angles_quaternion(xform.rotate, xform.rotate_order)
+
+
+def angles_quaternion(
+    angles: Sequence[float], order: int
+) -> tuple[float, float, float, float]:
+    """The quaternion (x, y, z, w) of angles in a rotate order, as Maya
+    makes it, a quaternion per axis in turn. Its sign follows the angles, a
+    whole turn more on one axis gives the opposite quaternion."""
     x, y, z, w = 0.0, 0.0, 0.0, 1.0
-    for axis in _ROTATE_ORDERS[xform.rotate_order]:
-        angle = xform.rotate["xyz".index(axis)] / 2
+    for axis in ROTATE_ORDERS[order]:
+        angle = angles["xyz".index(axis)] / 2
         s, c = math.sin(angle), math.cos(angle)
         a = (
             s if axis == "x" else 0.0,
@@ -374,14 +383,16 @@ def group_numbers(numbers: Sequence[float], size: int) -> list[tuple[float, ...]
 
 
 def decode_data(tag: bytes, value: bytes) -> DataValue | None:
-    """Array and matrix values of `I32#`, `DBL#`, `PNT#` with 4 doubles per
-    point, `VEC#` with 3 per vector, `MAT#` with 16 per matrix and `MATR`
-    with 16 doubles or an `xform`. None for other tags. Arrays have no
-    count, the value size gives it."""
+    """Array and matrix values of `I32#`, `FLT#`, `DBL#`, `PNT#` with 4
+    doubles per point, `VEC#` with 3 per vector, `MAT#` with 16 per matrix
+    and `MATR` with 16 doubles or an `xform`. None for other tags. Arrays
+    have no count, the value size gives it."""
     if tag == b"I32#":
         if len(value) % 4:
             raise ValueError(f"unexpected I32# size {len(value)}")
         return [float(v) for v in struct.unpack(f">{len(value) // 4}i", value)]
+    if tag == b"FLT#":
+        return decode_floats(value)
     if tag not in (b"DBL#", b"PNT#", b"VEC#", b"MAT#", b"MATR"):
         return None
     if tag == b"MATR" and len(value) == XFORM_SIZE:
@@ -586,7 +597,10 @@ class AddedAttribute(NamedTuple):
 
     `kind` names the value kind as attribute specs do (`double`, `linear`,
     `double3`, `string`...), `parent` is the parent's long name, `default`
-    is in internal units, None when the file stores none.
+    and the limits are in internal units, None when the file stores none.
+    `data_type` is the `-dt` name of an attribute holding data, None for
+    the others. `disconnect_behaviour` is what a plug does once disconnected,
+    0 for an element that goes, 1 back to the default, 2 nothing.
     """
 
     long_name: str
@@ -598,6 +612,21 @@ class AddedAttribute(NamedTuple):
     keyable: bool = False
     storable: bool = True
     default: float | None = None
+    hidden: bool = False
+    readable: bool = True
+    writable: bool = True
+    used_as_color: bool = False
+    enum_names: str | None = None
+    minimum: float | None = None
+    maximum: float | None = None
+    soft_minimum: float | None = None
+    soft_maximum: float | None = None
+    data_type: str | None = None
+    index_matters: bool = True
+    disconnect_behaviour: int = 2
+    nice_name: str | None = None
+    categories: tuple[str, ...] = ()
+    used_as_proxy: bool = False
 
 
 # `ATTR` type code > `addAttr -at` name and the value kind specs give it
@@ -651,12 +680,22 @@ DATA_TYPES = {
     b"I64#": "Int64Array",
     b"MAT#": "matrixArray",
 }
+DATA_TAGS = {name: tag for tag, name in DATA_TYPES.items()}
+# Numbers per element of the array types
+ARRAY_SIZES = {
+    "doubleArray": 1,
+    "floatArray": 1,
+    "Int32Array": 1,
+    "pointArray": 4,
+    "vectorArray": 3,
+    "matrixArray": 16,
+}
 # `-dt` names that specs use as kinds. Specs give every other typed attribute
 # the kind `data`
 DATA_KINDS = frozenset(
     (
-        "string stringArray matrix doubleArray Int32Array pointArray vectorArray "
-        "mesh nurbsCurve nurbsSurface componentList attributeAlias"
+        "string stringArray matrix doubleArray floatArray Int32Array pointArray "
+        "vectorArray mesh nurbsCurve nurbsSurface componentList attributeAlias"
     ).split()
 )
 
@@ -736,7 +775,7 @@ def attr_blocks_size(data: bytes) -> int:
 
 def decode_attr(data: bytes) -> Attr:
     """`ATTR`, a type code, 4 flag bytes, a u32 child count, type blocks,
-    `long\\0short\\0`, then in turn the nice name, enum names, parent, a u32,
+    `long\\0short\\0`, then in turn the nice name, parent, enum names, a u32,
     minimum, maximum, soft minimum, soft maximum, categories (a u32 count and
     the names) and `DBLE` with the default, each when its flag announces it."""
     if len(data) < 16:
@@ -751,10 +790,10 @@ def decode_attr(data: bytes) -> Attr:
     }
     if flags[NICE_NAME[0]] & NICE_NAME[1]:
         fields["nice_name"] = cursor.string()
-    if code == b"aENM" and flags[ENUM_NAMES[0]] & ENUM_NAMES[1]:
-        fields["enum_names"] = cursor.string()
     if flags[PARENT[0]] & PARENT[1]:
         fields["parent"] = cursor.string()
+    if code == b"aENM" and flags[ENUM_NAMES[0]] & ENUM_NAMES[1]:
+        fields["enum_names"] = cursor.string()
     fields["extra"] = cursor.u32()
     for flag, field in (
         (MINIMUM, "minimum"),
@@ -780,7 +819,7 @@ def decode_attr(data: bytes) -> Attr:
 def encode_attr(attr: Attr) -> bytes:
     parts = [attr.code, attr.flags, encode_u32(attr.children), attr.blocks]
     parts += [encode_string(attr.long_name), encode_string(attr.short_name)]
-    for text in (attr.nice_name, attr.enum_names, attr.parent):
+    for text in (attr.nice_name, attr.parent, attr.enum_names):
         if text is not None:
             parts.append(encode_string(text))
     parts.append(_U32.pack(attr.extra))
@@ -802,6 +841,7 @@ def decode_added_attribute(data: bytes) -> AddedAttribute:
 
 def added_attribute(attr: Attr) -> AddedAttribute:
     """The parts of a decoded `ATTR` that attribute specs need."""
+    name = None
     if attr.code == b"aTYP":
         name = DATA_TYPES.get(attr.blocks)
         kind = name if name in DATA_KINDS else "data"
@@ -819,6 +859,21 @@ def added_attribute(attr: Attr) -> AddedAttribute:
         attr.has(KEYABLE),
         attr.has(STORABLE),
         attr.default if attr.has(DEFAULT) else None,
+        attr.has(HIDDEN),
+        attr.has(READABLE),
+        attr.has(WRITABLE),
+        attr.has(USED_AS_COLOR),
+        attr.enum_names,
+        attr.minimum,
+        attr.maximum,
+        attr.soft_minimum,
+        attr.soft_maximum,
+        name,
+        not attr.has(INDEX_MATTERS_OFF),
+        attr.disconnect_behaviour,
+        attr.nice_name,
+        attr.categories,
+        attr.has(USED_AS_PROXY),
     )
 
 

@@ -66,6 +66,11 @@ def dump(path):
     os.environ["PY_MAYA_SAMPLES"] = os.path.dirname(os.path.abspath(path)).replace(
         "\\", "/"
     )
+    # A plugin an earlier file loaded would add its default nodes to this one
+    cmds.file(new=True, force=True)
+    for plugin in cmds.pluginInfo(query=True, listPlugins=True) or []:
+        if plugin not in STARTUP_PLUGINS:
+            cmds.unloadPlugin(plugin, force=True)
     cmds.file(path, open=True, force=True, loadReferenceDepth="none")
     nodes = cmds.ls(long=True) or []
     connections = (
@@ -111,6 +116,7 @@ def dump(path):
     print("wrote", path + ".json")
 
 
+STARTUP_PLUGINS = set(cmds.pluginInfo(query=True, listPlugins=True) or [])
 for pattern in sys.argv[1:]:
     for path in sorted(glob.glob(pattern)):
         dump(path)

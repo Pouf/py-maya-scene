@@ -48,6 +48,43 @@ attribute driven by a connection or an animation curve gives its stored
 static value, and setting a locked or connected attribute raises
 `ValueError`, as in Maya.
 
+## Ask like maya.cmds
+
+`scene.cmds` answers query commands of `maya.cmds` from the file, with the
+same arguments, flags by long or short name, and return values:
+
+```python
+cmds = scene.cmds
+for mesh in cmds.ls(type="mesh", long=True):
+    print(mesh, cmds.listRelatives(mesh, parent=True, fullPath=True))
+print(cmds.listConnections("box.translateX", plugs=True))
+print(cmds.nodeType("boxShape", inherited=True))
+```
+
+It edits too, with Maya's rules and errors:
+
+```python
+cmds.setAttr("box.translate", 1, 2, 3)
+cmds.setAttr("box.notes", "checked", type="string")
+cmds.setAttr("box.translateX", lock=True)
+print(cmds.rename("box", "crate"))  # crate, or crate1 when a sibling has the name
+cmds.addAttr("crate", longName="weight", attributeType="double", keyable=True)
+cmds.createNode("transform", name="lid", parent="crate")
+cmds.parent("lid", world=True, relative=True)
+cmds.connectAttr("crate.translateX", "lid.translateX")
+cmds.disconnectAttr("crate.translateX", "lid.translateX")
+cmds.delete("lid")
+cmds.lockNode("crate")
+cmds.fileInfo("status", "approved")
+scene.save_as("edited.ma")
+```
+
+Names come back as Maya gives them, the shortest that names one node
+(`grp|box` when two nodes are named `box`), and a command gives `None`
+where Maya does. A flag Maya has and py_maya_scene does not handle yet raises
+`NotImplementedError`. What a file cannot answer is listed in
+[Known Limitations](limitations.md).
+
 ## Inspect references
 
 ```python

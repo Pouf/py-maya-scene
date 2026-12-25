@@ -9,16 +9,13 @@ import uuid
 from typing import TYPE_CHECKING, List, cast
 
 from ..ascii.values import (
-    ARRAY_SIZES,
     read_array,
-    read_component_data,
     read_curve,
     read_edits,
     read_int64s,
     read_lattice,
     read_matrix,
     read_mesh,
-    read_poly_faces,
     read_sparse,
     read_strand_data,
     read_strings,
@@ -50,22 +47,22 @@ from ..resolvers.attribute_specs import FLOAT_KINDS
 from ..resolvers.schema import DATA_TYPE_IDS, TYPE_IDS
 from ..storage.base import data_type_names
 from ..storage.ma import (
+    DT_TAGS,
     AddAttr,
     MaInstance,
     MaNode,
     MaReference,
     MaRelationship,
-    SetAttr,
+    MeshStatements,
+    SetAttrStatement,
     _flag_text,
     _flag_value,
     _is_flag,
+    attr_from_addattr,
 )
 from ..units import TICKS_PER_SECOND
 from .common import (
-    DT_TAGS,
-    MESH_ATTRIBUTES,
     Specs,
-    attr_from_addattr,
     check_count,
     check_numbers,
     element_kinds,
@@ -80,8 +77,6 @@ if TYPE_CHECKING:
     from ..ascii import Document, Token
     from ..storage.ma import MaScene
 
-# Attributes the `MESH` chunk is built from, these and the sets, current sets and tags
-_MESH_READS = MESH_ATTRIBUTES | {"uvst", "clst", "cuvs", "ccls", "gtag"}
 # Data types whose empty value Maya leaves out when it saves either format
 _EMPTY_DATA = ("TdataCompound", "newParticles")
 _LAST_MODIFIED = re.compile(r"//Last modified: ([^\r\n]*)")
@@ -124,7 +119,7 @@ class _Builder:
                 groups.append(self.node(node))
                 if not node.is_default:
                     created += 1
-                index = node._end
+                index += 1 + len(node._body)
                 continue
             tokens = document.tokens(index)
             if command == "file":
@@ -281,9 +276,11 @@ class _Builder:
             first = Chunk(b"CREA", sc.encode_crea(self.crea(node)))
         specs = node_specs(node_type, self.version, node.added_attributes())
         chunks: list[Chunk] = [first]
-        mesh: _MeshStatements | None = None
+        mesh: MeshStatements | None = None
+        # Where the `MESH` chunk goes, at the first geometry statement
+        mesh_at: int | None = None
         if is_mesh(node_type):
-            mesh = _MeshStatements()
+            mesh = MeshStatements()
         # A surface shape's `cc` record, which holds its `tf[n]` trim faces
         surface_at: int | None = None
         trim_faces: list[geo.TrimFace] = []
@@ -292,14 +289,15 @@ class _Builder:
         value_types: dict[str, tuple[str, int]] = {}
         for index in node._statements():
             command = document.command(index)
-            if command in ("rename", "lockNode"):
+            # A statement an edit removed names no command
+            if command in ("rename", "lockNode", ""):
                 continue
             tokens = document.tokens(index)
             if command == "addAttr":
                 attr = attr_from_addattr(AddAttr(document, tokens))
                 chunks.append(Chunk(b"ATTR", sc.encode_attr(attr)))
                 continue
-            statement = _SetAttr(document, tokens)
+            statement = SetAttrStatement(document, tokens)
             if statement.value_type in _EMPTY_DATA and not statement.values:
                 continue
             base, start, last = split_range(statement.name)
@@ -314,7 +312,10 @@ class _Builder:
                     statement.value_type = previous[0]
                 if statement.value_type is not None and (last != start or continued):
                     value_types[base] = (statement.value_type, last + 1)
-            if mesh is not None and mesh.add(statement, chunks):
+            if mesh is not None and mesh.add(statement):
+                if mesh_at is None:
+                    mesh_at = len(chunks)
+                    chunks.append(Chunk(b"MESH", b""))
                 continue
             if node_type == "nurbsSurface" and base == "tf":
                 self.trim_face(statement, trim_faces)
@@ -322,8 +323,11 @@ class _Builder:
             chunks.extend(self.setattr(statement, specs, node_type))
             if statement.name == "cc" and chunks[-1].tag == b"NRBS":
                 surface_at = len(chunks) - 1
-        if mesh is not None and mesh.position is not None:
-            chunks[mesh.position] = mesh.chunk(self)
+        if mesh is not None and mesh_at is not None:
+            built = geo.encode_mesh(mesh.mesh(document, self.units.centimetres))
+            chunks[mesh_at] = Chunk(
+                b"MESH", join_attribute(mesh.name, FLAG_BYTE, built)
+            )
         if trim_faces:
             if surface_at is None:
                 raise ValueError(f"trim faces with no surface in {node.name}")
@@ -335,7 +339,7 @@ class _Builder:
             chunks[surface_at] = Chunk(b"NRBS", join_attribute(name, flags, raw))
         return GroupChunk(b"FOR8", form_type, list(chunks))
 
-    def trim_face(self, statement: _SetAttr, faces: list[geo.TrimFace]) -> None:
+    def trim_face(self, statement: SetAttrStatement, faces: list[geo.TrimFace]) -> None:
         """Keep a `tf[n]` trim face. A `-s` statement on `tf` gives nothing
         `.mb` keeps."""
         name = statement.name
@@ -375,7 +379,9 @@ class _Builder:
         raw = sc.parse_uuid(text) if text else uuid.uuid4().bytes
         return sc.Crea(flags, node.name, parent, raw)
 
-    def setattr(self, statement: _SetAttr, specs: Specs, node_type: str) -> list[Chunk]:
+    def setattr(
+        self, statement: SetAttrStatement, specs: Specs, node_type: str
+    ) -> list[Chunk]:
         name = statement.name
         spec = spec_of(specs, name)
         keyable = statement.keyable
@@ -416,7 +422,7 @@ class _Builder:
         return chunks + [Chunk(tag, join_attribute(name, byte, raw))]
 
     def value(
-        self, statement: _SetAttr, specs: Specs, node_type: str
+        self, statement: SetAttrStatement, specs: Specs, node_type: str
     ) -> tuple[bytes, bytes]:
         name = statement.name
         value_type = statement.value_type
@@ -445,9 +451,11 @@ class _Builder:
                 return b"CMP#", sc.encode_components(strings)
             tag = DT_TAGS[value_type]
             return tag, sc.encode_string_array(strings)
-        if value_type in ARRAY_SIZES:
+        if value_type in sc.ARRAY_SIZES:
             tag = DT_TAGS[value_type]
-            return tag, sc.encode_data(tag, read_array(texts, ARRAY_SIZES[value_type]))
+            return tag, sc.encode_data(
+                tag, read_array(texts, sc.ARRAY_SIZES[value_type])
+            )
         if value_type == "matrix":
             return b"MATR", sc.encode_data(b"MATR", read_matrix(texts))
         if value_type == "Int64Array":
@@ -513,181 +521,3 @@ def _internal(value: float, kind: str | None, size: float) -> float:
         single = sc.float32_or_infinity(value)
         return sc.float32_or_infinity(single * size)
     return value * size
-
-
-class _SetAttr:
-    """A `setAttr` statement. Its value type is the one of the range it
-    continues when it states none."""
-
-    def __init__(self, document: Document, tokens: list[Token]) -> None:
-        parts = SetAttr(document, tokens)
-        if parts.unknown:
-            raise NotImplementedError(f"setAttr {parts.unknown[0]}")
-        self.locked = bool(parts.state("-l"))
-        self.altered = "-av" in parts.flags
-        self.keyable = parts.state("-k")
-        self.channel_box = parts.state("-cb")
-        size = parts.flags.get("-s")
-        self.size = None if size is None else int(tokens[size].text)
-        self.name = parts.name
-        self.value_type, positions = parts.value()
-        self.values = [tokens[p] for p in positions]
-
-    def first(self) -> Token:
-        """The first word of the value."""
-        if not self.values:
-            raise ValueError(f"no value in setAttr {self.name}")
-        return self.values[0]
-
-
-def _first_index(statement: _SetAttr) -> int:
-    first = split_range(statement.name)[1]
-    return 0 if first is None else first
-
-
-class _MeshStatements:
-    """The statements of a mesh that `.mb` gathers in its `MESH` chunk, and
-    those its UV and colour sets, current sets, tweaks and component tags
-    come from."""
-
-    def __init__(self) -> None:
-        self.position: int | None = None
-        # By name without its last index (`vt`, `uvst[0].uvsp`), and by name
-        self.statements: dict[str, list[_SetAttr]] = {}
-        self.by_name: dict[str, _SetAttr] = {}
-        self.tweaked = False
-
-    def add(self, statement: _SetAttr, chunks: list[Chunk]) -> bool:
-        """Keep the statements the `MESH` chunk is built from. True for those
-        it holds, which have no record of their own."""
-        name = statement.name
-        root = name.split(".")[0].partition("[")[0]
-        geometry = root in MESH_ATTRIBUTES
-        if geometry and self.position is None:
-            self.position = len(chunks)
-            chunks.append(Chunk(b"MESH", b""))
-        if root == "pt":
-            self.tweaked = True
-        if root in _MESH_READS:
-            self.statements.setdefault(split_range(name)[0], []).append(statement)
-            self.by_name[name] = statement
-        return geometry
-
-    def numbers(self, base: str, size: int) -> list[float]:
-        """The numbers of a ranged attribute (`vt[0:165]`, ...), by element index."""
-        found: dict[int, list[float]] = {}
-        for statement in self.statements.get(base, []):
-            values = [number(t.text) for t in statement.values]
-            found[_first_index(statement)] = values[: len(values) - len(values) % size]
-        count = 0
-        for first, values in found.items():
-            count = max(count, first + len(values) // size)
-        numbers = [0.0] * (count * size)
-        for first, values in found.items():
-            numbers[first * size : first * size + len(values)] = values
-        return numbers
-
-    def strings(self, builder: _Builder, pattern: str) -> dict[int, str]:
-        """Strings of `uvst[i].uvsn`-like statements, by index."""
-        found = {}
-        for base, statements in self.statements.items():
-            match = re.fullmatch(pattern, base)
-            if match:
-                found[int(match.group(1))] = builder.text(statements[-1].first())
-        return found
-
-    def text(self, builder: _Builder, name: str) -> str | None:
-        statement = self.by_name.get(name)
-        return None if statement is None else builder.text(statement.first())
-
-    def block(self, name: str, kind: int) -> geo.ComponentData | None:
-        """A `dataPolyComponent` value, `Index_Data <component> <count>`, then
-        index and value pairs, or indices alone for faces."""
-        statement = self.by_name.get(name)
-        if statement is None or not statement.values:
-            return None
-        return read_component_data([t.text for t in statement.values], kind)
-
-    def faces(
-        self, uv_order: list[int], colour_order: list[int]
-    ) -> tuple[list[int], list[list[int]], list[list[int]]]:
-        """Face words and per set UV and colour indices from the `polyFaces` statements."""
-        words: list[str] = []
-        for statement in sorted(self.statements.get("fc", []), key=_first_index):
-            for token in statement.values:
-                words.append(token.text)
-        return read_poly_faces(words, uv_order, colour_order)
-
-    def chunk(self, builder: _Builder) -> Chunk:
-        linear = builder.units.centimetres
-        points = [v * linear for v in self.numbers("vt", 3)]
-        edges: list[int] = []
-        numbers = self.numbers("ed", 3)
-        for value in numbers:
-            if not float(value).is_integer():
-                raise ValueError(f"mesh edge word {value}")
-        for start in range(0, len(numbers), 3):
-            first, second, smooth = (int(v) for v in numbers[start : start + 3])
-            edges += [first if smooth else first | geo.HARD, second]
-        uv_names = self.strings(builder, r"uvst\[(\d+)\]\.uvsn")
-        colour_names = self.strings(builder, r"clst\[(\d+)\]\.clsn")
-        uv_order, colour_order = sorted(uv_names), sorted(colour_names)
-        faces, uv_ids, colour_ids = self.faces(uv_order, colour_order)
-        uv_sets = []
-        for position, index in enumerate(uv_order):
-            uvs = self.numbers(f"uvst[{index}].uvsp", 2)
-            uv_sets.append((uv_names[index], uvs, uv_ids[position]))
-        colour_sets = []
-        for position, index in enumerate(colour_order):
-            rprt = self.by_name.get(f"clst[{index}].rprt")
-            stated = number(rprt.first().text) if rprt else 4.0
-            # Alpha, RGB or RGBA
-            if stated not in (1.0, 3.0, 4.0):
-                raise ValueError(f"colour set representation {stated}")
-            representation = int(stated)
-            values = self.numbers(f"clst[{index}].clsp", representation)
-            colours: list[float] = []
-            for start in range(0, len(values), representation):
-                colour = values[start : start + representation]
-                if representation == 3:
-                    colour = colour + [1.0]
-                elif representation == 1:
-                    colour = [0.0, 0.0, 0.0] + colour
-                colours += colour
-            colour_sets.append(
-                (colour_names[index], representation, colours, colour_ids[position])
-            )
-        current_uv = self.text(builder, "cuvs")
-        current_colour = self.text(builder, "ccls")
-        uv_list = [uv_names[i] for i in uv_order]
-        colour_list = [colour_names[i] for i in colour_order]
-        # Maya loads the pin blocks that hold pins onto the sets in turn
-        pins: list[geo.ComponentData] = []
-        for pin in sorted(self.statements.get("pd", []), key=_first_index):
-            block = self.block(pin.name, 2)
-            if block is not None and len(pins) < len(uv_order):
-                pins.append(block)
-        tags = []
-        tag_names = self.strings(builder, r"gtag\[(\d+)\]\.gtagnm")
-        for index in sorted(tag_names):
-            statement = self.by_name.get(f"gtag[{index}].gtagcmp")
-            texts = [builder.text(t) for t in statement.values[1:]] if statement else []
-            tags.append((tag_names[index], sc.encode_components(texts, True)))
-        mesh = geo.Mesh(
-            points,
-            edges,
-            faces,
-            self.numbers("n", 3),
-            0,
-            uv_list.index(current_uv) if current_uv in uv_list else 0,
-            uv_sets,
-            colour_list.index(current_colour) if current_colour in colour_list else 0,
-            colour_sets,
-            self.block("cd", 2),
-            self.block("cvd", 3),
-            self.block("hfd", 1),
-            pins,
-            geo.encode_mesh_tags(tags),
-        )
-        name = "ci" if self.tweaked else "o"
-        return Chunk(b"MESH", join_attribute(name, FLAG_BYTE, geo.encode_mesh(mesh)))
