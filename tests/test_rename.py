@@ -87,12 +87,15 @@ def test_rename_matches_maya(
     source = SAMPLES / version / f"{base}.{ext}"
     if not source.exists():
         pytest.skip(f"no {base} fixture for {version}")
-    scene = py_maya_scene.parse(source)
+    scene = py_maya_scene.parse(source, load_references=False)
     for old, new in renames:
         scene.node(old).name = new
     ours = _touched(scene, tokens)
     maya = _touched(
-        py_maya_scene.parse(SAMPLES / version / f"{expected}.{ext}"), tokens
+        py_maya_scene.parse(
+            SAMPLES / version / f"{expected}.{ext}", load_references=False
+        ),
+        tokens,
     )
     assert ours[0] == maya[0]
     assert ours[1] == maya[1]

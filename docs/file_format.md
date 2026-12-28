@@ -75,16 +75,31 @@ files hold, in 73 of 298 production `.mb` and 221 of 822 production `.ma`.
   referenced files included. A u32 depth (1 for this file's own references),
   then `path\0namespace\0`, a flag byte, a deferred flag (1 for `-dr 1`),
   `refNode\0`, padding, the `-op` options string, the file type
-  (`mayaBinary`, `mayaAscii`). The flag byte is 1 for a namespace (`-ns`) and
-  2 for a reference made without one (`-dns -rpr`), whose renaming prefix
-  then takes the place of the namespace.
+  (`mayaBinary`, `mayaAscii`). The flag byte is 1 for a namespace (`-ns`), 0
+  for a renaming prefix (`-rpr`) and 2 for a prefix in the default namespace
+  (`-dns -rpr`). The prefix then takes the place of the namespace. After the
+  file type come the kinds of nodes the reference shares with the scene, a
+  u8 count then one byte each in ascending order, 0 for `displayLayers`, 1
+  for `shadingNetworks`, 2 for `renderLayersByName` and 3 for
+  `renderLayersById`, and a last byte, 1 for a shared reference file
+  (`-sharedReferenceFile`).
 - `FREF` (`file -r`): one per top-level reference, the same layout without the
-  depth. Its deferred flag is always 1, like the `-dr 1` of every `file -r`
-  line; only `FRDI` tells deferred references apart.
+  depth and with 9 NUL bytes at its end. Its deferred flag is always 1, like
+  the `-dr 1` of every `file -r` line; only `FRDI` tells deferred references
+  apart.
 - Paths are stored unresolved: environment variables kept, and no `{n}` copy
   number for a file referenced twice (Maya adds it on load).
 - The `-op` string caches the referenced file's own header, its `INCL`
   references included. Deferred references have none.
+- Opening a scene, Maya loads the references its own `-rdi` lines do not
+  defer, nested ones included. The lines of the referenced files do not count,
+  a nested reference the scene defers or does not list stays unloaded. A
+  reference saved unloaded has no lines for those under it.
+- Maya reads a referenced file at its path, a relative one from the folder of
+  the file that makes the reference. When there is none, it takes a file of
+  the same name in that folder. With no file at all the reference stays
+  unloaded, and the next save defers it.
+- A reference that leads back to a file above it is not made.
 - The trailer `INCL` lists the top-level reference paths, in `FREF` order.
 - The reference node (`REFN` group) holds a `REFE` chunk (its `ed`
   attribute): the reference edits, see below.
@@ -93,9 +108,11 @@ files hold, in 73 of 298 production `.mb` and 221 of 822 production `.ma`.
 
 The value (after `ed\0` and the flag byte) is the owning reference node name,
 then two sections with the same layout: a u32 group count, and per group a
-reference node name, a u32 edit count and the edits. Fixtures always leave the
-first section's groups empty; production files sometimes put parent edits
-there. Each edit is a u32 kind and NUL-terminated strings, as in the
+reference node name, a u32 edit count and the edits. The first section holds
+the edits not made: every edit of a reference that was not loaded when the
+file was saved, and those Maya could not make on the loaded nodes. The second
+holds the edits made. A loaded reference has its own empty group in the first
+section, a reference unloaded in the session one in the second. Each edit is a u32 kind and NUL-terminated strings, as in the
 `dataReferenceEdits` lines of `.ma` files:
 
 | Kind | `.ma` command | Strings |
@@ -105,7 +122,7 @@ there. Each edit is a u32 kind and NUL-terminated strings, as in the
 | 2 | `setAttr` | node, attribute, MEL arguments (` -type "string" "P:/a.exr"`) |
 | 3 | `disconnectAttr` | source plug, destination plug, flags (`-na`) |
 | 4 | `deleteAttr` | node, attribute, flags |
-| 5 | `connectAttr` | u32 side, then: side 3 or 4 (the referenced plug is the source or the destination): reference node, plug, placeholder, extra; side 0 (both ends referenced): reference node, source, destination, two placeholders, extra |
+| 5 | `connectAttr` | u32 side, then: side 3 or 4 (the referenced plug is the source or the destination, the other one is of this file): reference node, plug, placeholder, extra; side 1 or 2 (the same, the other plug belongs to another reference): the same strings; side 0 (both ends of one reference): reference node, source, destination, two placeholders, extra |
 | 8 | lock attribute | node, attribute |
 | 9 | unlock attribute | node, attribute |
 
@@ -117,7 +134,19 @@ list (`aRN.phl[1]`) and as a kind 5 edit mapping the placeholder to the
 referenced plug. Parenting a local node under a referenced one creates a local
 `<refNode>fosterParent1` node and a kind 0 edit. The `.mb` and `.ma` twins
 of one scene, saved one after the other, store different UUIDs for that
-node. Locking a node is not an edit. All 786 production `.mb` files decode
+node. Maya walks the referenced nodes in DAG order, writes the kind 0 edits in
+that order and puts each local node before the last under the foster parent, so
+the foster parent lists them the other way round. Names in edits start from the
+namespace the reference node is in: in a reference made in `cur`, a node of
+the root namespace is `:loc` (`|:loc|aa:root`).
+
+A placeholder of a reference that is not loaded keeps what its plug gave, as
+a double in centimetres, radians or seconds, a string, a matrix or three
+numbers, and 0 for a message. `setAttr -s 14 ".phl"` gives their count. With
+the reference loaded they are all 0. A placeholder whose source goes keeps its
+value too.
+
+Locking a node is not an edit. All 786 production `.mb` files decode
 with these rules and re-encode byte for byte (260k edits).
 
 ### Nodes
@@ -727,7 +756,9 @@ Measured by renaming nodes in Maya and saving:
   paths of an instanced node in the order of the DAG, before and after the
   file is read again, so `parent` and `reorder` can change which path comes
   first. `listRelatives -allDescendents` lists an instanced node once, by
-  its first path.
+  its first path. The copy of a node under a reference that is not loaded
+  keeps the value its placeholder gives, and not the one a curve or a
+  connection gives.
 - `parent -addObject` gives a node one more parent and leaves its values as
   they are, with `-relative` or not. Maya names the node by its new path in
   its answer and selects it by that path. A shape named without `-shape`
@@ -817,7 +848,8 @@ Measured by renaming nodes in Maya and saving:
   as the primitive made with no history has it: a mesh with its points,
   UVs and component tags, a curve with its `tweak` off. The creator node
   goes, unless it makes another shape. `delete` of the creator node
-  itself leaves the mesh without the component tags. `duplicate` of a
+  itself, or a `disconnectAttr` of what it gives the shape, leaves the mesh
+  without the component tags. `duplicate` of a
   shape with history gives the copy what the history makes and no
   history, with the component tags in Maya 2025 and without them in Maya
   2022, and the original keeps its own. The `axis` of a creator and the
@@ -903,7 +935,9 @@ file has no reference).
   with a count, reference edits `-type "dataReferenceEdits"`.
 - References: `file -rdi <depth> -ns "ns" [-dr 1] -rfn "RN" [-op "..."] -typ
   "<type>" "path"` at every depth, and `file -r` for the top level. A
-  reference made without a namespace has `-dns -rpr "prefix"` for `-ns`. `-typ`
+  reference made without a namespace has `-dns -rpr "prefix"` for `-ns`. The
+  kinds of nodes it shares follow `-op`, `-shd "displayLayers"` once per
+  kind, and `-srf` stands for a shared reference file. `-typ`
   must match the file: a `.ma` path with `-typ "mayaBinary"` loads nothing,
   silently (the reference still reports loaded). The same holds for the file
   type string of `.mb` `FRDI`/`FREF`.
@@ -982,16 +1016,16 @@ follows to answer like Maya.
   `link[n].object` and the light's to `link[n].light`, or to
   `shadowLink[n].shadowObject` and `shadowLight`, `n` being the first free
   element.
-- **`connectAttr -nextAvailable`** takes the first free element of its
-  destination. On `defaultShaderList1.shaders` it does not: Maya 2025 took
-  element 5 with 3 and 4 free, then element 4 in a later file of the same
-  session.
+- **`connectAttr -nextAvailable`** takes the element after the highest one
+  taken in its destination, whatever elements are free below. An element
+  disconnected at the end is free again.
 - **Plugins.** A plugin a file requires adds its own default nodes when it
   loads (Arnold's `defaultArnoldRenderOptions`, `defaultArnoldFilter`,
   `defaultArnoldDriver` and `defaultArnoldDisplayDriver`), and stays loaded
   for the files opened after it in the session.
 - **Hidden nodes.** `ls` with a wildcard finds nodes a plain `ls` leaves out
   (`partitionFilter`, `DefaultAllLightsFilter1`, `selectionListOperator1`...).
+  They come with Maya's session, no file holds them.
 
 ### How commands name and order nodes
 
@@ -1006,7 +1040,30 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   when several nodes share them.
 - `ls` orders names with their digits read as numbers, `above2` before
   `above10`, and `driven0_parentConstraint1` between `driven0` and
-  `driven1`.
+  `driven1`. A zero before a number is a number of its own, `above010`
+  comes before `above1`.
+- A name that is taken gets the number after the highest one that ends
+  such a name, whatever numbers are free below. `twig`, `twig1` and `twig5`
+  make the next one `twig6`, also when `twig2` is what was asked. Numbers
+  written with zeros in front (`leaf07`) count only when there are no
+  others. A `#` at the end of a name takes the next number too, 1 for a
+  name no node has. Names in a namespace are numbered apart.
+- Commands take patterns (`q?`, `*.tx`). A pattern of nodes gives them by
+  name, one of plugs or components in the reverse order, those of the nodes
+  that have the attribute. `ls` with a pattern among its words gives plugs
+  by their long names. A command that takes one plug, as `connectAttr`,
+  takes the first one a pattern gives.
+- `getAttr` of several plugs gives their values one after the other, and
+  raises `RuntimeError` "Cannot evaluate more than one attribute." when
+  they are not the same attribute of the node type. `setAttr` shares its
+  numbers out in the order of the plugs, passes over one number too many,
+  raises `RuntimeError` for more or for too few, and sets nothing when one
+  of the plugs is locked.
+- `listRelatives`, `nodeType`, `objectType` and `objExists` take a plug or
+  a component for its node. A component named by a transform, `ball.f[2]`,
+  is of its shapes, and `listRelatives -parent` gives the shape for one.
+  Selected components of one shape count once for `listRelatives` when they
+  follow each other, given ones count each.
 - `ls` with a name, a pattern or a type lists by name, the newest first among
   the nodes of one name. A pattern of several levels (`*|*Shape`) sorts by
   the names of each level, and several types come type after type. A
@@ -1017,7 +1074,9 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   shape only when the shape itself is asked.
 - `listConnections` names a shape by its transform unless `-shapes` or
   `-plugs` is set. A node answers for all its plugs and a multi for its
-  elements, but a compound not for its children.
+  elements, but a compound not for its children. Components answer for the
+  points they are made of, `box.f[0]` for a connection into `boxShape.pnts[2]`
+  and `wire.cv[0]` for one into `wireShape.controlPoints[0]`.
 - An attribute with one element per instance (`instObjGroups`, `worldMatrix`)
   is written without index in files. The path that names the node tells the
   element, and `connectionInfo` answers with the first path and the index
@@ -1038,12 +1097,39 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
 - A lambert inherits `shadingDependNode` in Maya 2019 and 2022 and
   `paintableShadingDependNode` in Maya 2024 and 2025. `standardSurface`,
   `blendShape` and `polyRetopo` changed parent between versions too.
-- `ls` takes plugs and components and gives them back as given, the node
-  first by its shortest name, or its path with `-long`. `-objectsOnly`
-  gives the node of a plug and the shape of a component, `block.f[0:2]`
-  gives `blockShape`, and Maya 2025 gives a node it finds twice once where
-  Maya 2022 gives it each time. `-flatten` splits a range of components,
-  `block.f[0:2]` into `block.f[0]`, `block.f[1]` and `block.f[2]`.
+- `ls` takes plugs and components, the node first by its shortest name, or
+  its path with `-long`. A plug comes by its long name, `box.tx` gives
+  `box.translateX` and `box.i` gives `boxShape.inMesh`, without the index 0
+  of an attribute with one element per instance. `-objectsOnly` gives the
+  node of a plug and the shape of a component, `block.f[0:2]` gives
+  `blockShape`, and Maya 2025 gives a node it finds twice once where Maya
+  2022 gives it each time. `-flatten` splits a range of components,
+  `block.f[0:2]` into `block.f[0]`, `block.f[1]` and `block.f[2]`. A plug or
+  a component no node has gives nothing, while `select`, `filterExpand` and
+  `xform` raise `ValueError`.
+- A component is named by its transform with the range it stands for,
+  `boxShape.vtx[*]` gives `box.vtx[0:7]`, and a number too high stands for
+  the last one. The components of an intermediate shape are named by the
+  shape, or by its transform when that has no other shape, and only the
+  shape finds them. `pt`, `pnts` and `cp` of a mesh are
+  its `vtx`, `cp` of a curve or a surface its `cv`. One number for a surface
+  or a lattice counts through all its points, `sheet.cv[5]` gives
+  `sheet.cv[1][1]` when it has four points in V, and `cage.pt[1]` gives
+  `cage.pt[1][0][0]`, S first.
+- `ls` keeps the names in the order given and does not merge them. `select`
+  merges the components of one kind on one shape when they follow each
+  other, in ascending order for components with one index. Those with
+  several indices keep the order they were picked in and are grouped along
+  one direction then the next, V then U for a surface, S, T, then U for a
+  lattice.
+- `polyEvaluate` of a component counts the whole mesh, and
+  `-vertexComponent` and the other flags like it count what is selected.
+  With no name given, each object selected counts, and the components of a
+  mesh selected in a row count once more for it, so `box.vtx[4:7]` then
+  `box` gives 16 `-vertex` and 8 `-vertexComponent` for a cube.
+- An empty mesh has no components, their names find nothing. Its counts are
+  0, `polyUVSet -allUVSetsIndices` gives nothing, `exactWorldBoundingBox`
+  the box of no point and `objectCenter` 0, 0, 0.
 - `ls -uuid` gives the UUIDs the file stores, and a UUID given to `ls`
   names its node. A UUID no node has is read as a name Maya cannot parse,
   a `RuntimeError`. Maya draws the UUID of a node the file does not create,
@@ -1058,11 +1144,18 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
 - The selection is empty once a file is open, Maya does not save it.
   `select` keeps the order names come in. `-add` puts a selected name
   last, `-deselect`, `-toggle`, `-clear` and `-replace` do what they say,
-  and `select` with no name changes nothing. A plug or a component stays
-  as given. A set stands for its members unless `-noExpand`,
-  `-hierarchy` adds what is under a node and `-allDagObjects` gives the
-  file's top DAG nodes but the startup cameras. A pattern also finds the
-  nodes Maya hides from `ls`.
+  and `select` with no name changes nothing. A name added goes after what
+  is selected, a component already selected too. `-toggle` goes through the
+  names one by one. A set stands for its members unless `-noExpand`. They
+  come after everything the command names, in an order that differs between
+  Maya versions. `-hierarchy` adds what is under a node and `-allDagObjects`
+  gives the file's top DAG nodes but the startup cameras. A pattern also
+  finds the nodes Maya hides from `ls`.
+- `rotatePivot` and `scalePivot`, or `rp` and `sp`, name pivots. `xform
+  -query -translation` gives the place of one in the world with
+  `-worldSpace`, in the node's own space without. `move` puts the pivot
+  there and the pivot translations keep the node where it is. `move` leaves
+  other plugs alone.
 - `createNode`, `shadingNode` and `parent` select what they make or move,
   `createNode -skipSelect` does not. A deleted node leaves the selection,
   a renamed one stays. Given no node, `delete`, `parent`, `lockNode`,
@@ -1302,7 +1395,7 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   cannot be found."). A multi with no index is refused
   ("Incompatible multi-attribute parent levels."), unless `-nextAvailable`
   is given and its indices do not matter (`dagSetMembers`), where the
-  connection takes its first free element. Attribute classes tell that
+  connection takes the element after the highest one taken. Attribute classes tell that
   (`indexMatters`), `addAttr -indexMatters false` for added ones.
 - `disconnectAttr` raises "There is no connection from 'x' to 'y' to
   disconnect" for plugs that are not connected, a child of a connected
@@ -1471,8 +1564,8 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   the destination keeps its value. `delete` of a conversion node connects
   its source to its destination again, through a new node. `connectAttr
   -force` over a conversion leaves the old node with its input.
-- `sets -name` makes a set of the nodes given, of the selection with none,
-  an empty one with `-empty`. A DAG node is a member by its
+- `sets` makes a set of the nodes given, of the selection with none, an
+  empty one with `-empty`, named `set1` without `-name`. A DAG node is a member by its
   `instObjGroups`, another node by its `message`. A shading group,
   `-renderable`, goes into `renderPartition.sets`, gets a `materialInfo`
   node and its links on `lightLinker1`, and without `-noSurfaceShader`
@@ -1487,13 +1580,32 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   `createNode` keeps it.
 - `sets -addElement`, with `-edit` or not, adds members, the last named
   first, a member there already stays once, and components merge with
-  those of the set. A set is not added to itself. An object that is a
-  member by some of its components only is added whole. `-remove` takes
-  whole objects out and leaves their components. `-forceElement` takes an object out of the
-  other shading groups of its partition, `-addElement` raises "Cannot add
-  the following items to the set since they would break the exclusivity
-  constraint". Components forced into a shading group get `groupId`
-  nodes.
+  those of the set. A set added to itself or to one of its members raises
+  `RuntimeError` "Cannot add set "a" to set "b" as it would cause a cycle",
+  and a node that is no set "The argument provided is NOT a set". An object
+  that is a member by some of its components only is added whole. `-remove`
+  takes whole objects out and leaves their components. `-forceElement` takes
+  an object out of the other shading groups of its partition, `-addElement`
+  raises "Cannot add the following items to the set since they would break
+  the exclusivity constraint".
+- Components in a set are an object group of their shape, an element of
+  `instObjGroups[0].objectGroups` with their list, one for each set and
+  each kind of component. A new `groupId` node gives it its number and goes
+  into the set's `groupNodes`. The group takes the element after the
+  highest one the shape has had. It goes with its `groupId` node when it
+  loses its last component. A component number past the last stands for the
+  last one.
+- A shape that is whole in a shading group and has some faces forced into
+  another one keeps the others in a group of their own. A shading group
+  takes the faces of a mesh only, its vertices and edges are left out with
+  no error. Faces that come from several groups can stay in several groups of
+  one set, and `-remove` of the shape takes the first one connected.
+- `listSets -object` of a shape gives the sets it is in whole, then the set
+  of each of its object groups, twice for a set of faces and vertices. Of a
+  component it gives the same but the sets that have none of it, and of a
+  plug nothing.
+- `duplicate` puts the copy of a shape with components in sets in the same
+  sets by the same components, with new `groupId` nodes.
 - `shadingNode -asShader`, `-asTexture` and `-asUtility` connect the new
   node to `defaultShaderList1`, `defaultTextureList1` or
   `defaultRenderUtilityList1`. `-asLight` makes a transform and a shape,
@@ -1509,6 +1621,13 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   first, but intermediate shapes and what is under a shape. A node named
   that is selected already goes last, also with `-add`, and what comes
   along with a name, under it or in the set it names, stays where it is.
+- `move`, `rotate`, `scale` and `xform` take a set for its members, those of
+  the sets in it too. `xform` edits transforms only and passes over the
+  other nodes and the plugs. The three others take a shape for its
+  transform, which moves twice when both are named. A set that is selected
+  stands for nothing. `xform -query` raises `RuntimeError` "No valid objects
+  supplied to 'xform' command." with no transform and "Only one object
+  allowed for a query." with several.
 - `parent` counts a name given twice once, and one node goes under the
   node selected last.
 - `move`, `rotate` and `scale` take the selection when no name follows
@@ -1569,8 +1688,9 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   to a plug whose lock or keyable state was set, which is not followed.
 - A component is named by the transform of its shape when the transform
   has no other child but intermediate shapes, `block.f[0:2]`, and by the
-  shape otherwise, `blockShape.f[0:2]`, in `sets -query` and in the
-  selection.
+  shape otherwise, `blockShape.f[0:2]`, in `sets -query`, in the selection
+  and in what `ls`, `filterExpand` and `polyListComponentConversion` give.
+  Each path of an instanced shape goes by its own transform.
 - A primitive or locator made with a name keeps the whole name before
   `Shape`, digits included, `o55` gives `o55Shape`, and with the number
   a taken name got, `defaultResolution1Shape`. Default names put the
@@ -1604,7 +1724,10 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   targets with a weight blend. Average, the default, sums the
   quaternions by weight and normalizes. Shortest and longest start from
   the first target and go to each next one by its share of the total
-  weight, the short or the long way round. No flip takes of those two
+  weight, the short or the long way round. Targets whose quaternions
+  cancel out, turned exactly opposite ways, give no rotation at all, and
+  half a turn less a millionth of a degree gives the usual blend. No flip
+  takes of those two
   the one nearer the rotation in `lastTargetRotate`, read in xyz order,
   and cache the way `interpCache` names. With one target no flip and
   cache are average.
@@ -1745,7 +1868,18 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   its `configFileEnabled`. An empty `configFilePath` changes nothing, a
   space or a view Maya's configuration lacks raises `RuntimeError`.
 - `hilite` marks nodes, which leave the selection, `ls -hilite` lists
-  them in the order they were marked. A batch session starts with `help
+  them in the order they were marked. Their plugs, their components and what
+  is under them stay selected.
+- `hide` takes a node, what is under it and their components out of the
+  selection, and the plugs of the node when it was selected itself. With no
+  name, `hide` and `showHidden` pass over the plugs, the components and the
+  nodes outside the DAG that are selected. `group` passes over plugs and
+  components, and raises `RuntimeError` "Not enough objects or values." when
+  nothing else is selected.
+- `xform`, `move`, `rotate`, `scale` and `showHidden` write nothing on a
+  referenced node when no number changes, and the three numbers of a triple
+  when one does. `setAttr` always writes its edit.
+- A batch session starts with `help
   -popupMode` on and `displayPref -materialLoadingMode` `immediate`, and
   leaves out a mode it does not know.
 - `setAttr` on a plug a constraint drives raises nothing and gives the
@@ -1797,6 +1931,16 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   its scale, rotate axis, rotation, joint orient, the inverse of its
   `inverseScale` when it compensates its parent's scale, then its
   translation. `xformMatrix` is the same.
+- A joint has pivots too, which its attributes hide. The scale pivot is
+  taken away before the scale and given back after the shear with its
+  translation, then the rotate pivot is taken away before the rotate axis
+  and given back after the joint orient with its translation. `xform
+  -query -rotatePivot` in the world answers the joint's origin all the same.
+  `matchTransform` leaves out the rotate pivot and counts its translation,
+  point and parent constraints subtract both. `-pivot` of `rotate` and
+  `scale` does nothing to a joint.
+- A scale within 1e-12 of 0 counts as 1e-12 in matrices, and the value
+  stored stays.
 - `parentMatrix` is the offset parent matrix times the world matrix of
   the parent, and the offset parent matrix alone for a node that does not
   inherit its parent's transform. `worldMatrix` is `matrix` times
@@ -1829,7 +1973,11 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   moves once.
 - `xform -relative` adds the translation, in the world with
   `-worldSpace`, turns the rotation as a relative `rotate`, and multiplies
-  the scale and the shear. `-absolute` is the default, and queries answer
+  the scale and the shear, which know no world. With `-worldSpace` the node
+  turns by the angles in its own rotate order between what is above it and
+  its inverse. `-relative -matrix` puts the matrix after the node's own,
+  with `-worldSpace` before the inverse of the parent's world matrix.
+  `-absolute` is the default, and queries answer
   the same with either. `xform -query -pivots` gives the scale pivot then
   the rotate pivot. Setting a pivot keeps the node in place: the rotate
   pivot translation makes up for the rotate pivot, the scale pivot
@@ -1876,6 +2024,22 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   layer's members changes between sessions. `editDisplayLayerMembers` moves
   nodes into a layer and gives how many moved. The default layer holds the
   nodes no other layer holds, but the default cameras.
+- A matrix that mirrors splits into a negative scale along z, and the
+  rotation is read with the third axis turned round. Constraints and
+  `matchTransform` read it with the three axes turned round, their scale is
+  still negative along z.
+- `matchTransform` takes the selection for no argument only. It gives the nodes what a point, an orient and a scale
+  constraint to the target would. The rotation is the target's own, then
+  the target's parent matrix, then the node's inverse parent matrix, the
+  joint orient taken out for a joint, whose parent matrix also counts the
+  inverse of `inverseScale` whether or not it compensates scale. The scale
+  is the target's own times the scales of those two matrices. The target is
+  read once, before any node moves. Locked and connected numbers stay. A
+  shape stands for its transform and other nodes are passed over. With
+  fewer than two it raises `RuntimeError` "At least one source and one
+  target object is needed to match transforms. Found 1." `-pivots` moves
+  the pivots to those of the target in the world and leaves the node, and
+  does nothing to a joint.
 - `xform -rotateOrder` keeps the orientation, with `-preserve` or not.
 
 ### Animation curves
@@ -1965,9 +2129,25 @@ last bit when it gets Maya's tangents.
 - `setKeyframe`, `setDrivenKeyframe` and `bakeResults` take a node named
   alone with no `-attribute` as its keyable plugs and those of its
   shapes, locked ones left out. `setKeyframe` passes over a plug a driven
-  key drives and gives `-value` to every plug, and puts a `pairBlend`
-  before a plug something else drives. `bakeResults` bakes the plugs
+  key drives and gives `-value` to every plug. `bakeResults` bakes the plugs
   something drives but the locked ones, named alone or not.
+- Keys on a translate or a rotate that something else than a curve drives
+  go through a `pairBlend`, the keys into its first side and what drove the
+  translates, or the rotates, into the second, both groups together for a
+  parent constraint. The node gets an attribute named after the constraint,
+  `blendPoint1`, `blendOrient1` or `blendParent1`, which drives the weight
+  of the blend. It starts at 0, the side of the keys. A constraint made on
+  keyed channels makes the same blend and starts it at 1, its own side.
+  `setKeyframe` passes over a scale or any other plug something else
+  drives.
+- Driven keys of a second driver go through a `blendWeighted`, which adds
+  up its inputs, one curve for each driver. Driven keys on a plug keyed
+  over time do too, and keys over time on that plug then change nothing.
+  Key commands find the keys of a plug through several blends.
+- `setAttr`, `move`, `rotate`, `scale` and `xform` set a plug an animation
+  curve or a constraint drives. Maya shows the value until something the
+  plug is computed from changes, the time for a curve, and saves none of
+  it. `setKeyframe` with no value keys the value shown.
 - `setKeyframe` steps the keys of boolean and enum plugs.
   `setDrivenKeyframe` and `bakeResults` give them the tangents of any
   other plug.
@@ -2087,7 +2267,11 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
   transform. Connections into the original stay with it, and the copy
   keeps the values they gave. A copy of a node that is in a set by its
   message joins by its message. A copy goes in the display layer of its
-  original, a shape as a transform. The copy of a joint whose
+  original, a shape as a transform. A node named twice, or with its
+  shapes, is copied once, and the answer names its copy once for each time
+  it was named, before the copies of the nodes not named. Maya's default
+  nodes are left out, and named alone raise `RuntimeError` "Cannot
+  duplicate internal node - 'lambert1'.". The copy of a joint whose
   `inverseScale` is driven whole, by whatever node, has its own driven by
   the `scale` of the nearest joint above it.
 - `reorder` moves a node among its siblings, to the front, the back, or by
@@ -2100,10 +2284,17 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
 - `listHistory` starts from a transform's shape, from the transform itself
   with `-leaf off`. The first node takes every connection, the next ones
   only those through attributes that affect the one they were reached
-  through, as `cmds.affects` tells, a plug passing on its own value.
-  `-levels` counts the nodes but transforms and shapes, `-pruneDagObjects`
-  leaves out transforms and shapes, constraints but the first node,
-  `-interestLevel` the nodes whose `isHistoricallyInteresting` is lower.
+  through, as `cmds.affects` tells, a plug passing on its own value. A
+  node reached again through another attribute is followed again from
+  there, and listed once. `-levels` counts the nodes but transforms and
+  shapes, `-pruneDagObjects` leaves out transforms and shapes, constraints
+  but the first node, and what is past them, `-interestLevel` the nodes
+  whose `isHistoricallyInteresting` is lower. `-future` follows the plugs
+  of a node in the order `listConnections` gives them.
+- The history of a plug is that of its node, whatever drives the plug. The
+  plug of a transform starts at the transform, that of its shape and a
+  component at the shape. Several nodes give their histories one after the
+  other, a node they share comes in each.
 - Skin weights live in `weightList[i].weights`, which a file writes as one
   record of sparse lists over a range of vertices. `skinPercent` answers
   the weights in the order of the influences, `skinCluster -influence`
@@ -2250,9 +2441,11 @@ Measured in Maya 2022 and 2025 on `rig`.
   another.
 - `bakeResults` leaves out a plug nothing drives. It keys each other plug
   at every sample of the range with the value
-  Maya gives it then, auto tangents, on a curve named as `setKeyframe`
-  names it, which takes the place of the connection that drove the plug,
-  and returns how many plugs it baked. `keyframe -timeChange -valueChange`
+  Maya gives it then, or for a plug an animation curve over time drives
+  directly with what the curve gives, neither rounded for a whole number nor
+  held in the limits of the plug. The keys have auto tangents, on a curve
+  named as `setKeyframe` names it, which takes the place of the connection
+  that drove the plug. It returns how many plugs it baked. `keyframe -timeChange -valueChange`
   and `keyTangent -inTangentType -outTangentType` answer both for each key
   in turn.
 - `joint -degreeOfFreedom` sets `jointTypeX`, `Y` and `Z`, and Maya
@@ -2473,9 +2666,16 @@ Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
   own space, tweaks added. A periodic curve's `cv[i]` counts its points
   once, Maya answers the last one past them. A surface's points in a file
   run along v first, the points a periodic surface repeats included.
-- `exactWorldBoundingBox`, with or without `-calculateExactly`, takes each
-  shape's own box to the world corner by corner, so a turned box is wider
-  than its points. Intermediate objects count, `-ignoreInvisible` leaves
+- `exactWorldBoundingBox` takes each shape's own box to the world corner by
+  corner, so a turned box is wider than its points. With
+  `-calculateExactly` Maya takes the points themselves only when the y axis
+  of the shape leans towards the z axis of the world, which is when cell 6
+  of its world matrix is above 0. That held for 391 of 400 random
+  placements of a cube. The 9 others have a negative cell 6 and still give
+  the points, each with cells 0 and 1 negative and cell 5 positive, where
+  other placements give the corners. Those placements are refused.
+  A locator keeps its own size about its placed centre. Intermediate
+  objects count, `-ignoreInvisible` leaves
   them out with what is hidden, a hidden parent included. A box of no
   point is `1e20` centimetres the wrong way round, in the scene's unit.
   Transforms with no shape add nothing.
@@ -2507,10 +2707,15 @@ Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
   `-boundingBox` takes the mesh's box to the world corner by corner, an
   empty mesh gives zeros. Component counts count what is selected, the
   components given must exist.
-- `polyListComponentConversion` names results on the transform, writes
-  consecutive indices as one range, and answers nothing for an
-  intermediate object. `-toVertexFace` of a face goes around the face. A
-  component past the last of its kind is no object.
+- `polyListComponentConversion` writes consecutive indices as one range,
+  and answers nothing for an intermediate object. `-toVertexFace` of a face
+  goes around the face. A component past the last of its kind is no object.
+  Each kind of component named is converted on its own. The result is what
+  the components touch. With `-internal` it is what touches nothing else of
+  the mesh, with `-border` the rest of what is touched, and an edge of one
+  face is on the border. Both raise `RuntimeError` "Cannot combine -inside
+  and -border". A mesh named whole gives `box.vtx[*]`, or
+  `box.vtxFace[*][*]`. `-fromVertexFace` alone keeps the other kinds too.
 - Maya reads a `.ma` mesh's `.ccls` before the colour sets it names, so the
   current colour set falls back to the first one. The `.mb` keeps it.
 - `group` goes under `-parent`, the world, or the closest node above
@@ -2592,7 +2797,8 @@ Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
 
 ### What commands answer about references
 
-Measured with references not loaded (`file -loadReferenceDepth "none"`).
+Measured with references not loaded (`file -loadReferenceDepth "none"`). What
+loading changes is in the next section.
 
 - A file referenced twice gets a copy number, `{1}` for the second
   reference in file order. `file -query -reference` and `referenceQuery
@@ -2650,6 +2856,171 @@ or `unlock`. A lock edit shows as `setAttr` with `-lock` but is a `lock` or
 `-successfulEdits` give every edit, `-topReference` gives the reference
 node itself, and `-dagPath` goes with `-nodes` alone, with `-editNodes` it
 raises `RuntimeError`.
+
+### References loaded, edited and removed
+
+Measured in Maya 2022 and 2025 on the scene `stage`, which references `prop`
+twice, itself with a reference, and with throwaway scenes.
+
+**Loading.** `ls` lists the nodes of the scene, then those of each reference
+in the order they were loaded, then those of nested ones. A reference loaded
+alone loads the references of its file that the file does not defer. When that
+file is a `.mb` this holds the first time only, for a reference just made.
+Loaded again it loads every one, but none when the reference was deferred or
+left unloaded as the file that makes it was opened.
+`loadReferenceDepth "topOnly"` loads none and `"all"` every one. Edits are made kind by kind, moves first, and an edit
+about a node or a plug the file lacks goes back to the first section. An edit
+finds its nodes by path, then by their last name when the path is not there,
+so that a local node moved since still holds what was under it. Values on
+default nodes and on nodes two files share are not taken from the referenced
+file, connections to them are.
+
+**Edits.** With the reference loaded, `referenceQuery -editStrings` shows the
+edits of the files above first, then those of the referenced file on its own
+references, then those made in the session. They are sorted by kind, 0 to 5
+then the locks, group by group. Names are those the nodes have now, so an edit
+of a referenced file names the local nodes above, from the namespace of its
+reference node (`|:shelf|root|ctl.size`). A connection between two references
+shows on both, one between a reference and one nested in it on both too.
+
+- A value set on a referenced node is one edit per attribute, a compound of
+  numbers as a whole (`-type "double3"`), or by child when a child is locked,
+  connected or set alone. A keyable added attribute adds ` -k 1`.
+- `addAttr` on a referenced node gives an edit of its value too, for numbers
+  of every kind, none for a string, a matrix or a message.
+- Breaking a connection of the file gives a `disconnectAttr` and a `setAttr`
+  of the value the plug keeps. Making it again drops the value and leaves a
+  `disconnectAttr` and a `connectAttr`.
+- A value set back to the one of the file, or to the default, stays an edit.
+- An attribute an edit adds goes with its edits. One of the file gives a
+  `deleteAttr`.
+- When a reference is unloaded, the number plugs of other references that it
+  drove count as set, until those references are loaded again.
+- `delete` of a referenced node does nothing and gives no error, `rename`
+  raises `RuntimeError`. Locking a node leaves no edit. A referenced node
+  cannot be parented to another referenced one, nor lose a parent its own
+  file gives it.
+- `connectAttr` into a plug the referenced file connects raises
+  `RuntimeError` "... already has an incoming connection from '...' in a
+  referenced file.", unless `-force`.
+- An edit about a nested reference names a node by the path through the foster
+  parent when it is about the reference itself, one nested in it or another
+  top reference.
+- `-lock on` shows on a plug a connection was made into while it was locked.
+
+What a value edit holds, by the kind of plug:
+
+| Plug | Edit |
+|---|---|
+| set over a curve or a constraint | the value with ` -av` while the plug holds it, for a child of a compound a line of its own after the compound (`rotateZ -av`). Once the plug is computed again the edit holds the computed value and no ` -av` |
+| driven and never set | none |
+| elements of a multi | `-s n` on a line of its own first when the multi has more than one element, inside the range when one range covers them all. Elements in a row make one range, by short names, but strings and `double3` which stay one by one |
+| vertices moved (`pt[a:b]`) | `-type "float3"`, but when one range that does not start at 0 holds every element and all were set whole |
+| made not keyable | ` -k 0`, with ` -cb 1` when shown in the channel box, only where it differs from the attribute's own state. An added attribute gives ` -k 1` or ` -cb 1`. The children of a compound come one by one after its value |
+
+`-editNodes` names a parent outside the reference as the referenced file does
+(`|..:node`) where `-editStrings` of a loaded reference says `|:node`. The
+edits a referenced file holds about its own references keep the order they
+have in that file, and the nodes of a nested reference the order of their own
+scene. A plug that lost a connection of the referenced file keeps its place
+in the plug order.
+
+**Unloading.** Local nodes under referenced ones go under
+`<refNode>fosterParent1`. An instance under one of them is added there, by
+`parent -s -nc -r -add "|loc|locShape" "copy"` for a `copy` that waits under
+the foster parent. Connections to referenced plugs become connections
+to placeholders, numbered from 1. Maya makes the `sharedReferenceNode` at the
+first unload, with one `sharedReference` connection per reference unloaded
+since, and it goes with the last reference. Edits about nodes under a nested
+reference name them by the path they have in the scene, those of the scene
+about nodes that wait under a foster parent by the path through it.
+
+`loadReference` with `-loadReferenceDepth "none"` unloads. A nested reference
+loaded again is unloaded first, so that the `sharedReferenceNode` is made
+then, and its nodes come last in `ls`. Its placeholders keep the values they
+had. A value held over a constraint goes once a load or an unload changes the
+connections it is computed from.
+
+**Removing edits.** `file -cleanReference` and `referenceEdit -removeEdits` on
+a reference that is not loaded leave the plugs its placeholders drove with
+their value, and one on another reference counts as set. Removing the parent
+edits puts the nodes of the scene that wait under the foster parent under the
+world, the last one first, renamed when the name is taken, and the foster
+parent stays. `cleanReference` and `-editCommand "setAttr"` leave them there.
+Either of the two nodes of a parent edit picks it.
+
+**Removing.** The connections of a loaded reference go, each plug keeps what
+it was given, and no other node goes along. A reference that is not loaded, or
+that holds local nodes, is unloaded first and its node deleted as `delete`
+would: a constraint left with no target goes, one with another target loses the
+target, its weight and the alias. The foster parent stays while it holds
+something. The namespace goes when nothing is left in it.
+
+**Making one.** The node takes the namespace or the prefix and `RN`, numbered
+from there. A namespace in use gets a number, but with
+`-mergeNamespacesOnClash`. With a prefix every node takes it and an
+underscore. A missing file gives `RuntimeError` and a reference that stays.
+
+What a plug keeps once its source goes:
+
+| Plug | Keeps |
+|---|---|
+| a number, a string | the value, but where Maya's node type resets the plug, which then goes back to its default |
+| an element of a multi that resets | goes, but in an element of another multi, where it keeps the value |
+| a single matrix (`offsetParentMatrix`, `inverseScale`...) | the matrix, stored in the file |
+| an element of a multi of matrices | goes |
+| the input of a `unitConversion` | the value when the source was loaded, else the node goes |
+
+A constraint loses a target once every connection into `target[n]` is broken,
+with its weight attribute, even a locked one. With no target or no weight,
+point gives `restTranslate`, orient and aim `restRotate`, parent both.
+
+**Names.** A node and a namespace cannot share a name: the one made last takes
+the next number after the highest either uses. A namespace that goes frees its
+name. `namespace -rename` of the namespace of a reference changes the
+reference and its edits, of a nested one it is refused.
+
+`file -query -reference` numbers files from the order the session made them,
+so copy numbers change once the scene opens again.
+
+### Files exported
+
+Measured in Maya 2022 and 2025 on every node of 14 scenes, selected alone.
+
+`file -exportSelected` writes the nodes selected with
+
+- all that is under them and every transform above them, by each path of an
+  instanced node,
+- what drives a node taken, and what drives that. A transform that drives
+  comes with all that is under it, a shape or a joint of a skin with what is
+  above it,
+- the shading groups of a shape taken, but `initialShadingGroup`, each with its
+  `materialInfo` and the light linker. A shading group does not bring its
+  members, another set does,
+- the deformer of a lattice taken.
+
+`defaultShaderList1`, `defaultTextureList1` and `ikSystem` give the nodes they
+list, another default node nothing, and the file then holds no node. A
+component gives no node either. The curves drawn on a surface, exported
+without it, go under the world.
+
+With `-preserveReferences`, a node of a reference brings its reference node
+with every edit, and the light linker when the reference has shading groups.
+Without it the nodes are written as the scene's own, their names keeping the
+namespace. `file -exportAll` writes the whole scene, its references kept only
+with that flag. Maya leaves out a reference that is not loaded with all it
+holds, and gives no warning.
+
+The file of a selection has none of the scene's own `fileInfo` keys. The one of
+the whole scene has them all, and `exportedFrom` with the path of the scene.
+The scene, its path and its selection stay as they were, and the command gives
+the path as it was given, with no extension added. The cameras and the layer
+managers a file lacks are made by Maya when it opens it.
+
+The errors, all `RuntimeError`, in the order Maya checks: nothing selected, no
+`-type`, a folder that does not exist, a file that exists without `-force`.
+
+### Members and components of sets
 
 `sets -query` lists the members of a set in an order of Maya's own, which
 differs between the `.mb` and the `.ma` of one scene. A member in a

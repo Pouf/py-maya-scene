@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
-import os
 import re
-from typing import TYPE_CHECKING, Any, Callable, List, Tuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, List, NamedTuple, Tuple
 
-from ..binary.scene_chunks import ReferenceEdits
-from .flags import check_flags, strings
+from ..binary.scene_chunks import NAMESPACE, ReferenceChunk, ReferenceEdits
+from ..dag_paths import last_name, path_parts
+from ..models.loaded import Loaded, Told, inward, outward
+from ..models.loading import expanded, placeholder
+from ..models.name_index import joined
+from ..models.node import Node
+from ..models.reference_saving import edit_path, live_edits
+from .flags import check_flags, single
+from .names import parses
 from .nodes import long_name
 
 if TYPE_CHECKING:
-    from ..binary.scene_chunks import ReferenceEdit, ReferenceEdits
-    from ..models.attribute import Attribute
-    from ..models.reference import Reference
+    from ..binary.scene_chunks import ReferenceEdit
     from ..models.scene import Scene
-    from .connections import Wiring
     from .names import Names
 
-_PLACEHOLDER = re.compile(r"(?:phl|placeHolderList)\[([0-9]+)\]")
 # A string, or a number between spaces, in the arguments of a `setAttr` edit
 _VALUE = re.compile(
     r'"[^"\\]*(?:\\.[^"\\]*)*"'
@@ -26,31 +29,139 @@ _VALUE = re.compile(
 )
 # What an edit shows, its command then the nodes and the attributes it names
 Shown = Tuple[str, List[str], List[str]]
+_NOT_FOUND = (
+    "Please specify a reference node, referenced file, or node from a referenced file."
+)
 
 
-def file_names(scene: Scene) -> list[tuple[Reference, str]]:
-    """The references the file makes, each with its path as stored and the
-    copy number Maya gives a file referenced before, as in `a.mb{1}`."""
-    counts: dict[str, int] = {}
+class Known(NamedTuple):
+    """A reference of the scene or of a file it loads. `value` is what the
+    file that makes it says, `loaded` its nodes, None while it is unloaded,
+    and `parent` the reference of the file that makes it."""
+
+    node: Node
+    value: ReferenceChunk
+    loaded: Loaded | None
+    parent: Loaded | None
+
+    @property
+    def space(self) -> str:
+        """The namespace its edits name nodes from."""
+        above = "" if self.parent is None else self.parent.space
+        return joined(above, self.value.node.lstrip(":").rpartition(":")[0])
+
+    @property
+    def namespace(self) -> str:
+        """The namespace of its nodes, empty for the root one."""
+        if self.value.flag != NAMESPACE:
+            return self.space
+        return joined(self.space, self.value.namespace.strip(":"))
+
+
+def all_references(names: Names) -> list[Known]:
+    """The references the scene makes, then those of the files it loads."""
+    scene = names.scene
+    held = {id(top.node): top for top in scene._loaded}
     found = []
+    tops = []
     for reference in scene.references:
-        count = counts.get(reference.path, 0)
-        counts[reference.path] = count + 1
-        copy = f"{{{count}}}" if count else ""
-        found.append((reference, reference.path + copy))
+        node = scene._find(reference.node.lstrip(":"))
+        if node is None:
+            continue
+        loaded = held.get(id(node))
+        found.append(Known(node, reference._record.value(), loaded, None))
+        if loaded is not None:
+            tops.append(loaded)
+    for top in tops:
+        for one in top.family():
+            for value, node in one.made:
+                found.append(Known(node, value, one.child(node), one))
     return found
 
 
-def find_reference(scene: Scene, name: str) -> tuple[Reference, str]:
-    """The reference a command names by its reference node or by its file,
-    with the path of the file as stored and its copy number."""
-    for reference, path in file_names(scene):
-        if name in (reference.node, path, os.path.expandvars(path)):
-            return reference, path
-    raise RuntimeError(
-        "Please specify a reference node, referenced file, or node from a "
-        "referenced file."
-    )
+def _copy_numbers(names: Names, references: list[Known]) -> list[int]:
+    """The copy number of each reference. Maya gives one the first number no
+    other reference of its file has, and it keeps it for the session."""
+    held = names.copies
+    names.copies = {}
+    used: dict[str, set[int]] = {}
+    for known in references:
+        entry = held.get(id(known.node))
+        if entry is not None and entry[0] is known.node:
+            # One given another file frees its number once that is loaded
+            used.setdefault(entry[1], set()).add(entry[2])
+            if entry[1] == known.value.path:
+                names.copies[id(known.node)] = entry
+    found = []
+    for known in references:
+        entry = names.copies.get(id(known.node))
+        if entry is None:
+            path = known.value.path
+            taken = used.setdefault(path, set())
+            number = 0
+            while number in taken:
+                number += 1
+            taken.add(number)
+            entry = names.copies[id(known.node)] = (known.node, path, number)
+        found.append(entry[2])
+    return found
+
+
+def file_names(names: Names) -> list[tuple[Known, str]]:
+    """Every reference with its path as stored and the copy number Maya
+    gives a file referenced before, as in `a.mb{1}`."""
+    references = all_references(names)
+    found = []
+    for known, number in zip(references, _copy_numbers(names, references)):
+        copy = f"{{{number}}}" if number else ""
+        found.append((known, known.value.path + copy))
+    return found
+
+
+def shown_file(known: Known, path: str) -> str:
+    """The file Maya shows for a path of `file_names`, the one that is loaded
+    when it is not the one the path gives."""
+    stored = known.value.path
+    if known.loaded is not None:
+        file = known.loaded.file
+        if file != Path(expanded(stored)):
+            return file.as_posix() + path[len(stored) :]
+    return expanded(path)
+
+
+def named_reference(
+    names: Names, name: str, listed: list[tuple[Known, str]] | None = None
+) -> tuple[Known, str] | None:
+    """The reference of a reference node or of a file, with the path of the
+    file as stored and its copy number. `listed` is what `file_names` gave."""
+    if listed is None:
+        listed = file_names(names)
+    for known, path in listed:
+        if name == known.node.name:
+            return known, path
+    file = expanded(name)
+    for known, path in listed:
+        if file == shown_file(known, path):
+            return known, path
+    return None
+
+
+def find_reference(
+    names: Names, name: str, listed: list[tuple[Known, str]] | None = None
+) -> tuple[Known, str]:
+    """The reference a command names by its reference node, by its file or
+    by one of its nodes, with its path."""
+    if listed is None:
+        listed = file_names(names)
+    found = named_reference(names, name, listed)
+    if found is None and parses(name):
+        for node, _ in names.find(name):
+            for one in listed:
+                if node._reference is not None and one[0].node is node._reference.node:
+                    found = one
+    if found is None:
+        raise RuntimeError(_NOT_FOUND)
+    return found
 
 
 def _number(match: re.Match[str]) -> str:
@@ -65,37 +176,94 @@ def _number(match: re.Match[str]) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
-def _placeholders(
-    names: Names, reference_node: str
-) -> dict[tuple[str, str], tuple[str, bool]]:
-    """What the file connects to each placeholder of the reference node, as
-    edits name the plug, and whether it takes the next free element."""
+def _held(names: Names, holder: Known) -> dict[int, tuple[Node, str, bool]]:
+    """What the placeholders of a reference node are connected to, a node
+    and its plug as edits name it, and whether that is the next free one of
+    a multi."""
     found = {}
-    for connection in names.scene._links_naming([reference_node]):
-        ends = (connection.source, connection.destination)
-        for end, other in (ends, ends[::-1]):
-            node_name, _, attribute = end.lstrip(":").partition(".")
-            match = _PLACEHOLDER.fullmatch(attribute)
-            if match is None:
-                continue
-            other_name, _, other_attribute = other.partition(".")
-            named = names.find(other_name)
-            if not named:
-                continue
-            node, path = named[0]
-            shown = path if node.is_dag else node.name
-            plug = f"{shown}.{long_name(node, other_attribute)}"
-            found[(node_name, match[1])] = (plug, connection.next_available)
+    scene = names.scene
+    for index, record, other in scene._placeholder_links(holder.node):
+        name, _, attribute = other.partition(".")
+        named = names.find(name)
+        if not named:
+            continue
+        node, path = named[0]
+        shown = inward(path if node.is_dag else node.name, holder.space)
+        plug = f"{shown}.{long_name(node, attribute)}"
+        found[index] = (node, plug, record.next_available)
     return found
 
 
-def _local(
-    placeholders: dict[tuple[str, str], tuple[str, bool]], placeholder: str
-) -> tuple[str, bool] | None:
-    """What the file connects to a placeholder, None when nothing is."""
-    node_name, _, attribute = placeholder.partition(".")
-    match = _PLACEHOLDER.fullmatch(attribute)
-    return placeholders.get((node_name, match[1] if match is not None else ""))
+def _joins_a_node_of(
+    names: Names, holder: Known, edit: ReferenceEdit, about: Loaded
+) -> bool:
+    """Whether an edit puts a node under another, or connects or disconnects
+    two, one of them of `about`."""
+    for word in edit.strings[:2] if edit.kind == 0 else edit.plugs:
+        path = word.partition(".")[0]
+        for node, _ in names.find(outward(last_name(path), holder.space)):
+            if node._reference is about:
+                return True
+    return False
+
+
+def _stored_edits(
+    names: Names, holder: Known, node: Node, about: Loaded | None = None
+) -> list[Told]:
+    """The edits of a reference that wait in the node of `holder`, itself
+    or the reference of a file above it. With `about`, those that join a node
+    of that loaded reference, from it or from one under it."""
+    edits = holder.node.attr("ed").value
+    if not isinstance(edits, ReferenceEdits):
+        return []
+    owner = inward(node.name, holder.space)
+    held = _held(names, holder)
+    found = []
+    for group_node, edit in edits.all_edits():
+        if group_node != owner and (about is None or holder.node is not node):
+            continue
+        other = None
+        next_available = False
+        if edit.kind == 5 and edit.side:
+            index = placeholder(edit.placeholders[0].partition(".")[2])
+            end = None if index is None else held.get(index)
+            if end is None:
+                # Maya shows none the file connects to nothing
+                continue
+            _, other, next_available = end
+            if about is not None and end[0]._reference is not about:
+                continue
+        elif about and not _joins_a_node_of(names, holder, edit, about):
+            continue
+        found.append(Told(edit, other, next_available))
+    return found
+
+
+# Edit kind > the strings that Maya tells the present place of
+_PLACED = {0: (1,), 3: (0, 1), 5: ()}
+
+
+def _placed(scene: Scene, told: Told, space: str, about: Loaded) -> Told:
+    """An edit `about` a reference that a referenced file made, its nodes in
+    the namespace `space`, with the nodes under what the scene has put them under. Maya
+    leaves the node an edit moves and the ends that are named in a connection
+    as the file says."""
+    edit = told.edit
+    outside = joined(space, told.outside or "")
+    strings = list(edit.strings)
+    for position in _PLACED.get(edit.kind, (0,)):
+        if not strings[position].startswith("|"):
+            continue
+        first = path_parts(strings[position].partition(".")[0])[2]
+        node = scene._known(outward(first, outside))
+        if node is not None and node.parent is not None:
+            above = inward(edit_path(scene, node.parent, about), outside)
+            strings[position] = above + strings[position]
+    other = told.other
+    if told.joined is not None and other is not None:
+        other = f"{inward(told.joined.path, outside)}.{other.partition('.')[2]}"
+    placed = edit._replace(strings=strings)
+    return told._replace(edit=placed, other=other, named=edit.strings)
 
 
 def _plugs(plugs: list[str]) -> tuple[list[str], list[str]]:
@@ -109,63 +277,61 @@ def _plugs(plugs: list[str]) -> tuple[list[str], list[str]]:
     return nodes, attributes
 
 
-def _shown(
-    edit: ReferenceEdit, placeholders: dict[tuple[str, str], tuple[str, bool]]
-) -> Shown | None:
-    """An edit as `referenceQuery` shows it. Maya shows none for a
-    connection whose placeholder the file connects to nothing."""
+def _shown(told: Told) -> Shown:
+    """An edit as `referenceQuery` shows it. The nodes are those a
+    referenced file names."""
+    edit = told.edit
     kind = edit.kind
     words = edit.strings
+    named = told.named or words
     if kind == 0:
         node, parent, flags = words
-        return f'parent {flags}"{node}" "{parent}"', [node, parent], []
+        return f'parent {flags}"{node}" "{parent}"', list(named[:2]), []
     if kind == 1:
         node, long, short, arguments = words
+        if arguments.startswith(" -e "):
+            node = f"{node}.{long}"
         command = f"addAttr -longName {long} -shortName {short}{arguments} {node}"
-        return command, [node], [long]
+        return command, [named[0]], [long]
     if kind == 2:
         node, attribute, arguments = words
         arguments = _VALUE.sub(_number, arguments)
-        return f"setAttr {node}.{attribute}{arguments}", [node], [attribute]
+        return f"setAttr {node}.{attribute}{arguments}", [named[0]], [attribute]
     if kind == 3:
         source, destination, flags = words
         if flags:
             flags += " "
-        nodes, attributes = _plugs([source, destination])
+        nodes, attributes = _plugs(list(named[:2]))
         command = f'disconnectAttr {flags}"{source}" "{destination}"'
         return command, nodes, attributes
     if kind == 4 and not words[2]:
         node, attribute, _ = words
-        return f'deleteAttr "{node}.{attribute}"', [node], [attribute]
+        return f'deleteAttr "{node}.{attribute}"', [named[0]], [attribute]
     if kind in (8, 9):
         node, attribute = words
         state = "on" if kind == 8 else "off"
-        return f"setAttr {node}.{attribute} -lock {state} ", [node], [attribute]
+        return f"setAttr {node}.{attribute} -lock {state} ", [named[0]], [attribute]
     if kind != 5:
         raise NotImplementedError(f"a reference edit of kind {kind}")
-    flags = ""
-    if edit.side == 0 and not words[5]:
+    flags = f' -referenceDest "{words[-1]}"' if words[-1] else ""
+    if edit.side == 0:
+        source, destination = edit.plugs
+    elif told.other is None:
+        # The scene lacks the other node
         source, destination = words[1:3]
     else:
-        local = _local(placeholders, words[2])
-        if local is None:
-            return None
-        if edit.side == 3:
-            source, destination = words[1], local[0]
-            if words[3]:
-                flags += f' -referenceDest "{words[3]}"'
-            if local[1]:
-                flags += " -nextAvailable"
-        elif edit.side == 4 and not words[3] and not local[1]:
-            source, destination = local[0], words[1]
-        else:
-            raise NotImplementedError("a connection edit of this shape")
+        ends = (edit.plugs[0], told.other)
+        source, destination = ends if edit.side in (1, 3) else ends[::-1]
+    if told.next_available:
+        flags += " -nextAvailable"
+    if told.locked:
+        flags += " -lock on"
     nodes, attributes = _plugs([source, destination])
     return f'connectAttr "{source}" "{destination}"{flags}', nodes, attributes
 
 
 # Reference edit kind > the command `referenceQuery -editCommand` names it by
-_EDIT_COMMANDS = {
+EDIT_COMMANDS = {
     0: "parent",
     1: "addAttr",
     2: "setAttr",
@@ -177,168 +343,60 @@ _EDIT_COMMANDS = {
 }
 
 
-def _edits(
-    names: Names, reference: Reference, command: str | None
-) -> list[tuple[str, Shown]]:
-    """The edits the file holds for a reference, in file order, each with
-    the command it is an edit of, those of `command` only when given."""
-    placeholders = _placeholders(names, reference.node)
-    found = []
-    for node, record in names.scene._edit_records():
-        edits = record.get_value() if node.name == reference.node else None
-        if not isinstance(edits, ReferenceEdits):
-            continue
-        for section in edits.sections:
-            for node, group in section:
-                if node != reference.node:
-                    # Edits on the references of the referenced file are
-                    # those of reference nodes Maya has once it is loaded
-                    continue
-                for edit in group:
-                    if command is not None and _EDIT_COMMANDS.get(edit.kind) != command:
-                        continue
-                    shown = _shown(edit, placeholders)
-                    if shown is not None:
-                        found.append((_EDIT_COMMANDS[edit.kind], shown))
+def _holders(known: Known) -> list[Known]:
+    """The references whose node may hold edits of one, itself and those of
+    the files above it."""
+    found = [known]
+    above = known.parent
+    while above is not None:
+        found.append(Known(above.node, above.value, above, above.parent))
+        above = above.parent
     return found
 
 
-def _ends(edit: ReferenceEdit) -> list[tuple[str, str | None]]:
-    """The nodes an edit is about, each with its attribute if it names one."""
-    texts = edit.strings
-    if edit.kind == 0:
-        return [(texts[0], None)]
-    if edit.kind in (3, 5):
-        plugs = texts[:2] if edit.kind == 3 else texts[1:2]
-        if edit.kind == 5 and edit.side == 0:
-            plugs = texts[1:3]
-        found: list[tuple[str, str | None]] = []
-        for plug in plugs:
-            node, _, attribute = plug.partition(".")
-            found.append((node, attribute))
-        return found
-    return [(texts[0], texts[1])]
-
-
-def _named_by(target: str, node: str, attribute: str | None) -> bool:
-    """Whether a name a command gives, of a node or a plug, by its path or
-    the end of it, is that of a node of an edit."""
-    wanted, dot, plug = target.partition(".")
-    if dot and plug != attribute:
-        return False
-    if wanted.startswith("|"):
-        return wanted == node
-    return node.lstrip("|") == wanted or node.endswith("|" + wanted)
-
-
-def reference_edit(
-    names: Names,
-    wiring: Callable[[], Wiring],
-    args: tuple[Any, ...],
-    flags: dict[str, Any],
-) -> None:
-    """`referenceEdit -removeEdits` drops the edits a file holds for a
-    reference, those of a reference node, of a node or of a plug, of one
-    `editCommand` or of all. A file's references are not loaded, and Maya
-    then counts every edit as successful, so `successfulEdits` picks them
-    and `failedEdits` none."""
-    handled = (
-        "removeEdits",
-        "failedEdits",
-        "successfulEdits",
-        "editCommand",
-        "onReferenceNode",
-    )
-    check_flags("referenceEdit", flags, handled)
-    if not flags.get("removeEdits"):
-        raise NotImplementedError(f"referenceEdit with {sorted(flags)}")
-    scene = names.scene
-    references = {reference.node for reference, _ in file_names(scene)}
-    only = flags.get("onReferenceNode")
-    if only is not None and only not in references:
-        raise RuntimeError("'-orn/-onReferenceNode' requires a valid reference node.")
-    command = flags.get("editCommand")
-    known = set(_EDIT_COMMANDS.values()) - {"lock", "unlock"}
-    if command is not None and command not in known:
-        raise NotImplementedError(f"referenceEdit -editCommand {command}")
-    targets = []
-    for target in strings(args):
-        node_name = target.partition(".")[0]
-        if node_name not in references and names.find(node_name):
-            if command in (None, "connectAttr", "disconnectAttr"):
-                # Maya then drops more than the connections of that plug
-                raise NotImplementedError(f"referenceEdit of {target}, a local node")
+def _told_below(names: Names, maker: Loaded, about: Loaded) -> list[Told]:
+    """The edits about the nodes of a loaded reference that join those of the
+    references `maker` makes, those that wait too."""
+    found = []
+    for value, node in maker.made:
+        child = maker.child(node)
+        if child is None:
+            first, *others = _holders(Known(node, value, None, maker))
+            for holder in [*others, first]:
+                found += _stored_edits(names, holder, node, about)
             continue
-        targets.append(target)
-    if not flags.get("successfulEdits"):
-        return
-    changed, loose = _dropped(scene, only, command, targets)
-    if loose:
-        _free_placeholders(names, wiring(), references, loose)
-    for attribute, edits in changed:
-        attribute._store(edits)
+        if maker is about:
+            for one in child.told_above:
+                found.append(_placed(names.scene, one, about.space, about))
+        found += _told_below(names, child, about)
+    return found
 
 
-def _dropped(
-    scene: Scene, only: str | None, command: str | None, targets: list[str]
-) -> tuple[list[tuple[Attribute, ReferenceEdits]], set[str]]:
-    """Take the edits picked out of the edits of the scene. Returns the
-    attributes to store again with their edits, and the placeholders the
-    connection edits taken went through."""
-    changed = []
-    loose: set[str] = set()
-    for attribute, edits in scene.reference_edits():
-        gone = False
-        for section in edits.sections:
-            for group_node, group in section:
-                if only is not None and group_node != only:
-                    continue
-                kept = []
-                for one in group:
-                    wanted = command is None or _EDIT_COMMANDS.get(one.kind) == command
-                    if not (wanted and _picked(one, group_node, targets)):
-                        kept.append(one)
-                        continue
-                    gone = True
-                    if one.kind == 5:
-                        held = one.strings[3:5] if one.side == 0 else one.strings[2:3]
-                        loose.update(held)
-                group[:] = kept
-        if gone:
-            changed.append((attribute, edits))
-    return changed, loose
-
-
-def _free_placeholders(
-    names: Names, wiring: Wiring, references: set[str], loose: set[str]
-) -> None:
-    """The placeholders of the connections dropped lose what they held."""
-    records = []
-    owners = {text.partition(".")[0] for text in loose}
-    for name in sorted(owners & references):
-        node, _ = names.one(name)
-        for position, source, destination in list(wiring.entries(node)):
-            held = False
-            for plug in (source, destination):
-                match = _PLACEHOLDER.fullmatch(plug.attribute)
-                if plug.node is node and match is not None:
-                    held = held or f"{name}.placeHolderList[{match[1]}]" in loose
-            record = wiring.record(position)
-            if held and record is not None:
-                records.append(record)
-                wiring.drop(position)
-    if records:
-        names.scene._disconnect_all(records)
-
-
-def _picked(edit: ReferenceEdit, group_node: str, targets: list[str]) -> bool:
-    for target in targets:
-        if target == group_node:
-            return True
-        for node, attribute in _ends(edit):
-            if _named_by(target, node, attribute):
-                return True
-    return False
+def _edits(names: Names, known: Known, flags: dict[str, Any]) -> list[Shown]:
+    """The edits of a reference, those of the files that lead to it before
+    those of the scene, the ones of `editCommand` only when given. While the
+    reference is not loaded Maya gives every edit as failed and as
+    successful."""
+    told = []
+    loaded = known.loaded
+    if loaded is not None and flags.get("successfulEdits", True):
+        # Those of its own file, about the references under it, come last
+        maker = loaded.parent
+        for one_file in loaded.told:
+            space = "" if maker is None else maker.space
+            told += [_placed(names.scene, one, space, loaded) for one in one_file]
+            maker = None if maker is None else maker.parent
+        told += _told_below(names, loaded, loaded)
+        told += live_edits(names.scene, loaded)
+    if loaded is None or flags.get("failedEdits"):
+        for holder in _holders(known):
+            told += _stored_edits(names, holder, known.node)
+    command = flags.get("editCommand")
+    found = []
+    for one in told:
+        if command is None or EDIT_COMMANDS.get(one.edit.kind) == command:
+            found.append(_shown(one))
+    return found
 
 
 _QUERY_FLAGS = (
@@ -348,6 +406,7 @@ _QUERY_FLAGS = (
     "shortName",
     "referenceNode",
     "namespace",
+    "parentNamespace",
     "parent",
     "child",
     "isLoaded",
@@ -365,53 +424,104 @@ _QUERY_FLAGS = (
 )
 
 
+def _related(
+    listed: list[tuple[Known, str]], known: Known, flags: dict[str, Any]
+) -> list[tuple[Known, str]]:
+    """The references asked about, that of the file that makes this one with
+    `parent`, those its file makes with `child`, else itself."""
+    if flags.get("child"):
+        made = known.loaded.made if known.loaded is not None else []
+        wanted = [node for _, node in made]
+    elif flags.get("parent"):
+        wanted = [] if known.parent is None else [known.parent.node]
+    else:
+        wanted = [known.node]
+    found = []
+    for node in wanted:
+        found += [one for one in listed if one[0].node is node]
+    return found
+
+
+def _path_text(path: str, flags: dict[str, Any]) -> str:
+    """The path of a reference as its flags ask it."""
+    if flags.get("withoutCopyNumber"):
+        path = re.sub(r"\{[0-9]+\}$", "", path)
+    if flags.get("shortName"):
+        path = re.split(r"[/\\]", path)[-1]
+    return path
+
+
 def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     check_flags("referenceQuery", flags, _QUERY_FLAGS)
-    (name,) = strings(args)
+    name = single("referenceQuery", args)
     if flags.get("isNodeReferenced"):
-        names.one(name)
-        # A file holds its own nodes, those of a reference are in its file
-        return False
+        if not parses(name) and named_reference(names, name) is not None:
+            raise RuntimeError(f"No object matches name: {name}")
+        node, _ = names.one(name)
+        return node.is_referenced
     if flags.get("dagPath") and not flags.get("nodes"):
         raise RuntimeError(
             "The 'dp/dagPath' flag cannot be used without the 'n/nodes' flag."
         )
-    reference, path = find_reference(names.scene, name)
+    if flags.get("filename") and flags.get("topReference"):
+        raise RuntimeError(
+            "The 'tr/topReference' flag can not be used with the 'f/filename' flag."
+        )
+    listed = file_names(names)
+    known, _ = find_reference(names, name, listed)
     if flags.get("filename"):
-        if flags.get("withoutCopyNumber"):
-            path = reference.path
-        if not flags.get("unresolvedName"):
-            path = os.path.expandvars(path)
-        if flags.get("shortName"):
-            path = re.split(r"[/\\]", path)[-1]
-        return path
+        related = _related(listed, known, flags)
+        if flags.get("parent") and not related:
+            # The scene makes a top reference
+            scene_path = names.scene.path
+            if scene_path is None:
+                raise NotImplementedError("referenceQuery -parent of an unsaved scene")
+            return _path_text(scene_path.resolve().as_posix(), flags)
+        paths = []
+        for one, path in related:
+            if not flags.get("unresolvedName"):
+                path = shown_file(one, path)
+            paths.append(_path_text(path, flags))
+        if flags.get("child"):
+            return paths or None
+        return paths[0]
     if flags.get("referenceNode"):
-        if flags.get("parent") or flags.get("child"):
-            # The file makes the reference, and Maya knows the references of
-            # a referenced file once it is loaded
-            return None
-        # Also the top reference, which the file makes
-        return reference.node
+        if flags.get("topReference"):
+            return (
+                known.node.name if known.parent is None else known.parent.top.node.name
+            )
+        nodes = [one.node.name for one, _ in _related(listed, known, flags)]
+        if flags.get("child"):
+            return nodes or None
+        return nodes[0] if nodes else None
     if flags.get("namespace"):
-        if not reference.prefixed:
-            # The namespace exists once the reference is loaded
-            raise RuntimeError("Cannot find the associated namespace.")
-        return ":"
+        space = known.namespace
+        if known.loaded is None and known.value.flag == NAMESPACE:
+            # The namespace exists once the reference was loaded or made
+            if not names.scene._names().is_space(space):
+                raise RuntimeError("Cannot find the associated namespace.")
+        return space.rpartition(":")[2] if flags.get("shortName") else f":{space}"
+    if flags.get("parentNamespace"):
+        return [known.space]
     if flags.get("isLoaded"):
-        return False
+        return known.loaded is not None
     if flags.get("nodes"):
-        return None
-    listed: list[str] = []
-    # While the reference is not loaded Maya gives every edit as failed and
-    # as successful, so `failedEdits` and `successfulEdits` keep them all
-    asked = flags.get("editCommand")
-    for _, (command, nodes, attributes) in _edits(names, reference, asked):
+        if known.loaded is None:
+            return None
+        nodes = []
+        for node in known.loaded.nodes:
+            # Maya spells out the paths of instances only
+            spelled = flags.get("dagPath") and len(node.paths) > 1
+            nodes.append(node.path if spelled else node.name)
+        return nodes
+    if not any(flags.get(flag) for flag in ("editStrings", "editNodes", "editAttrs")):
+        raise RuntimeError("One of the flags that ask for something must be used.")
+    told = []
+    for command, edited, attributes in _edits(names, known, flags):
         if flags.get("editStrings"):
-            listed.append(command)
+            told.append(command)
         elif flags.get("editNodes"):
-            listed += nodes
-        elif flags.get("editAttrs"):
-            listed += attributes
+            told += edited
         else:
-            raise NotImplementedError("referenceQuery with none of its handled flags")
-    return listed
+            told += attributes
+    return told

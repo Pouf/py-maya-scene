@@ -12,9 +12,9 @@ from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import ARRAY_SIZES, COMPOUND, float32_or_infinity
 from ..convert.common import TAG_TYPES
 from ..data.command_flags import COMMAND_FLAGS
-from ..data.node_types import DEFAULT_NODES
 from ..mel import number_literal, quote
-from ..models.rename import _check_free, numbered
+from ..models.reference_saving import Given, placeholder_value, write_placeholder
+from ..models.rename import _check_free
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
 from ..resolvers.default_nodes import STARTUP_NODES
@@ -27,7 +27,7 @@ from ..storage.ma import (
     AddAttr,
     attr_from_addattr,
 )
-from ..units import round_half_away, scene_value
+from ..units import TICKS_PER_SECOND, round_half_away, scene_value
 from .attributes import (
     _ANY_KINDS,
     _child,
@@ -36,9 +36,12 @@ from .attributes import (
     _enum_fields,
     _limits,
     _own_limits,
+    _passed,
     _plug,
     default_values,
     get_attr,
+    holds,
+    internal,
     locked,
     locked_above,
     locked_around,
@@ -48,19 +51,21 @@ from .attributes import (
     within_limits,
 )
 from .connections import CONVERSIONS, Plug, instanced, plug_at
-from .flags import check_flags, strings
+from .flags import check_flags, single, strings
 from .names import in_namespace
 from .nodes import (
     check_plug,
+    first_of,
     has_attribute,
     having,
     indexed,
     is_a,
     is_startup,
     long_name,
+    spread,
     unaliased,
 )
-from .scenes import namespaces
+from .primitives import Created
 
 if TYPE_CHECKING:
     from ..binary.scene_chunks import Attr
@@ -128,8 +133,8 @@ def _number(plug: Attribute, name: str, value: Any, clamp: bool) -> Any:
 def _numbers(
     attribute: Attribute, name: str, values: tuple[Any, ...], clamp: bool
 ) -> Any:
-    """The value `setAttr` gives a number or a compound of numbers. Maya
-    reads one number per child and leaves out what comes after."""
+    """The value `setAttr` gives a number or a compound of numbers, one
+    number per child."""
     spec = attribute.spec
     assert spec is not None  # the caller found the attribute numeric
     plugs = _numbers_of(attribute)
@@ -142,7 +147,19 @@ def _numbers(
                 f"setAttr: Error reading data element number {position + 1}: {given}"
             )
         found.append(_number(plug, name, given, clamp))
+    _check_count(values, len(plugs))
     return found[0] if spec.kind in NUMBER_KINDS else tuple(found)
+
+
+def _check_count(values: tuple[Any, ...], size: int) -> None:
+    """Refuse the values past the `size` a plug takes. Maya passes over the
+    first of them."""
+    unused = len(values) - size - 1
+    if unused > 0:
+        raise RuntimeError(
+            "setAttr: Too much data was provided. The last"
+            f" {unused} elements were not used."
+        )
 
 
 def _unread(position: int, value: Any = None) -> RuntimeError:
@@ -182,6 +199,8 @@ def _matrix(values: tuple[Any, ...], single: bool) -> list[float]:
     numbers = list(given) if isinstance(given, (list, tuple)) else list(values[:16])
     if len(numbers) != 16 or not all(_is_number(number) for number in numbers):
         raise _unread(1, given)
+    if given is numbers[0]:
+        _check_count(values, 16)
     if single:
         return [float32_or_infinity(float(number)) for number in numbers]
     return [float(number) for number in numbers]
@@ -215,6 +234,8 @@ def _data(
     """The value `setAttr -type` gives an attribute of data."""
     assert attribute.spec is not None  # the caller read its kind
     kind = attribute.spec.kind
+    if type_name in _NUMBER_TYPES and kind == "data":
+        raise NotImplementedError(f"setAttr of {name}, {type_name} data")
     if type_name != ("matrix" if kind == "fltMatrix" else kind):
         raise RuntimeError(
             f"setAttr: The attribute '{name}' does not accept data of type '{type_name}'."
@@ -233,6 +254,7 @@ def _data(
             and not isinstance(value, str)
         ):
             raise NotImplementedError("setAttr of a string from another kind of value")
+        _check_count(values, 1)
         return str(value)
     if kind == "stringArray":
         count = values[0]
@@ -280,13 +302,11 @@ def _set_value(
     path = attribute._path
     shown = [part for part in path[:-1] if part[1] is not None]
     plug = f"{node.name}.{long_name(node, path_name([*shown, path[-1]]))}"
-    computed = None
+    held = []
     under = False
     for driven, source in _drivers(wiring, attribute):
-        if is_a(source.node, "animCurve"):
-            computed = "animated"
-        elif is_a(source.node, "constraint"):
-            computed = "constrained"
+        if holds(wiring, source):
+            held.append(driven)
         elif len(driven._path) > len(attribute._path):
             under = True
         else:
@@ -295,9 +315,14 @@ def _set_value(
         raise RuntimeError(_LOCKED.format(plug))
     if under or locked_around(attribute):
         raise RuntimeError(_CHILD_LOCKED.format(plug))
-    if computed is not None:
-        # Maya keeps the value until it computes the plug again
-        raise NotImplementedError(f"setAttr on {name}, which is {computed}")
+    if is_a(node, "animCurve") and spec.short_name == "i":
+        # Kept for the session, and a curve over time reads the time again
+        if not node.type.startswith("animCurveT"):
+            wiring.held.changed(node, "i")
+            wiring.held.hold(
+                wiring, attribute, _numbers(attribute, name, values, False)
+            )
+        return
     if not spec.storable:
         # Maya takes the value and computes the plug again
         raise NotImplementedError(f"setAttr on {name}, which Maya computes")
@@ -322,13 +347,48 @@ def _set_value(
     else:
         value = _data(attribute, name, values, type_name)
     try:
-        attribute._write(value)
+        if held:
+            _hold(wiring, attribute, held, value)
+        else:
+            attribute._write(value)
     except ValueError as error:
         raise RuntimeError(f"setAttr: {error}") from None
     for short in spec.children or (spec.short_name,):
+        wiring.held.changed(node, short)
         limit = _LIMIT.fullmatch(short)
         if limit is not None and node.is_transform:
             _bring_within(wiring, node.attr(limit[1]))
+
+
+def _hold(
+    wiring: Wiring, attribute: Attribute, driven: list[Attribute], value: Any
+) -> None:
+    """Show the numbers set on a plug that curves or constraints drive, in
+    place of what they give, and store those of the children nothing drives.
+    A plug driven through its compound stays as it is."""
+    assert attribute.spec is not None  # its numbers were read
+    if not attribute._is_numeric():
+        raise NotImplementedError(f"setAttr on {attribute}, which is driven")
+    paths = [plug._path for plug in driven]
+    if attribute.spec.children:
+        if attribute._path in paths:
+            return
+        given = []
+        for name, number in zip(attribute.spec.children, value):
+            given.append((_child(attribute, name), number))
+    else:
+        given = [(attribute, value)]
+    for plug, number in given:
+        if plug._path in paths:
+            if len(given) > 1 and number == resolved(wiring, plug):
+                # Maya holds nothing for a number the plug has
+                continue
+            kind = plug.spec.kind if plug.spec is not None else None
+            stored = plug._to_file(number, plug.spec, True, True)
+            plug.node._touch(plug, over=True)
+            wiring.held.hold(wiring, plug, plug._convert(stored, kind, True))
+        elif len(given) > 1:
+            plug._write(number)
 
 
 def _bring_within(wiring: Wiring, plug: Attribute) -> None:
@@ -339,6 +399,7 @@ def _bring_within(wiring: Wiring, plug: Attribute) -> None:
     kept = within_limits(plug, plug.value)
     if kept != plug.value:
         plug._write(kept)
+        wiring.held.changed(plug.node, plug._path[-1][0])
 
 
 def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
@@ -351,6 +412,10 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
     name, values = args[0], args[1:]
     if "." not in name:
         raise RuntimeError("setAttr: No attribute was specified.")
+    plugs = spread(wiring.names, (name,))
+    if len(plugs) > 1:
+        _set_several(wiring, strings(plugs), values, flags)
+        return
     try:
         attribute = _plug(wiring.names, name)
     except ValueError as error:
@@ -363,6 +428,16 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
         # Maya then sets no value either
         raise RuntimeError(
             f"Attribute '{name}' is from a locked node, so it cannot be locked."
+        )
+    changed = "keyable" in flags and bool(flags["keyable"]) != attribute.keyable
+    if "channelBox" in flags:
+        changed = changed or bool(flags["channelBox"]) != attribute.channel_box
+    if changed:
+        _check_shown(attribute, name)
+    if values and attribute.name == "wgt" and is_a(attribute.node, "animCurve"):
+        plug = f"{wiring.names.name(attribute.node)}.weightedTangents"
+        raise RuntimeError(
+            f"setAttr: The attribute '{plug}' should be set with the keyTangent command."
         )
     if values:
         _set_value(wiring, attribute, name, values, flags)
@@ -389,6 +464,51 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
             _keep_keyable(one, bool(flags["keyable"]))
 
 
+def _check_shown(attribute: Attribute, name: str) -> None:
+    """Refuse to change whether the plug of a referenced file is keyable."""
+    node = attribute.node
+    if not node.is_referenced:
+        return
+    changes = node._changes
+    added = [] if changes is None else changes.added
+    if long_name(node, attribute.name.partition(".")[0]) not in added:
+        raise RuntimeError(
+            f"setAttr: The attribute '{name}' is from a referenced file, thus the"
+            " keyable state cannot be changed."
+        )
+
+
+def _set_several(
+    wiring: Wiring, words: list[str], values: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    """`setAttr` of the plugs a pattern stands for, the numbers given shared
+    out in the order of the plugs."""
+    plugs = [_plug(wiring.names, word) for word in words]
+    if values and ("type" in flags or not all(_is_number(v) for v in values)):
+        raise NotImplementedError(f"setAttr of {words[0]} and more with a type")
+    size = max(len(plugs[0].spec.children) if plugs[0].spec else 0, 1)
+    if values and len(values) < size * len(plugs):
+        raise RuntimeError(
+            "setAttr: Not enough data was provided. The last 0 items will be skipped."
+        )
+    if values:
+        # Refused before a plug changes
+        _check_count(values, size * len(plugs))
+        for place, (word, plug) in enumerate(zip(words, plugs)):
+            children = plug.spec.children if plug.spec else ()
+            for one in [plug, *(plug.node.attr(name) for name in children)]:
+                if locked(wiring, one) or wiring.into(one) is not None:
+                    raise RuntimeError(
+                        f"setAttr: The attribute '{word}' is locked or connected and"
+                        " cannot be modified."
+                    )
+            if plug._is_numeric():
+                given = values[place * size : (place + 1) * size]
+                _numbers(plug, word, given, bool(flags.get("clamp")))
+    for place, word in enumerate(words):
+        set_attr(wiring, (word, *values[place * size : (place + 1) * size]), flags)
+
+
 def _keep_keyable(attribute: Attribute, keyable: bool) -> None:
     """Maya keeps whether an attribute a node was given is keyable with
     the attribute itself, in its `addAttr`."""
@@ -404,17 +524,19 @@ def _keep_keyable(attribute: Attribute, keyable: bool) -> None:
 
 def _free_name(scene: Scene, node: Node, name: str) -> str:
     """`name`, or the name Maya gives in its place when a node has it, with
-    the next free number at its end."""
+    the next number at its end. The node's own number counts when it has
+    shapes."""
     names = scene._names()
-
-    def taken(name: str) -> bool:
+    taken = names.is_space(name)
+    if not taken:
         try:
             _check_free(names, node, name)
         except ValueError:
-            return True
-        return False
-
-    return numbered(name, taken)
+            taken = True
+    if not taken:
+        return name
+    shaped = node.is_transform and any(c._is_shape for c in scene._child_nodes(node))
+    return names.numbered(name, without=None if shaped else node)
 
 
 # The words of MEL Maya gives no node, measured in Maya 2022 and 2025
@@ -429,10 +551,10 @@ MEL_WORDS = frozenset(
 
 def legal_name(text: str) -> str:
     """The name Maya makes of the one a command is given. A character names
-    cannot have becomes `_`, digits at the start go, and a word of MEL gets
-    a number as a name that is taken does."""
+    cannot have becomes `_`, those at the start go with the digits, and a
+    word of MEL gets a number as a name that is taken does."""
     namespace, _, name = text.lstrip("|").rpartition(":")
-    name = re.sub(r"[^A-Za-z0-9_]", "_", name).lstrip("0123456789")
+    name = re.sub(r"[^A-Za-z0-9_]", "_", re.sub(r"^[^A-Za-z_]+", "", name))
     if not name:
         raise RuntimeError("New name has no legal characters.")
     namespace = namespace.strip(":")
@@ -444,12 +566,21 @@ def legal_name(text: str) -> str:
     return f"{namespace}:{name}" if namespace else name
 
 
+def asked_name(names: Names, text: str) -> str:
+    """The name Maya makes of the one a command is given, in the current
+    namespace. `#` at the end stands for the next number."""
+    if text.endswith("#"):
+        stem = in_namespace(names, legal_name(text[:-1]))
+        return names.scene._names().numbered(stem)
+    return in_namespace(names, legal_name(text))
+
+
 def _new_name(names: Names, text: str) -> str:
     """The name Maya makes of the one `rename` is given, without a namespace
     the scene lacks."""
-    name = in_namespace(names, legal_name(text))
+    name = asked_name(names, text)
     namespace, _, short = name.rpartition(":")
-    if namespace and namespace not in namespaces(names):
+    if namespace and not names.scene._names().is_space(namespace):
         return short
     return name
 
@@ -467,12 +598,14 @@ def rename(
     words = strings(args)
     if len(words) != 2:
         raise RuntimeError("No valid object to rename was specified.")
+    if len(spread(names, (words[0],))) > 1:
+        raise RuntimeError("Too many objects specified for rename.")
     try:
         node, _ = names.one(words[0])
     except (ValueError, TypeError):
         raise RuntimeError(f"Invalid path '{words[0]}'.") from None
-    if is_startup(node):
-        # A node Maya makes in every scene
+    if is_startup(node) or node.is_referenced:
+        # A node Maya makes in every scene, or one of a referenced file
         raise RuntimeError("Cannot rename a read only node.")
     if any(node is locked for locked in name_locked):
         raise RuntimeError("Cannot rename a node with a locked name.")
@@ -532,17 +665,12 @@ def _unit(kind: str) -> str:
 
 
 def _used(scene: Scene, name: str) -> bool:
-    return name in scene._names() or name in DEFAULT_NODES
+    return scene._names().used(name)
 
 
 def next_name(scene: Scene, name: str) -> str:
-    """The name with the next number at its end that no node has."""
-    stem = name.rstrip("0123456789")
-    number = int(name[len(stem) :] or 0)
-    while True:
-        number += 1
-        if not _used(scene, f"{stem}{number}"):
-            return f"{stem}{number}"
+    """The name with the number after the highest one in use."""
+    return scene._names().numbered(name)
 
 
 def named(
@@ -729,6 +857,33 @@ def _conversion(
     return found.pop() if found else None
 
 
+def convert_from(
+    scene: Scene, wiring: Wiring, source: Plug, conversion: tuple[str, float]
+) -> Plug:
+    """The output of a new conversion node of that type and factor, fed by
+    a plug."""
+    node_type, factor = conversion
+    middle = scene._create_node(node_type, next_name(scene, node_type), None)
+    middle.attr("cf").value = factor
+    given = wiring.plug(f"{middle.name}.i")
+    record = scene._connect(source, given, False)
+    wiring.add(source, given, False, record)
+    return wiring.plug(f"{middle.name}.o")
+
+
+def redrive(scene: Scene, wiring: Wiring, position: int, source: Plug) -> None:
+    """Drive the plug of a connection from another plug. The connection
+    stays where it is, as Maya lists it."""
+    record = wiring.record(position)
+    if record is None:
+        _, destination = wiring.links[position]
+        raise NotImplementedError(
+            f"another driver for {wiring.name(destination)}, which Maya connects"
+        )
+    scene._redrive(record, source)
+    wiring.redrive(position, source)
+
+
 def link(
     scene: Scene,
     wiring: Wiring,
@@ -743,13 +898,7 @@ def link(
     factor when there is one, with no check."""
     stored, end = _stored(plug, source), _stored(other, destination)
     if conversion is not None:
-        node_type, factor = conversion
-        middle = scene._create_node(node_type, next_name(scene, node_type), None)
-        middle.attr("cf").value = factor
-        given = wiring.plug(f"{middle.name}.i")
-        record = scene._connect(stored, given, False)
-        wiring.add(stored, given, False, record)
-        stored = wiring.plug(f"{middle.name}.o")
+        stored = convert_from(scene, wiring, stored, conversion)
     record = scene._connect(stored, end, next_available)
     wiring.add(stored, end, next_available, record)
 
@@ -758,6 +907,7 @@ def connect_attr(
     scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> str:
     check_flags("connectAttr", flags, ("force", "nextAvailable", "lock"))
+    args = first_of(wiring.names, args)
     if len(args) != 2:
         raise RuntimeError("connectAttr takes a source and a destination")
     plug, source = _end(wiring, args[0], "source")
@@ -800,9 +950,13 @@ def connect_attr(
                 raise RuntimeError("Maya command error")
             return told
         if not flags.get("force"):
+            record = wiring.record(position)
+            where = ""
+            if record is not None and scene._storage.part_of(record) is not None:
+                where = " in a referenced file"
             raise RuntimeError(
                 f"'{args[1]}' already has an incoming connection from "
-                f"'{wiring.name(driver)}'."
+                f"'{wiring.name(driver)}'{where}."
             )
         replaced = position
     conversion = _conversion(scene, source, destination)
@@ -821,27 +975,114 @@ def connect_attr(
     return told
 
 
+def given_by(wiring: Wiring, attribute: Attribute) -> Given | None:
+    """What a plug gives a placeholder, None for a value that is not
+    known, a shape or one Maya computes."""
+    spec = attribute.spec
+    if spec is None:
+        return None
+    if spec.kind == "other" and attribute.node.type == "reference":
+        return placeholder_value(attribute._exact_records())
+    if spec.kind == "message":
+        return Given("double", [0.0])
+    try:
+        if spec.kind == "string":
+            text = resolved(wiring, attribute)
+            return Given("string", text or "")
+        if spec.kind == "matrix":
+            return Given("matrix", list(resolved(wiring, attribute)))
+        if spec.kind in NUMBER_KINDS:
+            number = internal(wiring, attribute)
+            if spec.kind == "time":
+                number /= TICKS_PER_SECOND
+            return Given("double", [number])
+        if spec.children and attribute._is_numeric():
+            path = attribute.name
+            numbers = []
+            for child in spec.children:
+                numbers.append(internal(wiring, attribute.node.attr(f"{path}.{child}")))
+            single = spec.kind in ("float2", "float3")
+            return Given(f"{'float' if single else 'double'}{len(numbers)}", numbers)
+    except NotImplementedError:
+        return None
+    return None
+
+
+_SHAPE_KINDS = frozenset(("mesh", "nurbsCurve", "nurbsSurface", "lattice", "subd"))
+
+
 def _kept(wiring: Wiring, element: Attribute) -> Any:
     """The value a plug keeps once disconnected, the one its source gave,
     None for a plug that keeps none."""
     spec = element.spec
     if spec is not None and spec.kind == "other" and _drivers(wiring, element):
+        if element.node.type in CONVERSIONS:
+            return _passed(wiring, element, frozenset())
+        if element.node.type == "reference":
+            for _, source in _drivers(wiring, element):
+                return given_by(wiring, source.node.attr(instanced(source)))
         # Maya keeps what the plug was passed, of no kind it can be set to
         raise NotImplementedError(f"disconnectAttr of {element}, which keeps its input")
     if spec is None or spec.kind == "message" or spec.kind in _ANY_KINDS:
         return None
-    if _details(element).disconnect_behaviour != 2 or not spec.storable:
+    # No edit holds the geometry of a shape
+    kept = element.node._is_shape and not element.node.is_referenced
+    if kept and spec.kind in _SHAPE_KINDS and _drivers(wiring, element):
+        # The geometry module sets attributes
+        from .geometry import history
+
+        # Maya leaves the shape as its source made it, a mesh without the
+        # component tags of a creator
+        given = history(wiring, element.node)
+        if given is None:
+            raise NotImplementedError(
+                f"disconnectAttr of {element}, which keeps its {spec.kind}"
+            )
+        return given.created._replace(tags=[])
+    behaviour = _details(element).disconnect_behaviour
+    if behaviour == 1 and any(index is not None for _, index in element._path):
+        # Maya resets nothing in the elements of a multi
+        behaviour = 2
+    if behaviour != 2 or not spec.storable:
         # The element goes, or goes back to its default
         if element._exact_records():
             raise NotImplementedError(
                 f"disconnectAttr of {element}, which holds a value"
             )
+        if behaviour == 1 and element.node.is_referenced and element._is_numeric():
+            # An edit then holds the default
+            return element.value
         return None
+    if spec.kind in ("matrix", "fltMatrix"):
+        given = resolved(wiring, element)
+        if not isinstance(given, list):
+            return None
+        if spec.kind == "fltMatrix":
+            given = [float32_or_infinity(number) for number in given]
+        return given
     if not element._is_numeric() and spec.kind != "string":
         raise NotImplementedError(
             f"disconnectAttr of {element}, which keeps its {spec.kind}"
         )
     return resolved(wiring, element)
+
+
+def write_kept(element: Attribute, value: Any) -> None:
+    """Store the value a plug keeps once disconnected, a locked one too."""
+    if isinstance(value, Created):
+        # The geometry module sets attributes
+        from .geometry import keep_made
+
+        keep_made(element.node, value)
+    elif isinstance(value, Given):
+        index = element._path[-1][1]
+        assert index is not None  # a placeholder is an element
+        write_placeholder(element.node._record, index[0], value)
+        element.node._forget_records()
+    elif element.spec is not None and element.spec.kind == "other":
+        element._add_record([value])
+    else:
+        element._write(value)
 
 
 def disconnect_attr(
@@ -896,7 +1137,36 @@ def disconnect_attr(
         # The layer managers keep their default layers
         return "Can not disconnect.", None
     _unwire(scene, wiring, position, element)
+    drop_targets(scene, wiring, [element])
     return f"Disconnect {_told(source)} from {_told(element)}.", middle
+
+
+def drop_targets(scene: Scene, wiring: Wiring, lost: list[Attribute]) -> None:
+    """Remove the targets of constraints that nothing but their weight goes
+    into any more, with their weights, as Maya does once the last of their
+    connections is broken. `lost` holds the plugs that lost one."""
+    seen = set()
+    for plug in lost:
+        node = plug.node
+        path = plug._path
+        name, index = path[0]
+        if name != "tg" or index is None or path[-1][0] == "tw":
+            continue
+        if not is_a(node, "constraint") or (id(node), index[0]) in seen:
+            continue
+        seen.add((id(node), index[0]))
+        fed = False
+        for _, source, destination in wiring.entries(node):
+            if source.node is not node:
+                held = node.attr(instanced(destination))._path
+                fed = fed or held[0] == path[0]
+        if fed:
+            continue
+        word = f"{wiring.names.name(node)}.tg[{index[0]}]"
+        remove_multi_instance(scene, wiring, (word,), {"break": True})
+        weight = node._added(f"w{index[0]}")
+        if weight is not None:
+            _drop_attribute(scene, wiring, node, node.attr(weight.short_name))
 
 
 def rename_attr(
@@ -904,7 +1174,7 @@ def rename_attr(
 ) -> str:
     """Rename an attribute a node's file adds, its long and short names."""
     check_flags("renameAttr", flags, ())
-    plug, new = strings(args)
+    plug, new = strings(first_of(names, args))
     node_name, _, attribute = plug.partition(".")
     node, _ = names.one(node_name)
     if "." in new or new[:1].isdigit():
@@ -969,7 +1239,7 @@ def alias_attr(
         del aliases[alias]
         _store_aliases(scene, names, node, aliases)
         return None
-    alias, plug = words
+    alias, plug = strings(first_of(names, args))
     node_name, _, attribute = plug.partition(".")
     try:
         node, path = names.one(node_name)
@@ -1040,7 +1310,7 @@ def remove_multi_instance(
 ) -> None:
     """Remove an element of a multi, with `break` its connections first."""
     check_flags("removeMultiInstance", flags, ("break",))
-    (text,) = strings(args)
+    text = single("removeMultiInstance", args)
     node, element = _element(wiring, text)
     path = element._path
     if path[-1][1] is None:
@@ -1089,10 +1359,16 @@ def _unwire(
     if record is None:
         raise NotImplementedError("disconnectAttr of a connection no file holds")
     kept = _kept(wiring, element) if keep else None
+    # The last input of a curve, which no file keeps
+    last = None
+    if keep and element.name == "i" and is_a(element.node, "animCurve"):
+        last = resolved(wiring, element)
     scene._disconnect_all([record])
     wiring.drop(position)
+    if last is not None:
+        wiring.held.hold(wiring, element, last)
     if kept is not None and not _drivers(wiring, element):
-        element._write(kept)
+        write_kept(element, kept)
 
 
 # `addAttr` flags that take a text, a number, and a state
@@ -1164,6 +1440,10 @@ def _new_attr(flags: dict[str, Any], proxy: bool = False) -> Attr:
     them: limits for the kinds that have their own, no storage for a
     message, no reading of a multi whose indices do not matter."""
     values: dict[str, list[str]] = {}
+    if "enumName" in flags:
+        flags = dict(flags, enumName=_enum_text(str(flags["enumName"])))
+        if not flags["enumName"]:
+            del flags["enumName"]
     for flag in _ADD_TEXTS:
         if flag in flags:
             values[_ADD_SHORT[flag]] = [str(flags[flag])]
@@ -1198,6 +1478,7 @@ def _new_attr(flags: dict[str, Any], proxy: bool = False) -> Attr:
         numbers["minValue"], numbers["maxValue"] = high, low
     limits = {"bool": (0, 1), "byte": (0, 255), "char": (0, 255)}.get(kind)
     if kind == "enum":
+        # What Maya stores for an enum with no names
         limits = (1000, -1)
         if "enumName" in flags:
             fields = _enum_fields(str(flags["enumName"]))
@@ -1206,7 +1487,12 @@ def _new_attr(flags: dict[str, Any], proxy: bool = False) -> Attr:
         numbers.setdefault("minValue", limits[0])
         numbers.setdefault("maxValue", limits[1])
     low, high = numbers.get("minValue"), numbers.get("maxValue")
-    if low is None or high is None or low <= high:
+    if kind == "enum":
+        # Zero stands for a default out of the limits, itself in them or not
+        default = numbers.pop("defaultValue", 0.0)
+        if default and numbers["minValue"] <= default <= numbers["maxValue"]:
+            numbers["defaultValue"] = default
+    elif low is None or high is None or low <= high:
         # A default out of the limits, the one given or zero, gives way to
         # the minimum, or to the maximum when there is none
         default = numbers.pop("defaultValue", 0.0)
@@ -1329,6 +1615,8 @@ def add_proxy(
     check_flags("addAttr", flags, ("proxy", "longName", "shortName", "keyable"))
     plug = str(flags["proxy"])
     node_name, _, attribute = plug.partition(".")
+    if not names.find(node_name):
+        raise RuntimeError("Maya command error")
     node, _ = names.one(node_name)
     if not attribute or not has_attribute(node, attribute):
         raise RuntimeError(
@@ -1492,6 +1780,9 @@ def query_attr(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> An
     numeric = data_types[-1] == "TdataNumeric"
     if flag == "exists":
         return True
+    if flag == "enumName" and attr.enum_names is None:
+        named = at == "enum" and maya_year(names.scene.version) > 2022
+        return "" if named else None
     if flag in _ADD_FIELDS:
         return getattr(attr, _ADD_FIELDS[flag])
     if flag == "niceName":
@@ -1532,15 +1823,11 @@ def _with(attr: Attr, bit: tuple[int, int], on: bool) -> bytes:
 
 
 def _enum_text(text: str) -> str:
-    """Enum names as Maya stores them, a value left out where it follows
-    the one before, `off=0:on=5` as `off:on=5`."""
+    """Enum names as Maya stores them, in the order of their values, a value
+    left out where it follows the one before, `on=5:off=0` as `off:on=5`."""
     parts = []
     expected = 0
-    for part in text.split(":"):
-        name, equals, number = part.partition("=")
-        if equals and not number.lstrip("-").isdigit():
-            raise NotImplementedError(f"addAttr -enumName with {part}")
-        value = int(number) if equals else expected
+    for value, name in sorted(_enum_fields(text).items()):
         parts.append(name if value == expected else f"{name}={value}")
         expected = value + 1
     return ":".join(parts)
@@ -1578,7 +1865,15 @@ def edit_attr(
                 "The -en/-enumName flag is only valid with attributes of type enum."
             )
         text = _enum_text(str(flags["enumName"]))
+        if not text:
+            raise NotImplementedError("addAttr edit with no enum names")
         attr = attr._replace(enum_names=text, flags=_with(attr, sc.ENUM_NAMES, True))
+        # The limits widen to the new fields
+        values = _enum_fields(text)
+        if attr.minimum is not None:
+            attr = attr._replace(minimum=min(attr.minimum, *values))
+        if attr.maximum is not None:
+            attr = attr._replace(maximum=max(attr.maximum, *values))
     for flag, field, bit in (
         ("hasMinValue", "minimum", sc.MINIMUM),
         ("hasMaxValue", "maximum", sc.MAXIMUM),
@@ -1643,7 +1938,7 @@ def delete_attr(
     scene: Scene, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> None:
     check_flags("deleteAttr", flags, ("attribute",))
-    plugs = strings(args)
+    plugs = strings(spread(wiring.names, args))
     if "attribute" in flags:
         plugs = [
             f"{node}.{name}"
@@ -1676,28 +1971,29 @@ def delete_attr(
             raise RuntimeError(f"'{text}' is locked and may not be removed.\n{nothing}")
         if added.used_as_filename:
             raise NotImplementedError(f"deleteAttr of {text}, which holds a file name")
-        cut = []
-        for position, source, destination in wiring.entries(node):
-            ends = []
-            for plug in (source, destination):
-                held = plug.node.attr(instanced(plug))
-                ends.append(plug.node is node and held._path[0][0] == spec.short_name)
-            if not any(ends):
-                continue
-            other = destination.node if ends[0] else source.node
-            if other.type == "unitConversion" or is_a(other, "animCurve"):
-                # Maya deletes such a node with the attribute
-                raise NotImplementedError(
-                    f"deleteAttr of {text}, which {other.name} serves"
-                )
-            driven = destination.node.attr(instanced(destination))
-            if not ends[1] and driven.locked:
-                raise RuntimeError(
-                    f"Connection not made: '{wiring.name(source)}' -> "
-                    f"'{wiring.name(destination)}'.  Destination is locked."
-                )
-            cut.append((position, driven, ends[1]))
-        for position, driven, own in cut:
-            # The plug that goes has no value to keep
-            _unwire(scene, wiring, position, driven, keep=not own)
-        scene._remove_attribute(node, attribute)
+        _drop_attribute(scene, wiring, node, attribute)
+
+
+def _drop_attribute(
+    scene: Scene, wiring: Wiring, node: Node, attribute: Attribute
+) -> None:
+    """Remove an attribute a node's file adds, with its connections."""
+    cut = []
+    for position, source, destination in wiring.entries(node):
+        ends = []
+        for plug in (source, destination):
+            held = plug.node.attr(instanced(plug))
+            ends.append(plug.node is node and held._path[0][0] == attribute._path[0][0])
+        if not any(ends):
+            continue
+        driven = destination.node.attr(instanced(destination))
+        if not ends[1] and driven.locked:
+            raise RuntimeError(
+                f"Connection not made: '{wiring.name(source)}' -> "
+                f"'{wiring.name(destination)}'.  Destination is locked."
+            )
+        cut.append((position, driven, ends[1]))
+    for position, driven, own in cut:
+        # The plug that goes has no value to keep
+        _unwire(scene, wiring, position, driven, keep=not own)
+    scene._remove_attribute(node, attribute)

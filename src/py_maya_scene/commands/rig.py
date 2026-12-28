@@ -9,11 +9,12 @@ import logging
 import math
 from typing import TYPE_CHECKING, Any, Callable
 
-from .attributes import get_attr
+from .attributes import get_attr, internal
+from .components import vertices_named
 from .connections import instanced
 from .constraints import _cross
 from .edits import connect_attr, legal_name, named, next_name, set_attr
-from .flags import check_flags, strings
+from .flags import check_flags, one_string, single, strings
 from .history import list_history
 from .names import in_namespace
 from .node_edits import create_named
@@ -105,7 +106,7 @@ def skin_cluster(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
         "skinMethod",
     )
     check_flags("skinCluster", flags, handled)
-    (word,) = strings(args)
+    word = single("skinCluster", args)
     node = _skin_cluster(wiring, word)
     names = wiring.names
     influences = _sources(wiring, node, "ma")
@@ -157,11 +158,11 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     if len(words) != 2:
         raise NotImplementedError("skinPercent of several components")
     node = _skin_cluster(wiring, words[0])
-    component = words[1].partition(".")[2]
-    if not component.startswith("vtx[") or ":" in component:
-        raise NotImplementedError(f"skinPercent of {words[1]}")
-    vertex = int(component[4:-1])
     names = wiring.names
+    vertices = vertices_named(wiring, words[1:])
+    if len(vertices) != 1:
+        raise NotImplementedError(f"skinPercent of {words[1]}")
+    vertex = vertices[0]
     influences = _sources(wiring, node, "ma")
     weights = _weights(node, vertex)
     if flags.get("value"):
@@ -181,10 +182,9 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
 def constraint(
     command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
-    check_flags(
-        command, flags, ("query", "targetList", "weightAliasList", "maintainOffset")
-    )
-    (word,) = strings(args)
+    handled = ("query", "targetList", "weightAliasList", "maintainOffset", "offset")
+    check_flags(command, flags, handled)
+    word = single(command, args)
     names = wiring.names
     node, _ = names.one(word)
     if node.type != command:
@@ -192,6 +192,8 @@ def constraint(
     targets = _sources(wiring, node, "tg.tpm")
     if not targets:
         targets = _sources(wiring, node, "tg.tt")
+    # A node of a reference that is not loaded is no target
+    targets = {i: target for i, target in targets.items() if target.is_dag}
     if flags.get("targetList"):
         return [names.name(targets[index]) for index in sorted(targets)] or None
     if flags.get("weightAliasList"):
@@ -205,6 +207,9 @@ def constraint(
                 weights[index] = long_name(node, source.attribute)
         found = [weights.get(i, long_name(node, f"w{i}")) for i in sorted(targets)]
         return found or None
+    if flags.get("offset") and command in ("pointConstraint", "orientConstraint"):
+        # In centimetres and radians whatever the units of the scene
+        return [internal(wiring, node.attr(f"offset{axis}")) for axis in "XYZ"]
     if flags.get("maintainOffset"):
         # Maya answers the constraint's name
         return names.name(node)
@@ -223,7 +228,7 @@ def ik_handle(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> A
     check_flags("ikHandle", flags, handled)
     if not flags.get("query"):
         raise NotImplementedError("ikHandle edits")
-    (word,) = strings(args)
+    word = single("ikHandle", args)
     names = wiring.names
     node, _ = names.one(word)
     start = _sources(wiring, node, "hsj").get(0)
@@ -448,7 +453,7 @@ def edit_joint(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> 
         "children",
     )
     check_flags("joint", flags, handled)
-    (word,) = strings(args)
+    word = single("joint", args)
     node, _ = wiring.names.one(word)
     if flags.get("radius") is not None:
         set_attr(
@@ -471,7 +476,7 @@ def joint(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         "degreeOfFreedom",
     )
     check_flags("joint", flags, handled)
-    (word,) = strings(args)
+    word = single("joint", args)
     names = wiring.names
     node, path = names.one(word)
     if node.type != "joint":
@@ -608,7 +613,7 @@ def camera(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         *_CAMERA_VALUES,
     )
     check_flags("camera", flags, handled)
-    (word,) = strings(args)
+    word = single("camera", args)
     names = wiring.names
     node, _ = names.one(word)
     if not is_a(node, "camera"):
@@ -650,7 +655,7 @@ def camera(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
 def blend_shape(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     handled = ("query", "target", "weight", "weightCount", "envelope", "geometry")
     check_flags("blendShape", flags, handled)
-    (word,) = strings(args)
+    word = single("blendShape", args)
     names = wiring.names
     node, _ = names.one(word)
     if flags.get("geometry"):
@@ -707,7 +712,7 @@ def transform_limits(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
     check_flags("transformLimits", flags, ("query", "edit", *_LIMITS))
-    (word,) = strings(args)
+    word = one_string(args)
     node, _ = wiring.names.one(word)
     if not flags.get("query"):
         _limit(wiring, node, flags)

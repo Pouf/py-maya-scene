@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from .attributes import get_attr, internal
 from .connections import Plug, instanced
-from .flags import check_flags, strings
+from .flags import check_flags, single, strings
 from .nodes import long_name
 
 if TYPE_CHECKING:
@@ -114,7 +114,7 @@ def anim_layer(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> 
         root = [layer for layer in layers if _parent(wiring, layer) is None]
         ordered = sorted(found, key=lambda layer: -_depth(wiring, layer))
         return [names.name(layer) for layer in ordered + root]
-    (word,) = strings(args)
+    word = single("animLayer", args)
     layer, _ = names.one(word)
     if flags.get("children"):
         return [names.name(n) for n in _sources(wiring, layer, "cdly")] or None

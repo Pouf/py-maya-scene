@@ -52,7 +52,7 @@ def undo_info(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> Any
         if flags.get("redoQueueEmpty"):
             return True
         if flags.get("undoQueueEmpty"):
-            return scene._edits == 0
+            return scene._edits == scene._opened
         if flags.get("undoName") or flags.get("redoName"):
             return ""
         raise NotImplementedError(f"undoInfo query of {sorted(flags)}")

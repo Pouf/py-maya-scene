@@ -4,7 +4,8 @@
     "C:/Program Files/Autodesk/Maya2025/bin/mayapy.exe" scripts/mayapy/dump_edits.py samples/models/maya2025
 
 A case opens a scene with its references not loaded, runs edit commands,
-then asks query commands. One case per line, with every command, its
+then asks query commands. A case that exports a file asks more of that file
+once opened, under `exported`. One case per line, with every command, its
 arguments, its flags by long name and what Maya returned or raised. The
 `.mb` and `.ma` files of a scene share one file, a case the formats answer
 differently is under `formats`. Runs under Python 2.7 (Maya 2018).
@@ -15,7 +16,9 @@ from __future__ import print_function, unicode_literals
 import io
 import json
 import os
+import shutil
 import sys
+import tempfile
 
 import maya.standalone
 
@@ -23,6 +26,8 @@ maya.standalone.initialize(name="python")
 import maya.cmds as cmds  # noqa: E402
 
 os.environ.setdefault("PY_MAYA_SAMPLES", "")
+EXPORTS = os.path.realpath(tempfile.mkdtemp()).replace("\\", "/")
+os.environ["PY_MAYA_EXPORTS"] = EXPORTS
 
 MATRIX = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 4, 5, 6, 1]
 
@@ -13377,6 +13382,2188 @@ CASES["points"] += [
 ]
 
 
+def transforms(*names):
+    return [("createNode", ["transform"], {"name": name}) for name in names]
+
+
+def keys_of(attribute, *keys):
+    """Keys of a plug, each a time and a value."""
+    made = []
+    for time, value in keys:
+        made.append(("setKeyframe", [attribute], {"time": time, "value": value}))
+    return made
+
+
+def drive(attribute, driver, *keys):
+    """Driven keys of a plug, each a driver value and a value."""
+    made = []
+    for at, value in keys:
+        flags = {"currentDriver": driver, "driverValue": at, "value": value}
+        made.append(("setDrivenKeyframe", [attribute], flags))
+    return made
+
+
+def linked(*plugs):
+    """What is connected to each plug."""
+    flags = {"connections": True, "plugs": True}
+    return [("listConnections", [plug_name], flags) for plug_name in plugs]
+
+
+def values(*plugs):
+    return [("getAttr", [plug_name], {}) for plug_name in plugs]
+
+
+TWO_KEYS = ((1, 1), (5, 5))
+KEYED_BALL = transforms("ball") + keys_of("ball.translateX", *TWO_KEYS)
+TARGETS = transforms("ball", "tip", "end") + [
+    set_attr("ball.translate", 1, 2, 3),
+    set_attr("ball.rotate", 10, 20, 30),
+    set_attr("tip.translate", 4, 6, 8),
+    set_attr("tip.rotate", 40, 5, 15),
+    set_attr("end.translate", -2, 3, 9),
+    set_attr("end.rotate", -10, 25, 60),
+]
+OFFSET_ASKED = {"query": True, "offset": True}
+PLACED_BALL = [
+    ("getAttr", ["ball.translate"], {}),
+    ("getAttr", ["ball.rotate"], {}),
+    ("xform", ["ball"], {"query": True, "worldSpace": True, "matrix": True}),
+]
+CASES["points"] += [
+    (
+        "hold a value over keys",
+        KEYED_BALL + [set_attr("ball.translate", 7, 8, 9)],
+        PLACED_BALL + values("ball.translateX", "ball_translateX.output"),
+    ),
+    (
+        "hold what move and xform give over keys",
+        KEYED_BALL
+        + keys_of("ball.rotateY", (1, 10), (5, 50))
+        + [
+            ("move", [3, 4, 5, "ball"], {"relative": True}),
+            ("xform", ["ball"], {"rotation": [11, 22, 33]}),
+        ],
+        PLACED_BALL,
+    ),
+    (
+        "hold a value over a constraint",
+        TARGETS
+        + [
+            ("pointConstraint", ["tip", "ball"], {}),
+            set_attr("ball.translateY", 50),
+        ],
+        PLACED_BALL + values("ball.translateY"),
+    ),
+    (
+        "hold a value until the time changes",
+        KEYED_BALL + [set_attr("ball.translateX", 7), ("currentTime", [3], {})],
+        PLACED_BALL,
+    ),
+    (
+        "key a held value",
+        KEYED_BALL
+        + [
+            set_attr("ball.translateX", 8),
+            ("setKeyframe", ["ball.translateX"], {"time": 3}),
+        ],
+        [("keyframe", ["ball"], {"query": True, "valueChange": True})],
+    ),
+    (
+        "key a constrained translate",
+        TARGETS
+        + [
+            ("pointConstraint", ["tip", "end", "ball"], {}),
+            ("setKeyframe", ["ball.translateX"], {"time": 1, "value": 5}),
+        ],
+        PLACED_BALL
+        + [
+            ("ls", [], {"type": ["pairBlend", "animCurve"]}),
+            (
+                "listAttr",
+                ["ball"],
+                {"userDefined": True},
+            ),
+        ]
+        + linked("ball.translateX", "ball.translateY", "pairBlend1.weight")
+        + values(
+            "pairBlend1.inTranslate1", "pairBlend1.inTranslate2", "ball.blendPoint1"
+        ),
+    ),
+    (
+        "key a constrained rotate on every channel",
+        TARGETS
+        + [
+            ("orientConstraint", ["tip", "ball"], {}),
+            ("setKeyframe", ["ball"], {"attribute": "rotate", "time": 1}),
+            set_attr("ball.blendOrient1", 0.25),
+        ],
+        PLACED_BALL
+        + [("ls", [], {"type": ["pairBlend", "animCurve"]})]
+        + linked("ball.rotateX", "ball_rotateX.output", "pairBlend1.inRotateY2"),
+    ),
+    (
+        "key a parent constrained node",
+        TARGETS
+        + [
+            ("parentConstraint", ["tip", "ball"], {"maintainOffset": True}),
+            ("setKeyframe", ["ball.translateY"], {"time": 1, "value": 3}),
+            ("setKeyframe", ["ball.rotateZ"], {"time": 1, "value": 30}),
+        ],
+        PLACED_BALL + [("ls", [], {"type": ["pairBlend", "animCurve"]})],
+    ),
+    (
+        "constrain keyed channels",
+        TARGETS
+        + keys_of("ball.translateX", *TWO_KEYS)
+        + keys_of("ball.rotateY", (1, 10), (5, 50))
+        + [
+            ("pointConstraint", ["tip", "ball"], {}),
+            ("orientConstraint", ["tip", "ball"], {}),
+        ],
+        PLACED_BALL
+        + [("ls", [], {"type": ["pairBlend", "animCurve", "constraint"]})]
+        + linked("ball.translateX", "ball.rotateY", "ball_translateX.output"),
+    ),
+    (
+        "parent constrain keyed channels",
+        TARGETS
+        + keys_of("ball.translateX", *TWO_KEYS)
+        + [("parentConstraint", ["tip", "end", "ball"], {})],
+        PLACED_BALL + [("ls", [], {"type": ["pairBlend", "constraint"]})],
+    ),
+    (
+        "constrain channels a constraint drives",
+        TARGETS
+        + [
+            ("parentConstraint", ["tip", "ball"], {}),
+            ("pointConstraint", ["end", "ball"], {}),
+            ("orientConstraint", ["end", "ball"], {}),
+        ],
+        PLACED_BALL,
+    ),
+    (
+        "give a constraint its target again",
+        TARGETS
+        + [
+            ("pointConstraint", ["tip", "ball"], {"maintainOffset": True}),
+            set_attr("tip.translateX", 5),
+            ("pointConstraint", ["tip", "ball"], {}),
+            ("pointConstraint", ["tip", "ball"], {"offset": [1, 1, 1]}),
+        ],
+        PLACED_BALL
+        + values("ball_pointConstraint1.offset")
+        + [("pointConstraint", ["ball_pointConstraint1"], OFFSET_ASKED)],
+    ),
+    (
+        "constrain with offsets",
+        TARGETS
+        + [
+            ("pointConstraint", ["tip", "ball"], {"offset": [1, 2, 3]}),
+            ("orientConstraint", ["tip", "ball"], {"offset": [10, 20, 30]}),
+            (
+                "orientConstraint",
+                ["ball_orientConstraint1"],
+                {"edit": True, "offset": [5, 6, 7]},
+            ),
+        ],
+        PLACED_BALL
+        + values("ball_pointConstraint1.offset", "ball_orientConstraint1.offset")
+        + [("orientConstraint", ["ball"], OFFSET_ASKED)],
+    ),
+    (
+        "drive a plug by two drivers",
+        transforms("ball", "knob", "dial")
+        + drive("ball.translateX", "knob.translateY", (0, 1), (10, 5))
+        + drive("ball.translateX", "dial.translateY", (0, 20), (10, 40))
+        + [set_attr("knob.translateY", 5), set_attr("dial.translateY", 5)],
+        [
+            ("ls", [], {"type": ["blendWeighted", "animCurve"]}),
+            (
+                "setDrivenKeyframe",
+                ["ball.translateX"],
+                {"query": True, "currentDriver": True},
+            ),
+            (
+                "setDrivenKeyframe",
+                ["ball.translateX"],
+                {"query": True, "driver": True},
+            ),
+        ]
+        + values("ball.translateX", "blendWeighted1.current")
+        + linked("ball.translateX", "blendWeighted1.input"),
+    ),
+    (
+        "drive a plug keyed over time",
+        transforms("ball", "knob")
+        + keys_of("ball.translateX", *TWO_KEYS)
+        + drive("ball.translateX", "knob.translateY", (0, 1), (10, 5)),
+        [("ls", [], {"type": ["blendWeighted", "animCurve"]})]
+        + values("ball.translateX")
+        + linked("ball.translateX", "blendWeighted1.input"),
+    ),
+    (
+        "key a driven plug by a driver value",
+        transforms("ball", "knob")
+        + drive("ball.translateX", "knob.translateY", (0, 1), (10, 5))
+        + [("setKeyframe", ["ball.translateX"], {"float": 7, "value": 9})],
+        [
+            ("ls", [], {"type": "animCurve"}),
+            (
+                "keyframe",
+                ["ball_translateX"],
+                {"query": True, "valueChange": True, "floatChange": True},
+            ),
+        ],
+    ),
+    (
+        "delete the curve of a held and a locked plug",
+        KEYED_BALL
+        + keys_of("ball.translateY", (1, 7), (5, 5))
+        + [
+            ("setAttr", ["ball.translateY"], {"lock": True}),
+            ("delete", ["ball_translateX", "ball_translateY"], {}),
+        ],
+        PLACED_BALL,
+    ),
+    (
+        "edit the keys of a locked plug",
+        KEYED_BALL
+        + [
+            ("setAttr", ["ball.translateX"], {"lock": True}),
+            ("keyTangent", ["ball.translateX"], {"inTangentType": "linear"}),
+            ("scaleKey", ["ball.translateX"], {"valueScale": 2}),
+            ("setInfinity", ["ball.translateX"], {"preInfinite": "cycle"}),
+            ("setKeyframe", ["ball.translateX"], {"time": 8, "value": 3}),
+            ("cutKey", ["ball.translateX"], {"clear": True}),
+        ],
+        [
+            (
+                "keyframe",
+                ["ball_translateX"],
+                {"query": True, "valueChange": True},
+            ),
+            (
+                "keyTangent",
+                ["ball_translateX"],
+                {"query": True, "inTangentType": True},
+            ),
+            ("getAttr", ["ball_translateX.preInfinity"], {}),
+        ],
+    ),
+    (
+        "delete attributes that drive",
+        transforms("ball", "knob")
+        + [
+            (
+                "addAttr",
+                ["knob"],
+                {"longName": "turn", "defaultValue": 3, "keyable": True},
+            ),
+            ("addAttr", ["knob"], {"longName": "lift", "defaultValue": 2}),
+        ]
+        + drive("ball.translateX", "knob.turn", (0, 2), (10, 8))
+        + [
+            ("connectAttr", ["knob.lift", "ball.scaleY"], {}),
+            ("deleteAttr", ["knob.turn"], {}),
+            ("deleteAttr", ["knob.lift"], {}),
+        ],
+        [("ls", [], {"type": "animCurve"})] + PLACED_BALL + values("ball.scale"),
+    ),
+    (
+        "delete a keyed attribute",
+        transforms("ball")
+        + [("addAttr", ["ball"], {"longName": "glow", "keyable": True})]
+        + keys_of("ball.glow", *TWO_KEYS)
+        + [("deleteAttr", ["ball.glow"], {})],
+        [("ls", [], {"type": "animCurve"})],
+    ),
+]
+
+
+SHAPES_AFTER = [("ls", [], {"dagObjects": True, "long": True, "type": "transform"})]
+SHAPES_AFTER += [("ls", [], {"type": "mesh", "long": True})]
+CASES["points"] += [
+    (
+        "number names after the highest one",
+        transforms("twig", "twig", "twig", "twig5", "twig5", "twig")
+        + [("delete", ["twig1", "twig2"], {})]
+        + transforms("twig", "leaf07", "leaf07", "leaf7", "leaf7", "leaf"),
+        [("ls", ["twig*", "leaf*"], {})],
+    ),
+    (
+        "number names of a namespace",
+        [("namespace", [], {"addNamespace": "den"})]
+        + transforms("den:cub4", "cub4", "cub4", "den:cub4", "cub", "den:cub", "cub"),
+        [("ls", ["cub*", "den:*"], {})],
+    ),
+    (
+        "number names with a hash",
+        transforms("peg1", "peg3", "peg#", "peg#", "nut#", "nut#", "bolt_#_a")
+        + [
+            ("rename", ["peg1", "peg#"], {}),
+            ("group", [], {"empty": True, "name": "peg#"}),
+            ("spaceLocator", [], {"name": "peg#"}),
+            ("duplicate", ["peg3"], {"name": "peg#"}),
+        ],
+        [("ls", ["peg*", "nut*", "bolt*"], {})],
+    ),
+    (
+        "number renamed nodes",
+        transforms("oak", "elm", "ash")
+        + [
+            ("rename", ["oak", "elm"], {}),
+            ("rename", ["ash", "elm7"], {}),
+            ("rename", ["elm7", "elm"], {}),
+            ("rename", ["elm", "elm"], {}),
+        ],
+        [("ls", ["oak*", "elm*", "ash*"], {})],
+    ),
+    (
+        "number duplicates",
+        transforms("oak", "elm")
+        + [("duplicate", ["oak"], {}), ("duplicate", ["oak"], {})]
+        + [
+            ("delete", ["oak1"], {}),
+            ("duplicate", ["oak"], {}),
+            ("duplicate", ["oak"], {"name": "elm"}),
+            ("duplicate", ["oak2"], {}),
+        ],
+        [("ls", ["oak*", "elm*"], {})],
+    ),
+    (
+        "name shapes and their transforms",
+        [
+            ("createNode", ["mesh"], {"name": name})
+            for name in (
+                "barShape5",
+                "barShape5",
+                "barShape",
+                "barShape",
+                "bar",
+                "Shape",
+                "Shape3",
+                "fooshape",
+                "fooShapeX",
+                "foo5Shape7",
+                "fooShape_1",
+            )
+        ],
+        SHAPES_AFTER,
+    ),
+    (
+        "name shapes of a namespace",
+        [("namespace", [], {"addNamespace": "den"})]
+        + [
+            ("createNode", ["mesh"], {"name": name})
+            for name in ("den:fooShape", "den:fooShape", "den:fooShape5", "den:foo")
+        ],
+        SHAPES_AFTER,
+    ),
+]
+
+
+def cubes(*names):
+    return [
+        ("polyCube", [], {"name": name, "constructionHistory": False}) for name in names
+    ]
+
+
+def shading_group(name):
+    flags = {"renderable": True, "noSurfaceShader": True, "empty": True, "name": name}
+    return ("sets", [], flags)
+
+
+GREY = "initialShadingGroup"
+
+
+def held_by_sets(*names):
+    asked = []
+    for name in names:
+        asked.append(("sets", [name], {"query": True}))
+        asked.append(("sets", [name], {"query": True, "size": True}))
+    return asked
+
+
+PAINTED = cubes("ball", "box") + [
+    shading_group("redSG"),
+    shading_group("blueSG"),
+    ("sets", ["ball.f[0:2]", "box"], {"forceElement": "redSG"}),
+]
+GROUPS = [
+    ("ls", [], {"type": "groupId"}),
+    ("getAttr", ["ballShape.instObjGroups[0].objectGroups"], {"multiIndices": True}),
+]
+CASES["points"] += [
+    ("shade faces", PAINTED, held_by_sets("redSG", "blueSG", GREY) + GROUPS),
+    (
+        "shade faces again",
+        PAINTED
+        + [
+            ("sets", ["ball.f[1:3]"], {"forceElement": "blueSG"}),
+            ("sets", ["box.f[4]", "ball.f[5]"], {"edit": True, "forceElement": GREY}),
+        ],
+        held_by_sets("redSG", "blueSG", GREY) + GROUPS,
+    ),
+    (
+        "shade a whole shape after its faces",
+        PAINTED
+        + [
+            ("sets", ["ball"], {"forceElement": "blueSG"}),
+            ("sets", ["box"], {"forceElement": GREY}),
+        ],
+        held_by_sets("redSG", "blueSG", GREY) + GROUPS[:1],
+    ),
+    (
+        "add faces another shading group has",
+        PAINTED
+        + [
+            ("sets", ["ball.f[2:4]"], {"addElement": "blueSG"}),
+            ("sets", ["ball.f[2]", "box"], {"addElement": "redSG"}),
+        ],
+        held_by_sets("redSG", "blueSG", GREY),
+    ),
+    (
+        "take faces out of a shading group",
+        PAINTED
+        + [
+            ("sets", ["ball.f[0]"], {"remove": "redSG"}),
+            ("sets", ["box"], {"remove": "redSG"}),
+        ],
+        held_by_sets("redSG") + GROUPS,
+    ),
+    (
+        "shade the selected faces",
+        PAINTED
+        + [
+            ("select", ["ball.f[4]", "box.f[1]"], {}),
+            ("sets", [], {"edit": True, "forceElement": "blueSG"}),
+        ],
+        held_by_sets("redSG", "blueSG"),
+    ),
+    (
+        "shade other components",
+        PAINTED
+        + [
+            ("sets", ["ball.vtx[1]"], {"forceElement": "blueSG"}),
+            ("sets", ["ball.e[1]"], {"addElement": "blueSG"}),
+        ],
+        held_by_sets("blueSG"),
+    ),
+    (
+        "components in sets",
+        cubes("ball", "box")
+        + [
+            ("sets", ["ball.f[0:2]", "ball.vtx[3]", "box.e[1:4]"], {"name": "bits"}),
+            ("sets", ["ball.f[4]", "ball.map[2]"], {"addElement": "bits"}),
+            ("sets", ["ball.f[1]", "box.e[3]"], {"remove": "bits"}),
+            ("sets", ["ball", "box.vtx[*]"], {"name": "more"}),
+            ("sets", ["ball.f[4]"], {"forceElement": "more"}),
+        ],
+        held_by_sets("bits", "more", GREY) + GROUPS,
+    ),
+    (
+        "sets that hold components",
+        cubes("ball")
+        + [
+            ("sets", ["ball.f[0:2]", "ball.vtx[3]"], {"name": "bits"}),
+            ("sets", ["ball"], {"name": "whole"}),
+        ],
+        [
+            ("listSets", [], {"object": "ball.f[0]"}),
+            ("listSets", [], {"object": "ball.f[5]"}),
+            ("listSets", [], {"object": "ball.vtx[3]"}),
+            ("listSets", [], {"object": "ballShape"}),
+            ("listSets", [], {"object": "ball.translateX"}),
+            ("sets", ["ball.f[1]"], {"isMember": "bits"}),
+            ("sets", ["ball.f[1:3]"], {"isMember": "bits"}),
+            ("sets", ["ball"], {"isMember": "bits"}),
+            ("sets", ["ball"], {"isMember": "whole"}),
+            ("sets", ["ball"], {"isMember": GREY}),
+        ],
+    ),
+    (
+        "clear a set of components",
+        cubes("ball")
+        + [
+            ("sets", ["ball.f[0:2]", "ball.vtx[3]"], {"name": "bits"}),
+            ("sets", [], {"clear": "bits"}),
+        ],
+        held_by_sets("bits") + GROUPS[:1],
+    ),
+    (
+        "delete a shading group of faces",
+        PAINTED + [("delete", ["redSG"], {})],
+        held_by_sets(GREY) + [("ls", [], {"type": "groupId"})],
+    ),
+    (
+        "duplicate a shape with shaded faces",
+        PAINTED + [("duplicate", ["ball"], {}), ("duplicate", ["ball1"], {})],
+        held_by_sets("redSG", GREY) + [("ls", [], {"type": "groupId"})],
+    ),
+    (
+        "sets with no name",
+        transforms("ball")
+        + [
+            ("sets", ["ball"], {}),
+            ("sets", [], {"empty": True}),
+            ("sets", ["ball"], {}),
+            ("sets", ["set1", "set2"], {"name": "all"}),
+            ("sets", ["all"], {"addElement": "set1"}),
+            ("sets", ["all"], {"addElement": "all"}),
+            ("sets", ["ball"], {"addElement": "ball"}),
+        ],
+        held_by_sets("set1", "set2", "set3", "all"),
+    ),
+    (
+        "connect to the next element",
+        transforms("ball", "box", "peg", "nut", "ivy")
+        + [
+            ("sets", [], {"empty": True, "name": "bits"}),
+            ("sets", ["ball"], {"addElement": "bits"}),
+            ("sets", ["box"], {"addElement": "bits"}),
+            ("sets", ["peg"], {"addElement": "bits"}),
+            ("sets", ["ball"], {"remove": "bits"}),
+            ("sets", ["nut"], {"addElement": "bits"}),
+            ("sets", ["nut"], {"remove": "bits"}),
+            (
+                "connectAttr",
+                ["ivy.instObjGroups[0]", "bits.dagSetMembers"],
+                {"nextAvailable": True},
+            ),
+        ],
+        linked(
+            "ball.instObjGroups",
+            "box.instObjGroups",
+            "peg.instObjGroups",
+            "ivy.instObjGroups",
+        ),
+    ),
+]
+
+
+def placed(name, translate, rotate, scale):
+    return [
+        set_attr(name + ".translate", *translate),
+        set_attr(name + ".rotate", *rotate),
+        set_attr(name + ".scale", *scale),
+    ]
+
+
+def values_of(name, *attributes):
+    return values(*["{}.{}".format(name, attribute) for attribute in attributes])
+
+
+def asked_in_world(name):
+    """What `xform` gives of a node in the world."""
+    asked = []
+    for flag in ("translation", "rotation", "scale", "shear", "matrix"):
+        asked.append(("xform", [name], {"query": True, "worldSpace": True, flag: True}))
+    return asked
+
+
+PLACES = ("translate", "rotate", "scale")
+# Two chains, one under a parent that mirrors
+WALLS = (
+    transforms("wall", "tip")
+    + [("createNode", ["transform"], {"name": "ball", "parent": "wall"})]
+    + placed("wall", (1, 2, 3), (20, 35, 50), (-1.5, 2, 0.8))
+    + placed("ball", (3, -1, 2), (100, -40, 15), (1.2, 0.7, 1.6))
+    + placed("tip", (-2, 4, 1), (-30, 60, 170), (0.9, 1.1, 1.3))
+)
+PIVOTED = [
+    set_attr("tip.rotatePivot", 1, 2, 3),
+    set_attr("tip.scalePivot", 2, 1, 0),
+    set_attr("tip.rotatePivotTranslate", 0.5, 0, 1),
+    set_attr("tip.scalePivotTranslate", 0, 1, 0.5),
+]
+JOINT_CHAINS = [
+    ("createNode", ["joint"], {"name": "hip"}),
+    ("createNode", ["joint"], {"name": "knee", "parent": "hip"}),
+    ("createNode", ["joint"], {"name": "neck"}),
+    ("createNode", ["joint"], {"name": "head", "parent": "neck"}),
+    ("connectAttr", ["hip.scale", "knee.inverseScale"], {}),
+    ("connectAttr", ["neck.scale", "head.inverseScale"], {}),
+    set_attr("knee.jointOrient", 15, 30, -20),
+    set_attr("head.jointOrient", -40, 10, 25),
+    set_attr("head.rotateOrder", 3),
+]
+JOINT_CHAINS += placed("hip", (1, 0, 2), (10, 20, 30), (1.5, 0.8, 1.2))
+JOINT_CHAINS += placed("knee", (4, 1, 0), (5, 50, -15), (1.1, 1.4, 0.7))
+JOINT_CHAINS += placed("neck", (-3, 2, 1), (60, -10, 45), (0.9, 1.3, 1.7))
+JOINT_CHAINS += placed("head", (0, 5, 1), (-25, 35, 80), (1.2, 0.6, 1.1))
+TURNED = [
+    0.36, 0.48, -0.8, 0, -0.8, 0.6, 0, 0, 0.48, 0.64, 0.6, 0, 2, 3, 4, 1,
+]  # fmt: skip
+WORLD = {"worldSpace": True}
+RELATIVE_WORLD = {"worldSpace": True, "relative": True}
+THREE = transforms("k1", "k2", "k3") + [
+    set_attr("k1.translate", 1, 2, 3),
+    set_attr("k2.translate", 4, 5, 6),
+    set_attr("k3.translate", 7, 8, 9),
+]
+HISTORY = (
+    transforms("ball", "tip", "end")
+    + keys_of("ball.translateX", *TWO_KEYS)
+    + keys_of("ball.rotateY", *TWO_KEYS)
+    + [
+        ("pointConstraint", ["ball", "tip"], {}),
+        ("connectAttr", ["ball.translateY", "end.translateY"], {}),
+        ("createNode", ["multiplyDivide"], {"name": "times"}),
+        ("connectAttr", ["ball.rotateY", "times.input1X"], {}),
+        ("connectAttr", ["ball.translateZ", "times.input1Y"], {}),
+        ("connectAttr", ["times.outputX", "end.rotateX"], {}),
+        ("connectAttr", ["times.outputY", "end.scaleY"], {}),
+    ]
+)
+
+
+def histories(*names):
+    asked = []
+    for name in names:
+        for flag in ("", "future", "pruneDagObjects", "breadthFirst", "levels"):
+            asked.append(("listHistory", [name], {flag: 1} if flag else {}))
+    return asked
+
+
+CASES["points"] += [
+    ("read a node under a mirror", WALLS, asked_in_world("ball")),
+    (
+        "place nodes under a mirror",
+        WALLS
+        + [
+            ("xform", ["ball"], dict(WORLD, rotation=[10, 20, 30])),
+            ("xform", ["ball"], dict(WORLD, translation=[5, 6, 7])),
+            ("xform", ["tip"], {"matrix": [-1, 0, 0, 0] + TURNED[4:]}),
+        ],
+        values_of("ball", *PLACES) + values_of("tip", "shear", *PLACES),
+    ),
+    (
+        "match a node to one under a mirror",
+        WALLS + [("matchTransform", ["tip", "ball"], {})],
+        values_of("tip", "shear", *PLACES),
+    ),
+    (
+        "match a node under a mirror",
+        WALLS + PIVOTED + [("matchTransform", ["ball", "tip"], {})],
+        values_of("ball", "shear", *PLACES),
+    ),
+    (
+        "match a node with pivots",
+        WALLS + PIVOTED + [("matchTransform", ["tip", "ball"], {})],
+        values_of("tip", *PLACES) + values_of("tip", "rotatePivot", "scalePivot"),
+    ),
+    (
+        "match pivots alone",
+        WALLS + PIVOTED + [("matchTransform", ["tip", "ball"], {"pivots": True})],
+        values_of("tip", "translate", "rotatePivot", "scalePivot")
+        + values_of("tip", "rotatePivotTranslate", "scalePivotTranslate"),
+    ),
+    (
+        "match one axis",
+        WALLS
+        + [
+            ("matchTransform", ["tip", "ball"], {"positionX": True, "rotationZ": True}),
+            ("matchTransform", ["ball", "wall"], {"scaleY": True}),
+        ],
+        values_of("tip", *PLACES) + values_of("ball", *PLACES),
+    ),
+    (
+        "match joints",
+        JOINT_CHAINS + [("matchTransform", ["knee", "head"], {})],
+        values_of("knee", *PLACES),
+    ),
+    (
+        "match a joint in another rotate order",
+        JOINT_CHAINS
+        + [
+            ("setAttr", ["knee.segmentScaleCompensate", False], {}),
+            ("matchTransform", ["head", "knee"], {}),
+        ],
+        values_of("head", *PLACES),
+    ),
+    (
+        "match a node and what it holds",
+        WALLS + [("matchTransform", ["wall", "ball", "tip"], {})],
+        values_of("wall", *PLACES) + values_of("ball", *PLACES),
+    ),
+    (
+        "match the selection",
+        WALLS
+        + [
+            ("select", ["ball"], {}),
+            ("matchTransform", ["tip"], {}),
+            ("matchTransform", ["tip.translateX", "ball"], {}),
+            ("select", ["tip", "ball"], {}),
+            ("matchTransform", [], {"position": True}),
+        ],
+        values_of("tip", *PLACES),
+    ),
+    (
+        "constrain to a node under a mirror",
+        WALLS
+        + transforms("end", "low")
+        + [
+            ("orientConstraint", ["ball", "end"], {}),
+            ("scaleConstraint", ["ball", "end"], {}),
+            ("parentConstraint", ["ball", "low"], {"maintainOffset": True}),
+            set_attr("wall.rotate", 70, -20, 10),
+        ],
+        values_of("end", *PLACES) + values_of("low", *PLACES),
+    ),
+    (
+        "turn nodes in the world",
+        WALLS
+        + [
+            ("xform", ["ball"], dict(RELATIVE_WORLD, rotation=[25, -10, 40])),
+            set_attr("tip.rotateOrder", 4),
+            ("xform", ["tip"], dict(RELATIVE_WORLD, rotation=[25, -10, 40])),
+        ],
+        values("ball.rotate", "tip.rotate"),
+    ),
+    (
+        "place nodes by a relative matrix",
+        WALLS
+        + PIVOTED
+        + [
+            ("xform", ["ball"], dict(RELATIVE_WORLD, matrix=TURNED)),
+            ("xform", ["tip"], {"relative": True, "matrix": TURNED}),
+        ],
+        values_of("ball", "shear", *PLACES)
+        + values_of("tip", *PLACES)
+        + values_of("tip", "rotatePivotTranslate", "scalePivotTranslate"),
+    ),
+    (
+        "place a joint by a matrix",
+        JOINT_CHAINS
+        + [
+            ("xform", ["knee"], {"matrix": TURNED}),
+            ("xform", ["head"], dict(WORLD, matrix=TURNED)),
+        ],
+        values_of("knee", *PLACES) + values_of("head", *PLACES),
+    ),
+    (
+        "read plugs of a pattern",
+        THREE + [("aliasAttr", ["lift", "k2.translateY"], {})],
+        [
+            ("getAttr", ["k?.translateX"], {}),
+            ("getAttr", ["k?.tx", "k1.tx"], {}),
+            ("getAttr", ["k*.translate"], {}),
+            ("getAttr", ["k?.rotateOrder"], {"asString": True}),
+            ("getAttr", ["k?.translateX"], {"lock": True}),
+            ("getAttr", ["k1.translateX", "k1.translateY"], {}),
+            ("getAttr", ["k?.nothing"], {}),
+            ("ls", ["k?.tx"], {}),
+            ("ls", ["k?.tx", "k1"], {}),
+            ("ls", ["k?.nothing"], {}),
+            ("listAttr", ["k?.translate"], {}),
+            ("nodeType", ["k1", "k2"], {}),
+            ("xform", ["k?"], {"query": True, "translation": True}),
+        ],
+    ),
+    (
+        "set plugs of a pattern",
+        THREE
+        + [
+            ("setAttr", ["k?.translateX", 10, 11, 12], {}),
+            ("setAttr", ["k?.scale", 1, 2, 3, 4, 5, 6, 7, 8, 9], {}),
+            ("setAttr", ["k?.translateY", 5], {}),
+            ("setAttr", ["k?.visibility"], {"keyable": False}),
+            ("setAttr", ["k2.translateZ"], {"lock": True}),
+            ("setAttr", ["k?.translateZ", 1, 2, 3], {}),
+        ],
+        [
+            ("getAttr", ["k?.translate"], {}),
+            ("getAttr", ["k?.scale"], {}),
+            ("getAttr", ["k?.visibility"], {"keyable": True}),
+        ],
+    ),
+    (
+        "connect plugs of a pattern",
+        THREE
+        + [
+            ("createNode", ["transform"], {"name": "ball"}),
+            ("connectAttr", ["k?.translateX", "ball.translateX"], {}),
+            ("connectAttr", ["ball.translateY", "k?.translateY"], {}),
+            ("select", ["k?.translateZ"], {}),
+        ],
+        [
+            ("listConnections", ["k?.translateX"], {"plugs": True}),
+            ("listConnections", ["ball"], {"plugs": True, "connections": True}),
+            ("ls", [], {"selection": True}),
+        ],
+    ),
+    (
+        "key plugs of a pattern",
+        THREE
+        + [
+            ("setKeyframe", ["k?.translateX"], {"time": 1}),
+            ("setKeyframe", ["k?.translateX"], {"time": 5, "value": 2}),
+            ("cutKey", ["k?.translateX"], {"time": (5, 5)}),
+        ],
+        [
+            ("keyframe", ["k?.translateX"], {"query": True, "valueChange": True}),
+            ("keyframe", ["k?"], {"query": True, "name": True}),
+            ("listConnections", ["k?.translateX"], {"type": "animCurve"}),
+        ],
+    ),
+    (
+        "place the members of sets",
+        THREE
+        + [
+            ("createNode", ["lambert"], {"name": "paint"}),
+            ("sets", ["k1", "k2"], {"name": "inside"}),
+            ("sets", ["inside", "k3"], {"name": "outside"}),
+            ("sets", [], {"name": "nothing", "empty": True}),
+            ("select", [], {"clear": True}),
+            ("move", [1, 0, 0, "inside"], {"relative": True}),
+            ("move", [0, 1, 0, "outside"], {"relative": True}),
+            ("rotate", [10, 0, 0, "nothing"], {"relative": True}),
+            ("scale", [2, 1, 1, "paint"], {"relative": True}),
+            ("xform", ["outside"], {"rotation": [10, 20, 30]}),
+        ],
+        [
+            ("getAttr", ["k?.translate"], {}),
+            ("getAttr", ["k?.rotate"], {}),
+            ("xform", ["nothing"], {"query": True, "translation": True}),
+        ],
+    ),
+    ("list the history of plugs", HISTORY, histories("end.rotateX", "ball.translateY")),
+    (
+        "list the history of nodes that share some",
+        HISTORY,
+        histories("end", "tip", "times", "ball")
+        + [
+            ("listHistory", ["ball", "end"], {}),
+            ("listHistory", ["end", "tip"], {"pruneDagObjects": True}),
+            ("listHistory", ["ball.nothing"], {}),
+        ],
+    ),
+]
+
+
+def pivoted_joint(name, parent):
+    """A joint with every pivot value under a joint scaled apart."""
+    return [
+        ("createNode", ["joint"], {"name": parent}),
+        ("createNode", ["joint"], {"name": name, "parent": parent}),
+        ("connectAttr", [parent + ".scale", name + ".inverseScale"], {}),
+        set_attr(name + ".jointOrient", 5, 6, 7),
+        set_attr(name + ".rotatePivot", 2, 1, 4),
+        set_attr(name + ".scalePivot", 1, 1, 2),
+        set_attr(name + ".rotatePivotTranslate", 1, 2, 1),
+        set_attr(name + ".scalePivotTranslate", 2, 0, 1),
+    ]
+
+
+# A joint with pivots, a transform under it and one beside
+PIVOTED_JOINT = (
+    pivoted_joint("limb", "stem")
+    + transforms("leaf", "goal")
+    + [("parent", ["leaf", "limb"], {})]
+    + placed("stem", (1, 0, 2), (5, 15, 25), (1, 2, 3))
+    + placed("limb", (1, 2, 3), (10, 20, 30), (1, 2, 3))
+    + placed("goal", (3, 4, 5), (13, 24, 35), (1, 1, 1))
+    + [set_attr("leaf.translate", 1, 1, 1)]
+)
+PIVOT_PLACES = PLACES + (
+    "rotatePivot",
+    "scalePivot",
+    "rotatePivotTranslate",
+    "scalePivotTranslate",
+)
+
+
+def asked_pivots(name):
+    """What `xform` gives of the pivots of a node, in the world and not."""
+    asked = []
+    for flag in ("translation", "rotatePivot", "scalePivot", "pivots", "matrix"):
+        for world in (True, False):
+            space = {"query": True, "worldSpace": world, "objectSpace": not world}
+            space[flag] = True
+            asked.append(("xform", [name], space))
+    return asked
+
+
+FLAT_PAIR = transforms("wall", "tip") + [
+    ("createNode", ["transform"], {"name": "ball", "parent": "wall"}),
+    set_attr("ball.translate", 1, 2, 3),
+]
+SHARED = [("polyCube", [], {"name": "k1", "constructionHistory": False})]
+CASES["points"] += [
+    (
+        "a joint with pivots",
+        PIVOTED_JOINT,
+        asked_pivots("limb") + asked_in_world("leaf") + values("limb.matrix"),
+    ),
+    (
+        "a joint with pivots, no segment scale",
+        PIVOTED_JOINT + [set_attr("limb.segmentScaleCompensate", False)],
+        asked_pivots("limb") + asked_in_world("leaf"),
+    ),
+    (
+        "match a joint with pivots",
+        PIVOTED_JOINT + [("matchTransform", ["limb", "goal"], {})],
+        values_of("limb", *PIVOT_PLACES),
+    ),
+    (
+        "match to a joint with pivots",
+        PIVOTED_JOINT + [("matchTransform", ["goal", "limb"], {})],
+        values_of("goal", *PIVOT_PLACES),
+    ),
+    (
+        "turn and scale a joint about a point",
+        PIVOTED_JOINT
+        + [
+            ("rotate", [1, 2, 3, "limb"], {"pivot": (1, 2, 3)}),
+            ("rotate", [4, 5, 6, "limb"], {"pivot": (1, 2, 3), "relative": True}),
+            ("scale", [2, 3, 4, "limb"], {"pivot": (1, 2, 3), "relative": True}),
+        ],
+        values_of("limb", *PIVOT_PLACES),
+    ),
+    (
+        "constrain a joint with pivots",
+        pivoted_joint("limb", "stem")
+        + transforms("goal")
+        + placed("stem", (1, 0, 2), (5, 15, 25), (1, 2, 3))
+        + placed("limb", (1, 2, 3), (10, 20, 30), (1, 2, 3))
+        + placed("goal", (3, 4, 5), (13, 24, 35), (1, 1, 1))
+        + [
+            ("parentConstraint", ["goal", "limb"], {"maintainOffset": True}),
+            set_attr("goal.translate", 5, 1, 2),
+        ],
+        values_of("limb", *PIVOT_PLACES),
+    ),
+    (
+        "change a rotate order and keep the angles",
+        transforms("ball", "tip")
+        + [
+            set_attr("ball.rotate", 10, 20, 30),
+            set_attr("tip.rotate", 10, 20, 30),
+            ("xform", ["ball"], {"rotateOrder": "zyx", "preserve": False}),
+            ("xform", ["tip"], {"rotateOrder": "zyx", "preserve": True}),
+        ],
+        values("ball.rotate", "tip.rotate", "ball.rotateOrder", "tip.rotateOrder"),
+    ),
+    (
+        "place nodes scaled to nothing",
+        FLAT_PAIR
+        + [
+            set_attr("wall.scale", 0, 1, 1),
+            set_attr("tip.scale", 1, 0, 2),
+            ("move", [1, 0, 0, "tip"], {"relative": True}),
+        ],
+        values("wall.scale", "wall.matrix", "tip.matrix", "tip.translate")
+        + values("ball.worldMatrix[0]", "tip.inverseMatrix"),
+    ),
+    (
+        "give too many numbers",
+        transforms("ball")
+        + [
+            set_attr("ball.translate", 1, 2, 3, 4),
+            set_attr("ball.rotate", 1, 2, 3, 4, 5),
+            set_attr("ball.scaleX", 2, 3),
+            set_attr("ball.scaleY", 2, 3, 4),
+        ],
+        values("ball.translate", "ball.rotate", "ball.scale"),
+    ),
+    (
+        "name components and handles",
+        SHARED,
+        [
+            ("objExists", ["k1.vtx[0]"], {}),
+            ("objExists", ["k1.vtx[99]"], {}),
+            ("objExists", ["k1.vtx[2:99]"], {}),
+            ("objExists", ["k1.cv[0]"], {}),
+            ("objExists", ["k1.rotatePivot"], {}),
+            ("objExists", ["k1.intermediateObject"], {}),
+            ("objExists", ["k1.nothing"], {}),
+            ("objectType", ["k1.translateX"], {}),
+            ("nodeType", ["k1.translateX"], {}),
+            ("listRelatives", ["k1.translateX"], {"parent": True}),
+            ("listRelatives", ["k1.rotatePivot"], {"parent": True}),
+            ("listRelatives", ["k1.nothing"], {}),
+        ],
+    ),
+    (
+        "name nodes twice for sets",
+        transforms("k1", "k2")
+        + [
+            ("sets", ["k1", "k1", "k2"], {"name": "inside"}),
+            ("sets", ["k1", "k1"], {"addElement": "inside"}),
+            ("sets", ["k2", "k2"], {"remove": "inside"}),
+        ],
+        [
+            ("sets", ["inside"], {"query": True}),
+            ("sets", ["inside"], {"query": True, "size": True}),
+        ],
+    ),
+    (
+        "key through two blends",
+        transforms("ball", "goal", "rest")
+        + placed("goal", (4, 5, 6), (40, 5, 60), (1, 1, 1))
+        + placed("rest", (7, 8, 9), (10, 5, 20), (1, 1, 1))
+        + keys_of("ball.translateX", (1, 2), (9, 12))
+        + [
+            ("pointConstraint", ["goal", "ball"], {}),
+            ("parentConstraint", ["rest", "ball"], {}),
+            ("currentTime", [1], {"edit": True}),
+            ("setKeyframe", ["ball.translateX"], {"time": 5, "value": 3}),
+        ],
+        [
+            ("keyframe", ["ball"], {"query": True, "name": True}),
+            ("keyframe", ["ball"], {"query": True, "valueChange": True}),
+            ("listConnections", ["ball"], {"plugs": True, "destination": False}),
+        ],
+    ),
+]
+
+
+def loaded(*nodes):
+    """References of the scene loaded, one after the other."""
+    return [("file", [], {"loadReference": name}) for name in nodes]
+
+
+def of_file(name, **flags):
+    """`file` on a file next to the scene."""
+    return ("file", ["$PY_MAYA_SAMPLES/" + name], flags)
+
+
+def referenced(name, namespace, **flags):
+    return of_file(name, reference=True, namespace=namespace, **flags)
+
+
+def asked_reference(name):
+    """What Maya tells of a reference and of the edits on it."""
+    asked = [("referenceQuery", [name], {flag: True}) for flag in REFERENCE_FLAGS]
+    return asked + [
+        ("referenceQuery", [name], {"nodes": True, "dagPath": True}),
+        ("referenceQuery", [name], {"editNodes": True}),
+        ("referenceQuery", [name], {"editAttrs": True}),
+        ("listConnections", [name], {"connections": True, "plugs": True}),
+    ]
+
+
+REFERENCE_FLAGS = (
+    "isLoaded",
+    "filename",
+    "namespace",
+    "nodes",
+    "editStrings",
+    "topReference",
+)
+STAGED = [
+    ("ls", [], {"references": True}),
+    ("ls", [], {"dagObjects": True, "long": True}),
+    ("ls", [], {"referencedNodes": True}),
+    ("file", [], {"query": True, "reference": True}),
+    ("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True}),
+]
+IN_STAGE = STAGED + asked_reference("aRN") + asked_reference("bRN")
+OF_A = values(
+    "a:ctl.translate",
+    "a:ctl.size",
+    "a:ctl.mode",
+    "a:ctl.label",
+    "a:tip.rotate",
+    "a:tip.scaleX",
+    "a:tip.note",
+    "a:crate.rotateZ",
+    "a:paint.color",
+    "a:in:refCube.translate",
+    "a:in:refCube.scaleY",
+    "lamp.translate",
+) + [
+    ("listConnections", [name], {"connections": True, "plugs": True})
+    for name in ("a:ctl", "a:tip", "a:crate", "lamp", "mine", "a:picks")
+]
+OF_B = values(
+    "b:ctl.size",
+    "b:tip.translateY",
+    "b:tip.scaleX",
+    "b:tip.worldMatrix",
+    "floor.translate",
+) + [
+    ("getAttr", ["b:ctl.scaleX"], {"lock": True}),
+    ("listConnections", ["b:tip"], {"connections": True, "plugs": True}),
+    ("listRelatives", ["shelf"], {"allDescendents": True, "fullPath": True}),
+]
+ONE = {"source": False, "destination": True, "plugs": True}
+A, B, BOTH = loaded("aRN"), loaded("bRN"), loaded("aRN", "bRN")
+REMOVE_ALL = {"removeEdits": True, "failedEdits": True, "successfulEdits": True}
+CASES["stage"] = [
+    ("open with nothing loaded", [], IN_STAGE),
+    ("load a reference", A, IN_STAGE + OF_A),
+    ("load both references", BOTH, IN_STAGE + OF_A + OF_B),
+    ("load them the other way round", loaded("bRN", "aRN"), IN_STAGE + OF_A + OF_B),
+    ("load by path", [of_file("prop.ma", loadReference=True)], IN_STAGE),
+    (
+        "load the reference only",
+        [("file", [], {"loadReference": "aRN", "loadReferenceDepth": "topOnly"})],
+        IN_STAGE,
+    ),
+    (
+        "load and ask for the new nodes",
+        [("file", [], {"loadReference": "aRN", "returnNewNodes": True})],
+        STAGED,
+    ),
+    (
+        "load another file",
+        [("file", ["$PY_MAYA_SAMPLES/ref_child.ma"], {"loadReference": "aRN"})],
+        STAGED + asked_reference("aRN"),
+    ),
+    ("load a missing reference", loaded("zzRN"), STAGED),
+    (
+        "unload a reference",
+        BOTH + [("file", [], {"unloadReference": "aRN"})],
+        IN_STAGE + OF_B + values("lamp.translate", "b:ctl.size"),
+    ),
+    (
+        "unload and load again",
+        BOTH + [("file", [], {"unloadReference": "bRN"})] + B,
+        IN_STAGE + OF_A + OF_B,
+    ),
+    (
+        "unload a reference in a reference",
+        A + [("file", [], {"unloadReference": "a:inRN"})],
+        STAGED + asked_reference("aRN") + asked_reference("a:inRN"),
+    ),
+    (
+        "set values on referenced nodes",
+        A
+        + [
+            set_attr("a:ctl.translate", 7, 8, 9),
+            set_attr("a:ctl.rotateX", 45),
+            set_attr("a:ctl.mode", 1),
+            set_attr("a:ctl.label", "mid", type="string"),
+            set_attr("a:paint.color", 1, 0, 0, type="double3"),
+            set_attr("a:in:refCube.translateZ", 3),
+            set_attr("a:ctl.scaleZ", lock=True),
+            set_attr("a:ctl.visibility", keyable=False),
+        ],
+        asked_reference("aRN") + asked_reference("a:inRN") + OF_A,
+    ),
+    (
+        "set a value back",
+        A + [set_attr("a:ctl.size", 1.5), set_attr("a:ctl.translate", 0, 2, 0)],
+        asked_reference("aRN") + OF_A,
+    ),
+    (
+        "set the default of a referenced value",
+        A + [set_attr("a:ctl.scaleY", 1), set_attr("a:tip.visibility", True)],
+        asked_reference("aRN"),
+    ),
+    (
+        "add and delete attributes of referenced nodes",
+        A
+        + [
+            (
+                "addAttr",
+                ["a:ctl"],
+                {"longName": "mood", "attributeType": "enum", "enumName": "a:b=4"},
+            ),
+            ("addAttr", ["a:crate"], {"longName": "word", "dataType": "string"}),
+            set_attr("a:crate.word", "said", type="string"),
+            ("deleteAttr", ["a:tip.note"], {}),
+        ],
+        asked_reference("aRN")
+        + [
+            ("listAttr", ["a:ctl"], {"userDefined": True}),
+            ("listAttr", ["a:tip"], {"userDefined": True}),
+            ("getAttr", ["a:crate.word"], {}),
+        ],
+    ),
+    (
+        "delete an attribute of the file",
+        A + [("deleteAttr", ["a:ctl.mode"], {})],
+        asked_reference("aRN"),
+    ),
+    (
+        "connect referenced nodes",
+        BOTH
+        + [
+            ("connectAttr", ["a:ctl.rotate", "floor.rotate"], {}),
+            ("connectAttr", ["shelf.scale", "a:ctl.scale"], {}),
+            ("connectAttr", ["a:tip.translateY", "b:in:refCube.translateY"], {}),
+            ("connectAttr", ["a:ctl.scaleX", "a:tip.scaleY"], {}),
+        ],
+        asked_reference("aRN")
+        + asked_reference("bRN")
+        + OF_A
+        + [
+            (
+                "listConnections",
+                ["floor", "shelf"],
+                {"connections": True, "plugs": True},
+            )
+        ],
+    ),
+    (
+        "break the connections of a reference",
+        BOTH
+        + [
+            ("disconnectAttr", ["a:ctl.translate", "lamp.translate"], {}),
+            ("disconnectAttr", ["lamp.rotate", "a:tip.rotate"], {}),
+            ("disconnectAttr", ["a:ctl.size", "a:tip.scaleX"], {}),
+            ("disconnectAttr", ["a:ctl.size", "b:ctl.size"], {}),
+        ],
+        asked_reference("aRN") + asked_reference("bRN") + OF_A,
+    ),
+    (
+        "break a connection and make it again",
+        A
+        + [
+            ("disconnectAttr", ["a:ctl.size", "a:tip.scaleX"], {}),
+            ("connectAttr", ["a:ctl.size", "a:tip.scaleX"], {}),
+        ],
+        asked_reference("aRN") + OF_A,
+    ),
+    (
+        "put a connection in place of one",
+        A + [("connectAttr", ["shelf.scaleX", "a:tip.scaleX"], {"force": True})],
+        asked_reference("aRN") + OF_A,
+    ),
+    (
+        "move nodes between references and the scene",
+        BOTH
+        + [
+            ("parent", ["a:root", "floor"], {}),
+            ("parent", ["shelf", "a:ctl"], {}),
+            ("parent", ["extra"], {"world": True}),
+        ],
+        IN_STAGE,
+    ),
+    (
+        "parent a referenced node back",
+        B + [("parent", ["b:root"], {"world": True})],
+        STAGED + asked_reference("bRN") + OF_B,
+    ),
+    (
+        "parent under a loaded node then unload",
+        A
+        + [("parent", ["floor", "a:tip"], {"relative": True})]
+        + [("file", [], {"unloadReference": "aRN"})],
+        STAGED + asked_reference("aRN"),
+    ),
+    (
+        "edit what a reference holds",
+        A
+        + [
+            ("rename", ["a:ctl", "other"], {}),
+            ("delete", ["a:tip"], {}),
+            ("lockNode", ["a:tip"], {"lock": True}),
+            ("parent", ["a:tip", "a:root"], {"shape": True}),
+        ],
+        STAGED + asked_reference("aRN"),
+    ),
+    (
+        "key a referenced plug",
+        A
+        + [
+            ("setKeyframe", ["a:ctl.rotateY"], {"time": 1, "value": 5}),
+            ("setKeyframe", ["a:ctl.rotateY"], {"time": 9, "value": 25}),
+        ],
+        asked_reference("aRN")
+        + [
+            ("keyframe", ["a:ctl.rotateY"], {"query": True, "valueChange": True}),
+            ("getAttr", ["a:ctl.rotateY"], {"time": 5}),
+            ("ls", [], {"type": "animCurve"}),
+        ],
+    ),
+    (
+        "make a set of referenced nodes",
+        A + [("sets", ["a:ctl", "a:tip", "lamp"], {"name": "chosen"})],
+        [("sets", ["chosen"], {"query": True})] + asked_reference("aRN"),
+    ),
+    (
+        "constrain to a referenced node",
+        A + [("pointConstraint", ["a:tip", "shelf"], {"name": "held"})],
+        values("shelf.translate") + asked_reference("aRN"),
+    ),
+    ("reference a file", [referenced("prop.ma", "c")], STAGED + asked_reference("cRN")),
+    (
+        "reference a file and ask for its nodes",
+        [referenced("prop.mb", "c", returnNewNodes=True)],
+        STAGED,
+    ),
+    (
+        "reference a file into a used namespace",
+        A + [referenced("ref_child.ma", "a"), referenced("ref_child.ma", "lamp")],
+        STAGED,
+    ),
+    (
+        "reference a file with a prefix",
+        [
+            of_file(
+                "ref_child.ma",
+                reference=True,
+                renamingPrefix="pre",
+                defaultNamespace=True,
+            ),
+            of_file("ref_child.ma", reference=True, renamingPrefix="post"),
+        ],
+        STAGED + asked_reference("preRN"),
+    ),
+    (
+        "reference a file merging namespaces",
+        A + [referenced("ref_child.ma", "a", mergeNamespacesOnClash=True)],
+        STAGED,
+    ),
+    (
+        "reference a file into the root namespace",
+        [referenced("ref_child.ma", ":", mergeNamespacesOnClash=True)],
+        STAGED,
+    ),
+    (
+        "reference a file under a group",
+        [referenced("prop.ma", "c", groupReference=True, groupName="held")],
+        STAGED + asked_reference("cRN"),
+    ),
+    (
+        "reference a file without loading it",
+        [referenced("ref_child.ma", "c", deferReference=True)],
+        STAGED + asked_reference("cRN"),
+    ),
+    (
+        "reference a file under a node name",
+        [referenced("ref_child.ma", "c", referenceNode="held")],
+        STAGED + asked_reference("held"),
+    ),
+    ("reference a missing file", [referenced("missing.ma", "c")], STAGED),
+    (
+        "reference a file in a namespace",
+        [
+            ("namespace", [], {"add": "cur"}),
+            ("namespace", [], {"set": "cur"}),
+            referenced("ref_child.ma", "c"),
+            ("setAttr", ["cur:c:refCube.translateX", 2], {}),
+            ("namespace", [], {"set": ":"}),
+        ],
+        STAGED,
+    ),
+    (
+        "give references another namespace",
+        BOTH
+        + [
+            ("namespace", [], {"rename": ["a", "z"]}),
+            of_file("prop.mb", edit=True, namespace="y"),
+        ],
+        IN_STAGE,
+    ),
+    (
+        "give an unloaded reference another namespace",
+        [of_file("prop.mb", edit=True, namespace="y")],
+        STAGED,
+    ),
+    (
+        "remove a loaded reference",
+        BOTH + [("file", [], {"removeReference": True, "referenceNode": "aRN"})],
+        STAGED
+        + asked_reference("bRN")
+        + OF_B
+        + values("lamp.translate", "b:ctl.size")
+        + [("sets", ["mine"], {"query": True})],
+    ),
+    (
+        "remove a reference that drives a constraint",
+        B + [("file", [], {"removeReference": True, "referenceNode": "bRN"})],
+        STAGED + asked_reference("aRN") + values("floor.translate"),
+    ),
+    (
+        "remove an unloaded reference",
+        [("file", [], {"removeReference": True, "referenceNode": "bRN"})],
+        STAGED + asked_reference("aRN") + values("floor.translate"),
+    ),
+    (
+        "remove both references",
+        BOTH
+        + [
+            of_file("prop.ma", removeReference=True),
+            of_file("prop.mb", removeReference=True),
+        ],
+        STAGED,
+    ),
+    (
+        "remove a reference in a reference",
+        A + [("file", [], {"removeReference": True, "referenceNode": "a:inRN"})],
+        STAGED,
+    ),
+    (
+        "import a reference",
+        BOTH + [("file", [], {"importReference": True, "referenceNode": "aRN"})],
+        STAGED + asked_reference("bRN") + asked_reference("a:inRN") + OF_A + OF_B,
+    ),
+    (
+        "import references one in the other",
+        A
+        + [
+            of_file("prop.ma", importReference=True),
+            ("file", [], {"importReference": True, "referenceNode": "a:inRN"}),
+        ],
+        STAGED + OF_A,
+    ),
+    (
+        "import an unloaded reference",
+        [("file", [], {"importReference": True, "referenceNode": "aRN"})],
+        STAGED,
+    ),
+    (
+        "clean an unloaded reference",
+        [("file", [], {"cleanReference": "aRN"})] + A,
+        IN_STAGE + OF_A,
+    ),
+    (
+        "clean a loaded reference",
+        A + [("file", [], {"cleanReference": "aRN"})],
+        STAGED + asked_reference("aRN"),
+    ),
+    (
+        "remove the value edits of a loaded node",
+        A + [("referenceEdit", ["a:ctl"], dict(REMOVE_ALL, editCommand="setAttr"))],
+        asked_reference("aRN") + OF_A,
+    ),
+    (
+        "remove the edits of a loaded reference",
+        A + [("referenceEdit", ["aRN"], dict(REMOVE_ALL))],
+        STAGED + asked_reference("aRN") + OF_A,
+    ),
+    (
+        "remove the connection edits of a loaded reference",
+        A + [("referenceEdit", ["aRN"], dict(REMOVE_ALL, editCommand="connectAttr"))],
+        asked_reference("aRN") + OF_A,
+    ),
+]
+# Enums whose fields do not start at 0, and numbers held in 32 bits
+CASES["units"] += [
+    (
+        "add enums out of order",
+        [
+            (
+                "addAttr",
+                ["posed"],
+                {"longName": "late", "attributeType": "enum", "enumName": "b=4:a=2"},
+            ),
+            (
+                "addAttr",
+                ["posed"],
+                {
+                    "longName": "below",
+                    "attributeType": "enum",
+                    "enumName": "a=5:b=-3:c",
+                    "defaultValue": 9,
+                },
+            ),
+            (
+                "addAttr",
+                ["posed"],
+                {"longName": "blank", "attributeType": "enum", "defaultValue": 3},
+            ),
+            (
+                "addAttr",
+                ["posed"],
+                {"longName": "grown", "attributeType": "enum", "enumName": "a:b"},
+            ),
+            ("addAttr", ["posed.grown"], {"edit": True, "enumName": "z:b=5:c=2:d"}),
+        ],
+        [
+            (command, args, flags)
+            for name in ("late", "below", "blank", "grown")
+            for command, args, flags in (
+                ("addAttr", ["posed." + name], {"query": True, "enumName": True}),
+                ("addAttr", ["posed." + name], {"query": True, "defaultValue": True}),
+                ("attributeQuery", [name], {"node": "posed", "listEnum": True}),
+                ("attributeQuery", [name], {"node": "posed", "range": True}),
+                ("getAttr", ["posed." + name], {}),
+            )
+        ],
+    ),
+    (
+        "set lengths and angles held in 32 bits",
+        [
+            ("addAttr", ["posed"], {"longName": name, "attributeType": kind})
+            for name, kind in (("reach", "floatLinear"), ("lean", "floatAngle"))
+        ]
+        + [set_attr("posed.reach", 0.1), set_attr("posed.lean", 45)],
+        values("posed.reach", "posed.lean"),
+    ),
+]
+
+
+def unloaded(*nodes):
+    """References of the scene unloaded, one after the other."""
+    return [("file", [], {"unloadReference": name}) for name in nodes]
+
+
+def joined_to(name):
+    return ("listConnections", [name], {"connections": True, "plugs": True})
+
+
+ALL_DEPTHS = {"loadReferenceDepth": "all"}
+CASES["stage"] += [
+    (
+        "load everything under two references",
+        [("file", [], dict(ALL_DEPTHS, loadReference=name)) for name in ("aRN", "bRN")],
+        IN_STAGE + asked_reference("a:inRN") + asked_reference("b:inRN"),
+    ),
+    (
+        "load the reference under another, then unload it",
+        BOTH + loaded("b:inRN") + unloaded("a:inRN"),
+        IN_STAGE + asked_reference("a:inRN") + asked_reference("b:inRN"),
+    ),
+    (
+        "put nodes under several loaded ones then unload",
+        A
+        + [
+            ("parent", ["lamp", "a:ctl"], {"relative": True}),
+            ("createNode", ["transform"], {"name": "late", "parent": "a:tip"}),
+            ("parent", ["shelf", "a:root"], {"relative": True}),
+        ]
+        + unloaded("aRN"),
+        IN_STAGE,
+    ),
+    (
+        "take a node out from under a loaded one",
+        A
+        + [("parent", ["extra"], {"world": True, "relative": True})]
+        + unloaded("aRN"),
+        IN_STAGE,
+    ),
+    (
+        "connect two references and unload one",
+        BOTH
+        + [
+            ("connectAttr", ["a:tip.translate", "b:tip.rotatePivot"], {}),
+            ("connectAttr", ["b:paint.color", "a:paint.transparency"], {}),
+        ]
+        + unloaded("bRN"),
+        IN_STAGE
+        + [
+            joined_to("aRN"),
+            joined_to("bRN"),
+            joined_to("a:paint"),
+            joined_to("a:tip"),
+        ],
+    ),
+    (
+        "connect two references, unload both and load them",
+        BOTH
+        + [("connectAttr", ["a:tip.translate", "b:tip.rotatePivot"], {})]
+        + unloaded("bRN", "aRN")
+        + loaded("bRN", "aRN"),
+        IN_STAGE + OF_A + OF_B,
+    ),
+    (
+        "constrain to a referenced node and another, then remove it",
+        A
+        + [
+            set_attr("shelf.translateX", 4),
+            ("pointConstraint", ["a:tip", "shelf", "lamp"], {"name": "held"}),
+            ("file", [], {"removeReference": True, "referenceNode": "aRN"}),
+        ],
+        STAGED
+        + values("lamp.translate", "held.restTranslate")
+        + [
+            joined_to("held"),
+            ("pointConstraint", ["held"], {"query": True, "targetList": True}),
+            ("pointConstraint", ["held"], {"query": True, "weightAliasList": True}),
+        ],
+    ),
+    (
+        "name nodes like the namespaces of references",
+        A
+        + [
+            ("createNode", ["transform"], {"name": "a"}),
+            ("rename", ["lamp", "a"], {}),
+            ("rename", ["shelf", "b"], {}),
+            ("namespace", [], {"add": "floor"}),
+        ],
+        STAGED,
+    ),
+    (
+        "reference a file twice and remove the first",
+        [
+            referenced("ref_child.ma", "c"),
+            referenced("ref_child.ma", "c"),
+            ("file", [], {"removeReference": True, "referenceNode": "cRN"}),
+            referenced("ref_child.ma", "d"),
+        ],
+        STAGED + asked_reference("cRN1") + asked_reference("dRN"),
+    ),
+    (
+        "rename the namespace of a loaded reference",
+        A + [("namespace", [], {"rename": ["a", "zed"]})],
+        IN_STAGE + values("zed:ctl.translate"),
+    ),
+    (
+        "rename the namespace of a loaded reference then unload it",
+        A + [("namespace", [], {"rename": ["a", "zed"]})] + unloaded("aRN"),
+        IN_STAGE,
+    ),
+    (
+        "add attributes to a loaded node, unload and load",
+        A
+        + [
+            (
+                "addAttr",
+                ["a:ctl"],
+                {"longName": "gain", "attributeType": "double", "keyable": True},
+            ),
+            ("addAttr", ["a:ctl"], {"longName": "word", "dataType": "string"}),
+            ("connectAttr", ["a:ctl.gain", "lamp.scaleX"], {}),
+            set_attr("a:ctl.gain", 3),
+        ]
+        + unloaded("aRN")
+        + A,
+        IN_STAGE + values("a:ctl.gain", "a:ctl.word", "lamp.scaleX"),
+    ),
+    (
+        "edit a node of a reference in a reference",
+        A
+        + [
+            set_attr("a:in:refCube.translateZ", 7),
+            ("setAttr", ["a:in:refCube.rotateX"], {"lock": True}),
+            ("connectAttr", ["lamp.scaleX", "a:in:refCube.scaleZ"], {}),
+        ]
+        + unloaded("aRN")
+        + A,
+        IN_STAGE + asked_reference("a:inRN") + OF_A,
+    ),
+    (
+        "delete a node that holds a referenced one",
+        BOTH + [("delete", ["shelf"], {})],
+        IN_STAGE,
+    ),
+    (
+        "delete a node a loaded reference is connected to",
+        A + [("delete", ["lamp"], {})],
+        IN_STAGE + values("a:tip.rotate"),
+    ),
+    (
+        "reference a file with everything under it",
+        [referenced("prop.ma", "c", **ALL_DEPTHS)],
+        STAGED + asked_reference("cRN") + asked_reference("c:inRN"),
+    ),
+    (
+        "reference a file, change it and unload it",
+        [
+            referenced("prop.ma", "c"),
+            set_attr("c:ctl.translateX", 5),
+            ("parent", ["c:root", "shelf"], {"relative": True}),
+            ("group", ["shelf"], {"name": "above"}),
+        ]
+        + unloaded("cRN"),
+        STAGED + asked_reference("cRN"),
+    ),
+    (
+        "import a reference another one is connected to",
+        BOTH + [("file", [], {"importReference": True, "referenceNode": "aRN"})],
+        STAGED + asked_reference("bRN") + [joined_to("b:ctl"), joined_to("floorPoint")],
+    ),
+]
+
+
+def targeted(how, edits):
+    """A case of a point constraint of two targets, `held`, apart from the
+    node it drives."""
+    made = [
+        ("createNode", ["transform"], {"name": n}) for n in ("one", "two", "driven")
+    ]
+    made += [set_attr("one.translateX", 3), set_attr("two.translateY", 4)]
+    made.append(("pointConstraint", ["one", "two", "driven"], {"name": "held"}))
+    asked = [
+        ("ls", ["held", "one", "two", "driven"], {}),
+        joined_to("held"),
+        ("pointConstraint", ["held"], {"query": True, "targetList": True}),
+        ("pointConstraint", ["held"], {"query": True, "weightAliasList": True}),
+        ("listAttr", ["held"], {"userDefined": True}),
+    ]
+    asked += values("driven.translate", "held.restTranslate")
+    return (how, made + edits, asked)
+
+
+TARGET_PLUGS = (
+    ("translate", "targetTranslate"),
+    ("rotatePivot", "targetRotatePivot"),
+    ("rotatePivotTranslate", "targetRotateTranslate"),
+    ("parentMatrix[0]", "targetParentMatrix"),
+)
+BROKEN = [
+    ("disconnectAttr", ["one." + source, "held.target[0]." + target], {})
+    for source, target in TARGET_PLUGS
+]
+CASES["names"] += [
+    targeted("break every connection of a target", BROKEN),
+    targeted("break a connection of a target", BROKEN[:1]),
+    targeted("delete the targets of a constraint", [("delete", ["one"], {})]),
+    targeted(
+        "leave a constraint no weight",
+        [
+            ("setAttr", ["held.restTranslate", 7, 8, 9], {}),
+            set_attr("held.oneW0", 0),
+            set_attr("held.twoW1", 0),
+        ],
+    ),
+    targeted(
+        "leave a constraint no weight nor rest position",
+        [
+            set_attr("held.enableRestPosition", 0),
+            set_attr("held.oneW0", 0),
+            set_attr("held.twoW1", 0),
+        ],
+    ),
+    targeted(
+        "delete the node of a constraint under another",
+        [("parent", ["held", "two"], {"relative": True}), ("delete", ["driven"], {})],
+    ),
+    (
+        "break connections that leave a value",
+        [
+            ("createNode", ["transform"], {"name": "from"}),
+            ("createNode", ["transform"], {"name": "into"}),
+            ("createNode", ["choice"], {"name": "pick"}),
+            ("createNode", ["multMatrix"], {"name": "times"}),
+            set_attr("from.translateX", 3),
+        ]
+        + [
+            (command, [source, target], {})
+            for source, target in (
+                ("from.worldMatrix[0]", "into.offsetParentMatrix"),
+                ("from.worldMatrix[0]", "times.matrixIn[1]"),
+                ("from.translate", "pick.input[2]"),
+                ("from.translateX", "into.scaleX"),
+            )
+            for command in ("connectAttr", "disconnectAttr")
+        ],
+        values("into.offsetParentMatrix", "into.scaleX")
+        + [
+            ("getAttr", ["times.matrixIn"], {"multiIndices": True}),
+            ("getAttr", ["pick.input"], {"multiIndices": True}),
+        ],
+    ),
+]
+
+
+# `file -exportSelected` and `-exportAll`, with what Maya answers on the file
+# they write once it is opened
+def exported(names, **flags):
+    """Select the names and export them to `part.ma`."""
+    asked = {"exportSelected": True, "type": "mayaAscii", "force": True}
+    asked.update(flags)
+    return [("select", list(names), {"noExpand": True}), ("file", [PART], asked)]
+
+
+def whole(**flags):
+    asked = {"exportAll": True, "type": "mayaAscii", "force": True}
+    asked.update(flags)
+    return [("file", [PART], asked)]
+
+
+def of_part(names, *queries):
+    """What Maya tells of the file written, and of what drives the nodes."""
+    asked = [
+        ("ls", [], {"long": True}),
+        ("file", [], {"query": True, "reference": True}),
+        ("currentUnit", [], {"query": True, "linear": True}),
+    ]
+    for name in names:
+        asked.append(
+            (
+                "listConnections",
+                [name],
+                {"connections": True, "plugs": True, "destination": False},
+            )
+        )
+    return (PART, asked + list(queries))
+
+
+PART = "$PY_MAYA_EXPORTS/part.ma"
+KEEP = {"preserveReferences": True}
+LEFT = [
+    ("ls", [], {"selection": True}),
+    ("ls", [], {"long": True}),
+    ("file", [], {"query": True, "reference": True}),
+    ("fileInfo", ["exportedFrom"], {"query": True}),
+]
+CASES["rig"] += [
+    (
+        "export a skinned mesh",
+        exported(["|body"]),
+        LEFT,
+        of_part(
+            ["bodySkin", "|body|bodyShape", "|hip", "bindPose1"],
+            ("skinCluster", ["bodySkin"], {"query": True, "influence": True}),
+            (
+                "skinPercent",
+                ["bodySkin", "bodyShape.vtx[1]"],
+                {"query": True, "value": True},
+            ),
+            ("getAttr", ["|hip.worldMatrix"], {}),
+        ),
+    ),
+    (
+        "export a joint",
+        exported(["|hip"], options="v=0;"),
+        [],
+        of_part(["|hip", "|hip|knee"], ("getAttr", ["|hip|knee.worldMatrix"], {})),
+    ),
+    (
+        "export constrained nodes",
+        exported(["|follower", "|aimed"]),
+        [],
+        of_part(["|follower", "|aimed"], ("getAttr", ["|follower.worldMatrix"], {})),
+    ),
+    ("export a blend shape", exported(["blobShapes"]), [], of_part(["blobShapes"])),
+    ("export an IK handle", exported(["|legIk"]), [], of_part(["|legIk"])),
+    ("export the whole rig", whole(), LEFT, of_part(["bodySkin", "|follower"])),
+]
+CASES["queries"] += [
+    (
+        "export a keyed node",
+        exported(["|timed"]),
+        LEFT,
+        of_part(
+            ["|timed"],
+            ("keyframe", ["|timed"], {"query": True, "valueChange": True}),
+            ("getAttr", ["|timed.translateX"], {"time": 7}),
+        ),
+    ),
+    (
+        "export a set",
+        exported(["mixedSet"]),
+        [],
+        of_part(["mixedSet"], ("sets", ["mixedSet"], {"query": True})),
+    ),
+    (
+        "export a choice",
+        exported(["picked"]),
+        [],
+        of_part(["picked", "kinds", "compounds"]),
+    ),
+    ("export a shader list", exported(["defaultShaderList1"]), [], of_part([])),
+    ("export a component", exported(["|block.f[0]"]), [], of_part([])),
+]
+CASES["points"] += [
+    (
+        "export a lattice",
+        exported(["|cageLattice"]),
+        [],
+        of_part(["cage", "|latticed|latticedShape"]),
+    ),
+    (
+        "export a mesh with history",
+        exported(["|history"]),
+        [],
+        of_part(
+            ["|history|historyShape"],
+            ("polyEvaluate", ["|history"], {"vertex": True}),
+            ("pointPosition", ["|history.vtx[2]"], {"world": True}),
+        ),
+    ),
+]
+CASES["layers"] += [
+    ("export a node in layers", exported(["|box"]), [], of_part(["|box", "layerA"])),
+]
+CASES["units"] += [
+    (
+        "export a node in metres",
+        exported(["|anim"]),
+        [],
+        of_part(
+            ["|anim"],
+            ("getAttr", ["|anim.translate"], {}),
+            ("keyframe", ["|anim"], {"query": True, "valueChange": True}),
+        ),
+    ),
+]
+CASES["refedits"] += [
+    (
+        "export the whole scene with its reference",
+        loaded("eRN") + whole(**KEEP),
+        LEFT,
+        of_part([], ("fileInfo", ["exportedFrom"], {"query": True})),
+    ),
+]
+ASKED_IN_A = of_part(
+    ["aRN"],
+    ("referenceQuery", ["aRN"], {"editStrings": True}),
+    ("referenceQuery", ["aRN"], {"namespace": True}),
+    ("getAttr", ["lamp.translate"], {}),
+)
+ASKED_IMPORTED = of_part(
+    ["a:ctl", "a:tip", "a:crate", "a:crateShape", "a:paintSG"],
+    ("getAttr", ["a:ctl.translate"], {}),
+    ("getAttr", ["a:ctl.size"], {}),
+    ("getAttr", ["a:tip.worldMatrix"], {}),
+    ("sets", ["a:paintSG"], {"query": True}),
+    ("keyframe", ["a:crate"], {"query": True, "valueChange": True}),
+)
+CASES["stage"] += [
+    ("export a referenced node", A + exported(["a:ctl"], **KEEP), LEFT, ASKED_IN_A),
+    (
+        "export a referenced node imported",
+        A + exported(["a:ctl"]),
+        LEFT,
+        ASKED_IMPORTED,
+    ),
+    (
+        "export a reference node",
+        A + exported(["aRN"], **KEEP),
+        [],
+        of_part(["aRN"], ("referenceQuery", ["aRN"], {"editStrings": True})),
+    ),
+    (
+        "export a local node a reference drives",
+        A + exported(["|lamp"], **KEEP),
+        [],
+        ASKED_IN_A,
+    ),
+    (
+        "export both references",
+        BOTH + exported(["a:root", "|shelf"], **KEEP),
+        LEFT,
+        of_part(["aRN", "bRN"], ("listRelatives", ["shelf"], {"allDescendents": True})),
+    ),
+    ("export the whole stage", BOTH + whole(**KEEP), LEFT, of_part(["aRN", "bRN"])),
+    ("export nothing", [("select", [], {"clear": True})] + exported([])[1:], []),
+    (
+        "export with no type",
+        [("select", ["lamp"], {}), ("file", [PART], {"exportSelected": True})],
+        [],
+    ),
+    (
+        "export to a missing folder",
+        [
+            ("select", ["lamp"], {}),
+            (
+                "file",
+                ["$PY_MAYA_EXPORTS/missing/part.ma"],
+                {"exportSelected": True, "type": "mayaAscii", "force": True},
+            ),
+        ],
+        [],
+    ),
+    (
+        "export over a file",
+        BOTH
+        + exported(["floor"], type="mayaBinary")
+        + [("file", [PART], {"exportSelected": True, "type": "mayaAscii"})],
+        LEFT,
+    ),
+]
+
+
+def edits_on(*nodes):
+    """The edits Maya tells for references."""
+    return [("referenceQuery", [name], {"editStrings": True}) for name in nodes]
+
+
+def drag(*names):
+    """Vertices moved from where they are."""
+    return [("move", [1, 0.5, 0] + list(names), {"relative": True})]
+
+
+def removing(name, **flags):
+    return ("referenceEdit", [name], dict(REMOVE_ALL, **flags))
+
+
+def of_reference(name, **flags):
+    return ("file", [], dict(flags, referenceNode=name))
+
+
+UNDER_A = [
+    ("createNode", ["transform"], {"name": "one", "parent": "a:root"}),
+    ("createNode", ["transform"], {"name": "two", "parent": "a:tip"}),
+    ("createNode", ["transform"], {"name": "three", "parent": "two"}),
+    ("parent", ["lamp", "a:ctl"], {"relative": True}),
+]
+CRATE = "a:crateShape"
+CASES["stage"] += [
+    (
+        "move the first vertices of a referenced mesh",
+        A + drag(CRATE + ".vtx[0:2]"),
+        edits_on("aRN") + [("pointPosition", [CRATE + ".vtx[1]"], {"local": True})],
+    ),
+    (
+        "move one vertex of a referenced mesh",
+        A + drag(CRATE + ".vtx[3]"),
+        edits_on("aRN") + [("pointPosition", [CRATE + ".vtx[3]"], {"local": True})],
+    ),
+    (
+        "move two vertices in a row of a referenced mesh",
+        A + drag(CRATE + ".vtx[1:2]") + drag(CRATE + ".vtx[2]"),
+        edits_on("aRN"),
+    ),
+    (
+        "move vertices apart of a referenced mesh",
+        A + drag(CRATE + ".vtx[1]", CRATE + ".vtx[3:4]"),
+        edits_on("aRN"),
+    ),
+    (
+        "move a vertex a referenced file moved",
+        [referenced("points.ma", "p")] + drag("p:tweakedShape.vtx[1]"),
+        edits_on("pRN"),
+    ),
+    (
+        "remove the edits of an unloaded reference with nodes under it",
+        A + UNDER_A + unloaded("aRN") + [removing("aRN")],
+        STAGED
+        + edits_on("aRN")
+        + [
+            ("getAttr", ["lamp.scale"], {}),
+            ("listRelatives", ["two"], {"allDescendents": True, "fullPath": True}),
+        ],
+    ),
+    (
+        "remove the parent edits of an unloaded reference",
+        [removing("aRN", editCommand="parent")],
+        STAGED + edits_on("aRN"),
+    ),
+    (
+        "remove the edits of what a node of the scene is under",
+        [removing("|a:root|a:ctl|a:tip")],
+        STAGED + edits_on("aRN"),
+    ),
+    (
+        "remove the edits of an unloaded reference and rename what clashes",
+        A
+        + [("createNode", ["transform"], {"name": "floor", "parent": "a:root"})]
+        + unloaded("aRN")
+        + [removing("aRN")],
+        STAGED,
+    ),
+    (
+        "import a reference with nodes under the one it holds",
+        A
+        + [
+            ("createNode", ["transform"], {"name": "under", "parent": "a:in:refCube"}),
+            of_reference("aRN", importReference=True),
+        ],
+        STAGED + asked_reference("a:inRN"),
+    ),
+    (
+        "duplicate referenced nodes",
+        BOTH
+        + [
+            ("duplicate", ["a:root"], {"name": "fromA"}),
+            ("duplicate", ["b:root"], {"name": "fromB"}),
+        ],
+        [
+            ("listRelatives", [name], {"allDescendents": True, "fullPath": True})
+            for name in ("fromA", "fromB")
+        ]
+        + [
+            ("getAttr", ["%s|ctl.%s" % (name, plug)], {})
+            for name in ("fromA", "fromB")
+            for plug in ("translate", "mode", "label", "worldMatrix")
+        ]
+        + [
+            ("polyEvaluate", ["%s|ctl|crate" % name], {"vertex": True})
+            for name in ("fromA", "fromB")
+        ],
+    ),
+    (
+        "set a referenced plug over its curve",
+        A + [set_attr("a:crate.rotateZ", 5), set_attr("a:crate.rotateX", 6)],
+        edits_on("aRN"),
+    ),
+    (
+        "set the children of referenced compounds",
+        A
+        + [
+            set_attr("a:crate.translateX", 4),
+            set_attr("a:tip.translateY", lock=True),
+            set_attr("a:tip.translateX", 4),
+            ("connectAttr", ["extra.scaleX", "a:ctl.scaleY"], {}),
+            set_attr("a:ctl.scaleZ", 3),
+        ],
+        edits_on("aRN"),
+    ),
+    (
+        "connect referenced plugs of other units then remove the reference",
+        A
+        + [
+            ("connectAttr", ["a:ctl.rotateX", "floor.scaleX"], {}),
+            ("connectAttr", ["shelf.rotateY", "a:crate.translateY"], {}),
+            of_reference("aRN", removeReference=True),
+        ],
+        STAGED
+        + [("ls", [], {"type": "unitConversion"}), ("getAttr", ["floor.scaleX"], {})],
+    ),
+    (
+        "load again a reference in a reference",
+        A
+        + [
+            set_attr("a:in:refCube.translateX", 4),
+            ("connectAttr", ["a:in:refCube.rotateX", "extra.rotateX"], {}),
+        ]
+        + loaded("a:inRN"),
+        asked_reference("aRN")
+        + asked_reference("a:inRN")
+        + values("a:in:refCube.translate", "extra.rotate")
+        + [joined_to("extra"), joined_to("a:in:refCube")],
+    ),
+    (
+        "edit a reference with nothing under it loaded",
+        [("file", [], {"loadReference": "aRN", "loadReferenceDepth": "topOnly"})]
+        + [set_attr("a:ctl.size", 5), set_attr("a:tip.visibility", 0)],
+        asked_reference("aRN") + asked_reference("a:inRN"),
+    ),
+]
+NESTED = [("file", [], dict(ALL_DEPTHS, loadReference="outerRN"))]
+IN_NESTED = [
+    ("ls", [], {"references": True}),
+    ("ls", [], {"referencedNodes": True}),
+] + [
+    query
+    for name in ("outerRN", "outer:aRN", "outer:bRN", "outer:lateRN", "outer:depsRN")
+    for query in asked_reference(name)
+]
+CASES["refs_nested"] = [
+    ("open with nothing loaded", [], [("ls", [], {"references": True})]),
+    ("load everything", NESTED, IN_NESTED),
+    (
+        "load the top file only",
+        [("file", [], {"loadReference": "outerRN", "loadReferenceDepth": "topOnly"})],
+        IN_NESTED,
+    ),
+    ("unload a reference of the file", NESTED + unloaded("outer:bRN"), IN_NESTED),
+    (
+        "load a reference of the file again",
+        NESTED + loaded("outer:lateRN"),
+        IN_NESTED,
+    ),
+    (
+        "edit nodes two files down",
+        NESTED
+        + [
+            set_attr("outer:a:refCube.translateX", 4),
+            set_attr("outer:b:refCubeShape.visibility", 0),
+            ("connectAttr", ["outer:b:refCube.rotateX", "nestGrp.rotateX"], {}),
+            ("createNode", ["transform"], {"name": "low", "parent": "outer:b:refCube"}),
+            ("addAttr", ["outer:late:refCube"], {"longName": "note"}),
+        ],
+        IN_NESTED
+        + [joined_to("nestGrp"), ("listRelatives", ["low"], {"parent": True})],
+    ),
+    (
+        "edit nodes two files down then unload",
+        NESTED
+        + [
+            set_attr("outer:a:refCube.translateX", 4),
+            ("createNode", ["transform"], {"name": "low", "parent": "outer:b:refCube"}),
+        ]
+        + unloaded("outerRN"),
+        [("ls", [], {"dagObjects": True, "long": True})] + asked_reference("outerRN"),
+    ),
+    (
+        "import the top file",
+        NESTED + [of_reference("outerRN", importReference=True)],
+        [("ls", [], {"references": True})]
+        + asked_reference("outer:aRN")
+        + asked_reference("outer:bRN"),
+    ),
+]
+
+
 def record(calls, command, args, flags):
     """Call the command and keep its answer."""
     call = {"command": command, "args": list(args), "flags": flags}
@@ -13385,6 +15572,818 @@ def record(calls, command, args, flags):
     except (RuntimeError, ValueError, TypeError) as error:
         call["error"] = [type(error).__name__, ("%s" % error).strip()]
     calls.append(call)
+
+
+# Names of components and plugs, what a selection makes of them, and pivots
+CHOSEN = [
+    ("ls", [], {"selection": True}),
+    ("ls", [], {"selection": True, "flatten": True}),
+    ("ls", [], {"orderedSelection": True}),
+]
+
+
+def listed(*names):
+    found = []
+    for name in names:
+        found += [
+            ("ls", [name], {}),
+            ("ls", [name], {"flatten": True}),
+            ("ls", [name], {"long": True}),
+            ("objExists", [name], {}),
+        ]
+    return found
+
+
+def expanded(name, mask):
+    return [
+        ("filterExpand", [name], {"selectionMask": mask}),
+        ("filterExpand", [name], {"selectionMask": mask, "expand": False}),
+    ]
+
+
+def pivots_of(name):
+    found = []
+    for pivot in ("rotatePivot", "scalePivot", "rp", "sp"):
+        plug = name + "." + pivot
+        found.append(("xform", [plug], {"query": True, "translation": True}))
+        flags = {"query": True, "translation": True, "worldSpace": True}
+        found.append(("xform", [plug], flags))
+    for plug in ("rotatePivot", "scalePivot", "rotatePivotTranslate"):
+        found.append(("getAttr", [name + "." + plug], {}))
+    return found
+
+
+CASES["points"] += [
+    (
+        "names of components",
+        [],
+        listed(
+            "plainCube.vtx[*]",
+            "plainCubeShape.vtx[2:3]",
+            "plainCube.vtx[7:99]",
+            "plainCube.vtx[99]",
+            "plainCube.pt[1]",
+            "plainCube.pnts[1:2]",
+            "plainCube.cp[*]",
+            "plainCube.f[*]",
+            "plainCube.e[1]",
+            "plainCube.map[0:3]",
+            "plainCube.cv[0]",
+            "wavy.cv[*]",
+            "wavy.cp[1]",
+            "wavy.ep[*]",
+            "sheet.cv[*]",
+            "sheet.cv[*][*]",
+            "sheet.cv[5]",
+            "sheet.cv[2:7]",
+            "sheet.cv[1][*]",
+            "sheet.cv[0:1][1:2]",
+            "sheet.cp[5]",
+            "cageLattice.pt[*]",
+            "cageLattice.pt[1]",
+            "cageLattice.pt[1][1][1]",
+            "cageLattice.pt[0][*][*]",
+            "inA.vtx[1]",
+            "nothing.vtx[1]",
+        )
+        + expanded("plainCube.vtx[2:3]", 31)
+        + expanded("plainCube.f[*]", 34)
+        + expanded("sheet.cv[2:7]", 28)
+        + expanded("cageLattice.pt[1]", 46),
+    ),
+    (
+        "names of plugs",
+        [],
+        listed(
+            "plainCube.tx",
+            "plainCube.t",
+            "plainCube.i",
+            "plainCube.wm[0]",
+            "plainCube.instObjGroups[0]",
+            "plainCubeShape.pnts[0].pntx",
+            "plainCube.nothing",
+        ),
+    ),
+    (
+        "boxes of components",
+        [],
+        [
+            ("exactWorldBoundingBox", ["plainCube.vtx[0:1]"], {}),
+            ("exactWorldBoundingBox", ["plainCube.f[1]"], {}),
+            ("exactWorldBoundingBox", ["sheet.cv[2:7]"], {}),
+            ("exactWorldBoundingBox", ["cageLattice.pt[1]"], {}),
+            ("exactWorldBoundingBox", ["plainCube.e[0]", "tweaked.vtx[1]"], {}),
+        ],
+    ),
+    (
+        "select components by several names",
+        [select("plainCubeShape.vtx[5]", "plainCube.vtx[0:1]", "plainCube.f[2]")],
+        CHOSEN,
+    ),
+    (
+        "select components of two meshes in turn",
+        [select("plainCube.f[2]", "tweaked.f[1]", "plainCube.f[0:1]")],
+        CHOSEN,
+    ),
+    (
+        "add components of a mesh selected before another",
+        [
+            select("plainCube.f[2]", "tweaked.f[1]"),
+            select("plainCube.f[0:1]", "plainCube.f[2]", add=True),
+        ],
+        CHOSEN,
+    ),
+    (
+        "toggle components",
+        [
+            select("plainCube.vtx[0:3]"),
+            select("plainCube.vtx[2:5]", toggle=True),
+        ],
+        CHOSEN,
+    ),
+    (
+        "deselect components",
+        [
+            select("plainCube.vtx[0:3]", "tweaked"),
+            select("plainCube.vtx[1]", "tweaked", deselect=True),
+        ],
+        CHOSEN,
+    ),
+    (
+        "select points of a surface out of order",
+        [select("sheet.cv[2][2]", "sheet.cv[0:1][1:2]", "sheet.cv[0][0]")],
+        CHOSEN,
+    ),
+    (
+        "select points of a lattice out of order",
+        [select("cageLattice.pt[1][1][0:1]", "cageLattice.pt[0][0][0]")],
+        CHOSEN,
+    ),
+    (
+        "select plugs",
+        [select("plainCube.tx", "plainCube.wm[0]", "plainCube")],
+        CHOSEN,
+    ),
+    (
+        "select a node again with what is under it",
+        [
+            select("plainCubeShape", "wavy"),
+            select("plainCube", add=True, hierarchy=True),
+        ],
+        CHOSEN,
+    ),
+    (
+        "count the components selected",
+        [select("plainCube.vtx[0:3]", "plainCube.f[1]", "tweaked.vtx[2]")],
+        [
+            ("polyEvaluate", [], {"vertexComponent": True}),
+            ("polyEvaluate", [], {"faceComponent": True}),
+            ("polyEvaluate", ["plainCube"], {"vertexComponent": True}),
+        ],
+    ),
+    (
+        "name components that are not there",
+        [
+            select("plainCube.vtx[99]"),
+            select("plainCube.cv[0]"),
+            select("plainCube.nothing"),
+            select("plainCube.vtx["),
+        ],
+        CHOSEN,
+    ),
+    ("places of pivots", [], pivots_of("plainCube") + pivots_of("inA")),
+    (
+        "move pivots by name",
+        [
+            ("move", [1, 2, 3, "plainCube.rotatePivot"], {}),
+            ("move", [4, 5, 6, "inB.scalePivot", "inB.rotatePivot"], {}),
+            ("move", [1, 0, 0, "solo.rp"], {"relative": True}),
+        ],
+        pivots_of("plainCube") + pivots_of("inB"),
+    ),
+    (
+        "move pivots by name to a place in the world",
+        [
+            (
+                "move",
+                [1, 2, 3, "plainCube.rp", "plainCube.sp"],
+                {"absolute": True, "worldSpace": True},
+            ),
+            (
+                "move",
+                [1, 2, 3, "inB.sp", "inB.rp"],
+                {"relative": True, "worldSpace": True},
+            ),
+        ],
+        pivots_of("plainCube") + pivots_of("inB"),
+    ),
+]
+
+CASES["points"] += [
+    (
+        "add a parent to a node of the world",
+        [parent("plainCube", "hidden", addObject=True)],
+        instanced("plainCube", "hidden"),
+    ),
+    (
+        "add a parent to nodes of the world and of a group",
+        [parent("plainCube", "inA", "hidden", addObject=True)],
+        instanced("plainCube", "inA", "hidden"),
+    ),
+    (
+        "add a parent then edit the instance",
+        [
+            parent("wavy", "hidden", addObject=True),
+            ("setAttr", ["|hidden|wavy.translateX", 4], {}),
+        ],
+        instanced("wavy") + [("getAttr", ["|wavy.translate"], {})],
+    ),
+    (
+        "names of components of an intermediate shape",
+        [select("latticedShapeOrig.vtx[0:1]", "latticed.f[0]")],
+        CHOSEN
+        + listed("latticedShapeOrig.vtx[*]", "*Orig.vtx[0]", "latticed*.f[1]")
+        + [("polyEvaluate", ["latticedShapeOrig.vtx[0]"], {"vertex": True})],
+    ),
+    (
+        "move points a pattern finds",
+        [("move", [0, 1, 0, "plain*.vtx[1]"], {"relative": True})],
+        [("pointPosition", ["plainCube.vtx[1]"], {})],
+    ),
+]
+
+# What names components when a mesh has company, and what a selection keeps
+BESIDE = [
+    ("createNode", ["transform"], {"name": "extra", "parent": "plainCube"}),
+]
+CONVERSIONS = ("toVertex", "toEdge", "toFace", "toUV", "toVertexFace")
+
+
+def converted(*names):
+    """Every conversion of components, with what they hold whole or not."""
+    found = []
+    for target in CONVERSIONS:
+        for more in ({}, {"internal": True}, {"border": True}):
+            found.append(
+                (
+                    "polyListComponentConversion",
+                    list(names),
+                    dict(more, **{target: True}),
+                )
+            )
+    return found
+
+
+def with_attr(node, name, kind, **flags):
+    flags.update(longName=name, attributeType=kind, keyable=True)
+    return ("addAttr", [node], flags)
+
+
+def keyed_twice(plug, first, last):
+    return [
+        ("setKeyframe", [plug], {"time": 1, "value": first}),
+        ("setKeyframe", [plug], {"time": 6, "value": last}),
+    ]
+
+
+def counted(name):
+    flags = ("vertex", "edge", "face", "uvcoord", "triangle", "shell", "uvShell")
+    flags += ("boundingBox", "boundingBox2d", "area", "worldArea")
+    return [("polyEvaluate", [name], {flag: True}) for flag in flags]
+
+
+def hiding(name, *chosen):
+    return (
+        "hide %s with %s selected" % (name, " and ".join(chosen)),
+        BESIDE + [select(*chosen), ("hide", [name], {})],
+        CHOSEN,
+    )
+
+
+CASES["points"] += [
+    (
+        "name the components of a mesh with a node beside it",
+        BESIDE + [select("plainCube.vtx[0:1]", "plainCubeShape.f[2]")],
+        CHOSEN
+        + listed("plainCube.vtx[0:1]", "plainCubeShape.vtx[0:1]")
+        + expanded("plainCube.vtx[0:1]", 31)
+        + expanded("plainCube", 12)
+        + [
+            (
+                "polyListComponentConversion",
+                ["plainCube.f[0]"],
+                {"toVertex": True},
+            ),
+            ("listRelatives", [], {"parent": True}),
+        ],
+    ),
+    (
+        "name the points of a curve with a node beside it",
+        [("createNode", ["transform"], {"name": "extra", "parent": "wavy"})],
+        listed("wavy.cv[0:1]", "wavyShape.cv[1]"),
+    ),
+    (
+        "select components then put a node beside the mesh",
+        [
+            select("plainCube.vtx[0:1]"),
+            (
+                "createNode",
+                ["transform"],
+                {"name": "extra", "parent": "plainCube", "skipSelect": True},
+            ),
+        ],
+        CHOSEN,
+    ),
+    (
+        "hilite a node with its plug and components selected",
+        [
+            select("plainCube.vtx[0:1]", "plainCube.translateX", "plainCube"),
+            ("hilite", ["plainCube"], {}),
+        ],
+        CHOSEN,
+    ),
+    hiding("plainCube", "plainCube.translateX"),
+    hiding("plainCube", "plainCube.translateX", "plainCube", "plainCube.vtx[0:1]"),
+    hiding("plainCube", "extra.translateX", "extra", "plainCube.vtx[0:1]"),
+    hiding("plainCubeShape", "plainCube.translateX", "plainCube", "plainCube.f[0]"),
+    hiding("extra", "plainCube.vtx[0]", "extra.translateX", "extra"),
+    (
+        "hide plugs and components",
+        [
+            ("hide", ["plainCube.translateX", "inA.vtx[0]", "inB"], {}),
+            select("plainCube.translateX", "wavy"),
+            ("hide", [], {}),
+            ("showHidden", ["inB.translateX"], {}),
+        ],
+        CHOSEN
+        + [
+            ("getAttr", [name + ".visibility"], {})
+            for name in ("plainCube", "inA", "inB", "wavy")
+        ],
+    ),
+    (
+        "group components and plugs selected",
+        [select("plainCube.vtx[0]", "plainCube.translateX"), ("group", [], {})],
+        CHOSEN + instanced("plainCube"),
+    ),
+    (
+        "group a node selected with components",
+        [select("plainCube.vtx[0]", "inA"), ("group", [], {})],
+        CHOSEN + instanced("inA"),
+    ),
+    (
+        "read a mesh with nothing in it",
+        [("createNode", ["mesh"], {"name": "hollowShape"})],
+        counted("hollowShape")
+        + [
+            ("polyEvaluate", ["hollowShape"], {}),
+            ("exactWorldBoundingBox", ["hollowShape"], {}),
+            ("objectCenter", ["hollowShape"], {}),
+            ("ls", ["hollowShape.vtx[0]"], {}),
+            ("ls", ["hollowShape.f[*]"], {}),
+            ("filterExpand", ["hollowShape.vtx[0]"], {"selectionMask": 31}),
+            ("pointPosition", ["hollowShape.vtx[0]"], {}),
+            ("polyUVSet", ["hollowShape"], {"query": True, "allUVSets": True}),
+            ("polyUVSet", ["hollowShape"], {"query": True, "allUVSetsIndices": True}),
+        ],
+    ),
+    (
+        "cut a mesh from the node that makes it",
+        [("disconnectAttr", ["polyCube1.output", "historyShape.inMesh"], {})],
+        counted("history") + [("pointPosition", ["history.vtx[1]"], {})],
+    ),
+    (
+        "count a mesh with no flag",
+        [],
+        [
+            ("polyEvaluate", ["plainCube"], {}),
+            ("polyEvaluate", [], {}),
+            ("polyEvaluate", ["tweaked"], {}),
+        ],
+    ),
+    (
+        "convert the components of a cube",
+        [],
+        converted("plainCube.vtx[0:3]")
+        + converted("plainCube.vtx[5]")
+        + converted("plainCube.e[0]", "plainCube.e[4]", "plainCube.e[10]")
+        + converted("plainCube.f[0:2]")
+        + converted("plainCube.map[2:5]")
+        + converted("plainCube.map[8:9]")
+        + converted("plainCube.f[0]", "plainCube.vtx[6]")
+        + converted("plainCube.vtx[6]", "plainCube.f[0]"),
+    ),
+    (
+        "convert whole meshes",
+        [],
+        converted("plainCube", "plainCubeShape", "inA.f[1]")
+        + converted("wavy", "plainCube.translateX")
+        + [
+            (
+                "polyListComponentConversion",
+                ["plainCube.f[0]", "plainCube.vtx[6]", "plainCube.e[8]"],
+                {flag: True, "toVertex": True},
+            )
+            for flag in (
+                "fromVertex",
+                "fromEdge",
+                "fromFace",
+                "fromUV",
+                "fromVertexFace",
+            )
+        ]
+        + [
+            (
+                "polyListComponentConversion",
+                ["plainCube.f[0]"],
+                {"toVertex": True, "internal": True, "border": True},
+            ),
+            ("polyListComponentConversion", ["missing"], {"toVertex": True}),
+        ],
+    ),
+    (
+        "bake curves on plugs that round and bound",
+        [
+            with_attr("inA", "near", "double", minValue=0, maxValue=1),
+            with_attr("inA", "count", "long"),
+        ]
+        + keyed_twice("inA.near", 4, -3.7)
+        + keyed_twice("inA.count", 0.4, 3.7)
+        + keyed_twice("inA.visibility", 2, -1)
+        + [
+            (
+                "bakeResults",
+                ["inA.near", "inA.count", "inA.visibility"],
+                {"simulation": False, "time": (1, 6)},
+            ),
+        ],
+        [
+            ("keyframe", [plug], {"query": True, "valueChange": True})
+            for plug in ("inA.near", "inA.count", "inA.visibility")
+        ],
+    ),
+]
+
+
+def tried(name, *calls):
+    """Edits of a referenced node, and what Maya notes of them."""
+    return (name, A + list(calls), edits_on("aRN") + drawn_at("a:crate", "a:ctl"))
+
+
+def drawn_at(*names):
+    return [
+        ("getAttr", [name + "." + plug], {})
+        for name in names
+        for plug in ("translate", "rotate", "scale", "worldMatrix")
+    ]
+
+
+CASES["stage"] += [
+    tried("scale a referenced node by one", ("scale", [1, 1, 1, "a:crate"], {})),
+    tried("scale one axis", ("scale", [1, 3, 1, "a:crate"], {})),
+    tried(
+        "turn a referenced node by nothing",
+        ("rotate", [0, 0, 0, "a:crate"], {"relative": True}),
+    ),
+    tried(
+        "set the scale and pivots a referenced node has",
+        ("xform", ["a:crate"], {"scale": [1, 1, 1]}),
+        ("xform", ["a:crate"], {"pivots": [0, 0, 0]}),
+        ("xform", ["a:crate"], {"rotateOrder": "xyz"}),
+    ),
+    tried(
+        "set the numbers a referenced node has",
+        set_attr("a:crate.scaleY", 1),
+        set_attr("a:crate.scale", 1, 1, 1),
+    ),
+    tried(
+        "scale a keyed referenced node to its values",
+        ("setKeyframe", ["a:ctl.scaleX"], {"time": 1, "value": 2}),
+        ("scale", [2, 1, 1, "a:ctl"], {}),
+    ),
+    tried(
+        "scale a keyed referenced node",
+        ("setKeyframe", ["a:ctl.scaleX"], {"time": 1, "value": 2}),
+        ("scale", [2, 1, 1.5, "a:ctl"], {}),
+    ),
+    tried(
+        "show referenced nodes that show",
+        ("showHidden", ["a:crate"], {"above": True}),
+        ("hide", ["a:tip"], {}),
+        ("hide", ["a:tip"], {}),
+    ),
+    (
+        "parent a referenced node to the one it is under",
+        A + [parent("a:ctl", "a:root")],
+        edits_on("aRN"),
+    ),
+    (
+        "instance a node with a referenced node under it",
+        A + [parent("a:ctl", "lamp"), ("instance", ["lamp"], {"name": "copy"})],
+        [("ls", ["lamp", "copy"], {"dagObjects": True, "long": True})]
+        + [("listRelatives", ["a:ctl"], {"allParents": True, "fullPath": True})]
+        + edits_on("aRN"),
+    ),
+]
+CASES["refedits"] += [
+    (
+        "instance a node a reference drove",
+        loaded("eRN")
+        + [("select", ["localLoc"], {})]
+        + unloaded("eRN")
+        + [("instance", ["localLoc"], {"name": "copy"})],
+        [
+            ("getAttr", ["copy.translate"], {}),
+            ("getAttr", ["localLoc.translate"], {}),
+            ("ls", [], {"dagObjects": True, "long": True}),
+        ],
+    ),
+]
+CASES["refs_nested"] += [
+    (
+        "unload a reference that drives a node",
+        NESTED + unloaded("outer:bRN"),
+        [("getAttr", ["nestLoc.scale"], {}), joined_to("nestLoc")]
+        + asked_reference("outerRN"),
+    ),
+    (
+        "put nodes under several nested references",
+        NESTED
+        + [
+            ("createNode", ["transform"], {"name": "one", "parent": "outer:a:refCube"}),
+            ("createNode", ["transform"], {"name": "two", "parent": "outer:b:refCube"}),
+            parent("two", "one"),
+            ("connectAttr", ["outer:b:refCube.rotateX", "two.rotateX"], {}),
+            ("connectAttr", ["outer:late:refCube.rotateX", "one.rotateX"], {}),
+        ],
+        [
+            query
+            for name in ("outerRN", "outer:aRN", "outer:bRN", "outer:lateRN")
+            for query in edits_on(name)
+        ]
+        + [("listRelatives", ["one"], {})],
+    ),
+]
+
+
+def set_down(name, translate, rotate):
+    return [
+        ("createNode", ["transform"], {"name": name}),
+        set_attr(name + ".translate", *translate),
+        set_attr(name + ".rotate", *rotate),
+    ]
+
+
+# Two targets that turn the held node exactly opposite ways
+OPPOSITE = (
+    set_down("held", (1.75, -1.35, -4), (45, 142, 163))
+    + set_down("first", (-4, -3, -3), (47, -120, 152))
+    + set_down("second", (-1.9, -3.2, -3), (-110, 56, 99))
+    + [
+        ("parentConstraint", [target, "held"], {"maintainOffset": True})
+        for target in ("first", "second")
+    ]
+)
+HELD = [("getAttr", ["held." + plug], {}) for plug in ("translate", "rotate")]
+BOXED = cubes("crate")
+
+CASES["names"] += [
+    ("constrain to targets that turn opposite ways", OPPOSITE, HELD),
+    (
+        "turn one of two opposite targets a little",
+        OPPOSITE + [set_attr("second.rotateX", -109)],
+        HELD,
+    ),
+]
+CASES["queries"] += [
+    (
+        "select components of an intermediate shape",
+        BOXED
+        + [
+            set_attr("crateShape.intermediateObject", True),
+            ("select", ["crateShape.vtx[0]"], {}),
+        ],
+        [
+            ("ls", [], {"selection": True}),
+            ("ls", [], {"selection": True, "long": True}),
+            ("ls", ["crateShape.vtx[0:1]"], {}),
+            ("ls", ["crate.vtx[0:1]"], {}),
+            ("filterExpand", ["crateShape.vtx[0]"], {"selectionMask": 31}),
+        ],
+    ),
+    (
+        "connect the points of shapes",
+        BOXED
+        + [
+            (
+                "curve",
+                [],
+                {
+                    "name": "wire",
+                    "degree": 1,
+                    "point": [(0, 0, 0), (1, 0, 0), (2, 0, 0)],
+                },
+            ),
+            ("connectAttr", ["cubes.translate", "crateShape.pnts[2]"], {}),
+            ("connectAttr", ["cubes.translate", "wire.controlPoints[0]"], {}),
+        ],
+        [
+            ("listConnections", [word], flags)
+            for word in (
+                "wire.controlPoints[0]",
+                "wire.cv[0]",
+                "wire.cv[1]",
+                "wire.controlPoints[1]",
+                "crateShape.pnts[2]",
+                "crate.pt[2]",
+                "crate.vtx[2]",
+                "crate.vtx[3]",
+                "crate.f[0]",
+                "crate.f[2]",
+            )
+            for flags in ({}, {"plugs": True, "connections": True})
+        ],
+    ),
+    (
+        "expand whole objects",
+        BOXED,
+        [
+            ("filterExpand", [word], {"selectionMask": 12, "fullPath": full})
+            for word in ("crate", "crateShape")
+            for full in (True, False)
+        ],
+    ),
+    (
+        "duplicate a node named twice",
+        BOXED
+        + [("select", ["crate"], {}), ("duplicate", [["crate", "crateShape"]], {})],
+        [("ls", [], {"selection": True}), ("ls", ["crate*"], {})],
+    ),
+    (
+        "duplicate a node named twice as roots",
+        BOXED
+        + [
+            ("group", ["crate"], {"name": "box"}),
+            (
+                "duplicate",
+                [["crate", "box", "crateShape"]],
+                {"returnRootsOnly": True},
+            ),
+        ],
+        [("ls", ["box*"], {"dagObjects": True, "long": True})],
+    ),
+    (
+        "duplicate a default node",
+        [("duplicate", ["lambert1"], {}), ("duplicate", ["time1", "cubes"], {})],
+        [("ls", [], {"materials": True}), ("ls", ["cubes*"], {})],
+    ),
+    (
+        "force faces and then their object into a shading group",
+        BOXED
+        + [
+            shading_group("firstSG"),
+            ("sets", ["crate.f[2]", "crate"], {"forceElement": "firstSG"}),
+        ],
+        [("sets", ["firstSG"], {"query": True})],
+    ),
+    (
+        "force an object and then its faces into a shading group",
+        BOXED
+        + [
+            shading_group("firstSG"),
+            ("sets", ["crate", "crate.f[2]"], {"forceElement": "firstSG"}),
+        ],
+        [("sets", ["firstSG"], {"query": True})],
+    ),
+]
+CASES["instances"] += [
+    (
+        "select components of the first instance",
+        [("select", ["hero.vtx[0:1]"], {})],
+        [
+            ("ls", [], {"selection": True}),
+            ("ls", [], {"selection": True, "long": True}),
+        ],
+    ),
+    (
+        "select components of a second instance",
+        [("select", ["heroInstance.vtx[0]"], {})],
+        [("ls", [], {"selection": True})],
+    ),
+]
+CASES["stage"] += [
+    (
+        "add a parent to a referenced node",
+        A + loaded("bRN") + [parent("a:crate", "b:ctl", addObject=True)],
+        [("listRelatives", ["a:crate"], {"allParents": True, "fullPath": True})],
+    ),
+    (
+        "disconnect the creator of a referenced shape",
+        loaded("bRN")
+        + [
+            ("polyCube", [], {"name": "made"}),
+            (
+                "connectAttr",
+                ["polyCube1.output", "b:in:refCubeShape.inMesh"],
+                {"force": True},
+            ),
+            ("disconnectAttr", ["polyCube1.output", "b:in:refCubeShape.inMesh"], {}),
+        ],
+        edits_on("bRN") + [joined_to("b:in:refCubeShape")],
+    ),
+]
+CASES["refs_nested"] += [
+    (
+        "keep a namespace while its reference loads again",
+        [
+            ("file", [], {"loadReference": "outerRN"}),
+            ("file", [], {"loadReference": "outerRN", "loadReferenceDepth": "topOnly"}),
+        ],
+        [
+            ("namespaceInfo", ["outer"], {"listOnlyNamespaces": True, "recurse": True}),
+            ("namespace", [], {"exists": "outer:deps:child"}),
+        ],
+    ),
+    (
+        "move a node from one nested reference to another",
+        NESTED
+        + [
+            ("createNode", ["transform"], {"name": "one", "parent": "outer:a:refCube"}),
+            parent("one", "outer:b:refCube"),
+        ],
+        edits_on("outerRN")
+        + [("listRelatives", ["one"], {"fullPath": True, "parent": True})],
+    ),
+]
+
+CASES["queries"] += [
+    (
+        "count components of meshes selected again",
+        cubes("crate", "chest")
+        + [("select", ["chest.f[0:5]", "crate.vtx[4:7]", "crate"], {})],
+        [
+            ("polyEvaluate", args, flags)
+            for args in ([], ["crate"])
+            for flags in (
+                {"faceComponent": True},
+                {"vertexComponent": True},
+                {"faceComponent": True, "vertexComponent": True},
+                {"vertex": True, "faceComponent": True},
+                {"vertex": True, "face": True},
+            )
+        ],
+    ),
+    (
+        "count components with nothing selected",
+        [("select", [], {"clear": True})],
+        [("polyEvaluate", [], {"faceComponent": True, "vertexComponent": True})],
+    ),
+]
+
+CASES["queries"] += [
+    (
+        "remove an object whose faces came from two shading groups",
+        cubes("crate")
+        + [
+            (
+                "sets",
+                [],
+                {
+                    "empty": True,
+                    "renderable": True,
+                    "noSurfaceShader": True,
+                    "name": "steel",
+                },
+            ),
+            (
+                "sets",
+                [],
+                {
+                    "empty": True,
+                    "renderable": True,
+                    "noSurfaceShader": True,
+                    "name": "brass",
+                },
+            ),
+            ("sets", ["crate.f[5]"], {"forceElement": "brass"}),
+            ("sets", ["crate.f[4:5]"], {"forceElement": "steel"}),
+            ("sets", ["crate"], {"remove": "steel"}),
+        ],
+        [
+            ("sets", ["steel"], {"query": True}),
+            ("sets", ["brass"], {"query": True}),
+            ("ls", [], {"type": "groupId"}),
+        ],
+    ),
+    (
+        "add a proxy of a plug of a missing node",
+        cubes("crate")
+        + [
+            ("addAttr", ["crate"], {"longName": "mirror", "proxy": "noSuchNode.scaleY"})
+        ],
+        [("listAttr", ["crate"], {"userDefined": True})],
+    ),
+]
 
 
 def answers(queries):
@@ -13429,7 +16428,7 @@ def statements(nodes):
 
 def run(path, case):
     """One case on one scene file, as what it called and what Maya answered."""
-    name, edits, queries = case
+    name, edits, queries = case[:3]
     folder = os.path.dirname(os.path.abspath(path)).replace("\\", "/")
     os.environ["PY_MAYA_SAMPLES"] = folder
     new_scene()
@@ -13442,8 +16441,14 @@ def run(path, case):
                 nodes.add(word.partition(".")[0])
     if nodes:
         found["statements"] = statements(nodes)
+    if len(case) > 3:
+        written, asked = case[3]
+        new_scene()
+        cmds.file(written, open=True, force=True, loadReferenceDepth="none")
+        found["exported"] = {"file": written, "queries": answers(asked)}
     text = json.dumps(found, sort_keys=True, default=repr)
     text = text.replace(folder, "$PY_MAYA_SAMPLES")
+    text = text.replace(EXPORTS, "$PY_MAYA_EXPORTS")
     if "/Users/" in text:
         raise RuntimeError("a home folder in the answers of " + path)
     return json.loads(text)
@@ -13480,4 +16485,5 @@ for scene in sorted(CASES):
             by_format[extension] = run(path, case)
         cases.append(by_format)
     write(os.path.join(samples, scene), cases)
+shutil.rmtree(EXPORTS)
 maya.standalone.uninitialize()

@@ -11,17 +11,25 @@ from ..binary import geometry as geo
 from ..binary.scene_chunks import float32_or_infinity
 from . import primitives
 from .attributes import _drivers
-from .edits import MEL_WORDS, connect_attr, legal_name, named, next_name, set_attr
-from .flags import check_flags, strings
+from .component_sets import connect
+from .components import components, point_numbers, vertices_named
+from .edits import (
+    MEL_WORDS,
+    asked_name,
+    connect_attr,
+    legal_name,
+    named,
+    next_name,
+    set_attr,
+)
+from .flags import check_flags, single, strings
 from .geometry import (
     _shape_named,
-    component_of,
     faces_of,
     geometry_input,
     has_history,
     keep_tags,
     keep_uvs,
-    point_indices,
     points_of,
     stored,
     tweaks,
@@ -29,7 +37,7 @@ from .geometry import (
 from .names import in_namespace
 from .node_edits import _free_name, create_named
 from .nodes import _intermediate
-from .set_edits import _connect, _member_plug
+from .set_edits import _member_plug
 from .transforms import (
     IDENTITY,
     PLACING,
@@ -425,7 +433,11 @@ def _tweak_mesh(
     if not moves:
         return
     values = []
-    for index in range(max(list(had) + list(moves)) + 1):
+    indices = range(max(list(had) + list(moves)) + 1)
+    if shape.is_referenced:
+        # An edit for each tweak
+        indices = sorted({*had, *moves})
+    for index in indices:
         tweak = list(had.get(index, (0.0, 0.0, 0.0)))
         if index in moves:
             for axis in range(3):
@@ -438,6 +450,10 @@ def _tweak_mesh(
                     moved = single(was + single(new - single(vertex + was)))
                 tweak[axis] = moved / linear
         values.append((tweak[0], tweak[1], tweak[2]))
+    if shape.is_referenced:
+        for index, value in zip(indices, values):
+            shape.attr(f"pt[{index}]")._write(value, kept=True)
+        return
     plug._replace_elements(values)
 
 
@@ -524,12 +540,12 @@ def transform_points(
     if len(numbers) != 3:
         raise NotImplementedError(f"{command} of points with {len(numbers)} numbers")
     asked: dict[int, tuple[Node, str, Geometry, list[int]]] = {}
-    for word in words:
-        shape, path, kind, brackets = component_of(wiring.names, word)
+    for part in components(wiring, words):
+        shape = part.node
         if id(shape) not in asked:
-            asked[id(shape)] = (shape, path, stored(wiring, shape), [])
+            asked[id(shape)] = (shape, part.path, stored(wiring, shape), [])
         _, _, geometry, order = asked[id(shape)]
-        order += point_indices(geometry, kind, brackets, word)
+        order += point_numbers(geometry, part)
     length = wiring.names.scene.units.size("linear")
     to_place = command == "move" and not flags.get("relative")
     changes = []
@@ -785,7 +801,7 @@ def color_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
         "edit",
     )
     check_flags("polyColorSet", flags, handled)
-    (word,) = strings(args)
+    word = single("polyColorSet", args)
     node = _mesh_with_sets(wiring, word, "polyColorSet")
     sets = _Sets(wiring, node, False)
     listed = list(sets.mesh.colour_sets)
@@ -863,7 +879,7 @@ def uv_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
         "edit",
     )
     check_flags("polyUVSet", flags, handled)
-    (word,) = strings(args)
+    word = single("polyUVSet", args)
     node = _mesh_with_sets(wiring, word, "polyUVSet")
     sets = _Sets(wiring, node, True)
     listed = list(sets.mesh.uv_sets)
@@ -936,22 +952,6 @@ def _corners(mesh: geo.Mesh, word: str) -> list[int]:
     return corners
 
 
-def _vertices(part: str, count: int, word: str) -> list[int] | None:
-    """The vertices a component names, None for the whole mesh."""
-    if not part:
-        return None
-    if not (part.startswith("vtx[") and part.endswith("]")):
-        raise NotImplementedError(f"polyColorPerVertex of {word}")
-    bracket = part[4:-1]
-    if bracket in (":", "*"):
-        return None
-    first, colon, last = bracket.partition(":")
-    chosen = list(range(int(first), int(last) + 1)) if colon else [int(first)]
-    if not chosen or chosen[-1] >= count:
-        raise ValueError(f"No object matches name: {word}")
-    return chosen
-
-
 def color_per_vertex(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
@@ -960,13 +960,15 @@ def color_per_vertex(
     check_flags(
         "polyColorPerVertex", flags, ("query", "colorRGB", "alpha", "notUndoable")
     )
-    (word,) = strings(args)
-    base, _, part = word.partition(".")
-    node = _mesh_with_sets(wiring, base, "polyColorPerVertex")
+    word = single("polyColorPerVertex", args)
+    node = _mesh_with_sets(wiring, word.partition(".")[0], "polyColorPerVertex")
     sets = _Sets(wiring, node, False)
     mesh = sets.mesh
     corners = _corners(mesh, word)
-    chosen = _vertices(part, len(mesh.points) // 3, word)
+    # None for the whole mesh
+    chosen: list[int] | None = vertices_named(wiring, [word])
+    if chosen is not None and len(chosen) * 3 == len(mesh.points):
+        chosen = None
     listed = list(mesh.colour_sets)
     if flags.get("query"):
         if chosen is None or len(chosen) != 1:
@@ -1206,7 +1208,7 @@ def _primitive(
     # Maya writes a normal type below the limits `setAttr` keeps
     shape.attr("normalType")._write(0)
     target = "initialShadingGroup.dagSetMembers"
-    _connect(wiring(), _member_plug(wiring(), shape), target, True)
+    connect(wiring(), _member_plug(wiring(), shape), target, True)
     made = [names.name(holder)]
     if creator is not None:
         creator_name = names.name(creator)
@@ -1302,7 +1304,7 @@ def _transform_and_shape(
         raise NotImplementedError(f"the name {flags['name']}, a word of MEL")
     if flags.get("name"):
         # A name only a node under another parent has is kept
-        base = in_namespace(names, legal_name(str(flags["name"])))
+        base = asked_name(names, str(flags["name"]))
         transform = _free_name(scene, base, True, None)
     else:
         transform = next_name(scene, in_namespace(names, default))

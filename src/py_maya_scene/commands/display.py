@@ -6,6 +6,8 @@ from collections import deque
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..dag_paths import parent_path
+from .attributes import _settable, resolved
+from .boxes import center
 from .edits import (
     _new_name,
     connect_attr,
@@ -15,10 +17,9 @@ from .edits import (
     set_attr,
 )
 from .flags import check_flags, strings
-from .geometry import center
-from .node_edits import create_named
+from .node_edits import create_named, discard
 from .node_edits import parent as reparent
-from .nodes import _intermediate, is_a, is_startup
+from .nodes import _intermediate, is_a, is_startup, plug_owners
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -56,7 +57,7 @@ def group(
         for word in strings(args):
             members.append(names.one(word))
         if not members:
-            raise NotImplementedError("group of nothing selected")
+            raise RuntimeError("Not enough objects or values.")
     parent = None
     if flags.get("parent") is not None and not flags.get("world"):
         found, at = names.one(str(flags["parent"]))
@@ -116,19 +117,13 @@ def space_locator(
 
 def _show(wiring: Wiring, nodes: list[Node], shown: bool) -> None:
     """Set the visibility of nodes, but where it is locked or connected,
-    which Maya leaves."""
-    free = []
+    which Maya leaves, or what is asked already."""
     for node in nodes:
-        driver = wiring.driver(node, "v", "visibility")
-        if driver is not None and is_a(driver.node, "animCurve"):
-            # Maya shows or hides it until it reads the curve again
-            raise NotImplementedError(
-                f"the visibility of {node.name}, which is animated"
-            )
-        if not node.attr("visibility").locked and driver is None:
-            free.append(node)
-    for node in free:
-        node.attr("visibility").value = shown
+        plug = node.attr("visibility")
+        if plug.locked or not _settable(wiring, plug):
+            continue
+        if bool(resolved(wiring, plug)) != shown:
+            set_attr(wiring, (f"{wiring.names.name(node)}.visibility", shown), {})
 
 
 def _meshes_under(node: Node) -> list[Node]:
@@ -232,6 +227,18 @@ def _top_nodes(names: Names) -> list[Node]:
     return found
 
 
+def _dag_nodes(names: Names, words: list[str]) -> list[Node]:
+    """The DAG nodes names lead to. Plugs, components and other nodes are
+    passed over."""
+    found = []
+    for word in words:
+        if "." in word:
+            plug_owners(names, word)
+        else:
+            found += [node for node, _ in names.pick(word) if node.is_dag]
+    return found
+
+
 def hide(
     names: Names, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[Node]:
@@ -241,7 +248,7 @@ def hide(
     if flags.get("allObjects"):
         nodes = _top_nodes(names)
     else:
-        nodes = [node for word in strings(args) for node, _ in names.pick(word)]
+        nodes = _dag_nodes(names, strings(args))
     _show(wiring, nodes, False)
     return nodes
 
@@ -255,13 +262,12 @@ def show_hidden(
         nodes = [node for node in names.nodes if node.is_dag]
     else:
         nodes = []
-        for word in strings(args):
-            for node, _ in names.pick(word):
-                nodes.append(node)
-                above = node.parent
-                while flags.get("above") and above is not None:
-                    nodes.append(above)
-                    above = above.parent
+        for node in _dag_nodes(names, strings(args)):
+            nodes.append(node)
+            above = node.parent
+            while flags.get("above") and above is not None:
+                nodes.append(above)
+                above = above.parent
     _show(wiring, nodes, True)
 
 
@@ -270,7 +276,7 @@ def _layers(names: Names) -> tuple[Node, list[Node]]:
     managers = []
     layers = []
     for node in names.nodes:
-        if node.type == "displayLayerManager":
+        if node.type == "displayLayerManager" and not node.is_referenced:
             managers.append(node)
         elif node.type == "displayLayer" and node.name != "defaultLayer":
             layers.append(node)
@@ -376,19 +382,7 @@ def create_display_layer(
         members = _members(names, strings(args), not flags.get("noRecurse"))
     layer = create_named(names, wiring, "displayLayer", str(name))
     links = wiring()
-    taken = set(manager.attr("dli")._element_indices())
-    for _, source, _ in links.entries(manager):
-        if source.node is manager and source.attribute.startswith(
-            ("dli[", "displayLayerId[")
-        ):
-            taken.add(int(source.attribute.partition("[")[2].partition("]")[0]))
-    index = 1
-    while index in taken:
-        index += 1
-    number = int(flags["number"]) if flags.get("number") is not None else index
-    manager.attr(f"dli[{index}]")._write(number, kept=True)
-    plug = f"{names.name(manager)}.displayLayerId[{index}]"
-    connect_attr(scene, links, (plug, f"{names.name(layer)}.identification"), {})
+    _join_layer(links, manager, layer, flags.get("number"))
     order = 0
     for node in layers:
         order = max(order, int(node.attr("displayOrder").value))
@@ -396,6 +390,51 @@ def create_display_layer(
     if members:
         _put(links, layer, members)
     return layer
+
+
+def _join_layer(
+    wiring: Wiring, manager: Node, layer: Node, number: int | None = None
+) -> None:
+    """Connect a layer to the next free number of the layer manager."""
+    names = wiring.names
+    taken = set(manager.attr("dli")._element_indices())
+    taken.update(_layer_numbers(wiring, manager))
+    index = 1
+    while index in taken:
+        index += 1
+    number = index if number is None else int(number)
+    manager.attr(f"dli[{index}]")._write(number, kept=True)
+    plug = f"{names.name(manager)}.displayLayerId[{index}]"
+    connect_attr(names.scene, wiring, (plug, f"{names.name(layer)}.identification"), {})
+
+
+def _layer_numbers(wiring: Wiring, manager: Node) -> dict[int, Node]:
+    """The layers of a layer manager by number."""
+    found = {}
+    for _, source, destination in wiring.entries(manager):
+        if source.node is manager and source.attribute.startswith(
+            ("dli[", "displayLayerId[")
+        ):
+            index = int(source.attribute.partition("[")[2].partition("]")[0])
+            found[index] = destination.node
+    return found
+
+
+def join_layers(names: Names, wiring: Wiring, nodes: list[Node]) -> None:
+    """Give the layers of an imported file to the layer manager of the
+    scene. Maya drops the manager and the default layer they had."""
+    managers = [node for node in nodes if node.type == "displayLayerManager"]
+    for manager in managers:
+        own = names.find("layerManager")
+        if not own:
+            continue
+        layers = _layer_numbers(wiring, manager)
+        discard(names.scene, wiring, manager)
+        for index, layer in sorted(layers.items()):
+            if index:
+                _join_layer(wiring, own[0][0], layer)
+            else:
+                discard(names.scene, wiring, layer)
 
 
 def edit_display_layer_members(

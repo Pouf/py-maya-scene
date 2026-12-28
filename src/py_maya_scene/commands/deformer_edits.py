@@ -10,13 +10,15 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..binary import geometry as geo
 from ..resolvers.file_attributes import maya_year
+from .components import vertices_named
 from .connections import in_component_sets
 from .constraint_edits import _leaf
-from .edits import ALIAS_FLAGS, add_attr, connect_attr, named, next_name, set_attr
-from .flags import check_flags, pairs, strings
+from .edits import ALIAS_FLAGS, add_attr, connect_attr, named, set_attr
+from .flags import check_flags, pairs, single, strings
 from .geometry import _shape_named, points, topology
 from .node_edits import create_named
 from .nodes import _intermediate
+from .primitives import ranges
 from .transforms import (
     IDENTITY,
     point,
@@ -217,11 +219,11 @@ def deformed(
     scene = names.scene
     node = create_named(names, wiring, kind, name)
     stem = f"{shape.name.rpartition('|')[2]}Orig"
-    orig_name = stem if not scene._names().get(stem) else next_name(scene, stem)
+    orig_name = scene._names().free(stem)
     orig = create_named(names, wiring, "mesh", orig_name, names.name(holder))
     if between is not None:
         between(node)
-    scene._copy_records(orig, shape)
+    scene._copy_records(orig, scene._own_form(shape))
     scene._drop_mesh(shape)
     orig_plug = names.name(orig)
     set_attr(wiring(), (f"{orig_plug}.intermediateObject", True), {})
@@ -326,17 +328,10 @@ def cluster(
     words = strings(args)
     if len(words) != 1:
         raise NotImplementedError("cluster of several objects or of the selection")
-    base, _, component = words[0].partition(".")
-    shape = _mesh(wiring(), base)
-    count = _count(wiring(), shape)
-    vertices = list(range(count))
-    if component:
-        if not (component.startswith("vtx[") and component.endswith("]")):
-            raise NotImplementedError(f"cluster of {words[0]}")
-        low, _, high = component[4:-1].partition(":")
-        vertices = list(range(int(low), int(high or low) + 1))
-        if vertices[-1] >= count:
-            raise ValueError(f"No object matches name: {words[0]}")
+    shape = _mesh(wiring(), words[0].partition(".")[0])
+    vertices = vertices_named(wiring(), words)
+    if not vertices:
+        raise NotImplementedError(f"cluster of {shape.name}, with no vertex")
     holder = shape.parent
     if holder is None:
         raise NotImplementedError(f"cluster of {shape.name}, with no transform")
@@ -376,8 +371,10 @@ def cluster(
 
     node, orig = deformed(names, wiring, "cluster", name, shape, handle)
     name = names.name(node)
-    if component:
+    if "." in words[0]:
         tag = name
+        whole = len(vertices) == _count(wiring(), shape)
+        texts = ["vtx[*]"] if whole else ranges("vtx", vertices)
         set_attr(
             wiring(),
             (f"{name}.input[0].componentTagExpression", tag),
@@ -388,7 +385,7 @@ def cluster(
         set_attr(
             wiring(), (f"{orig_name}.gtag[{index}].gtagnm", tag), {"type": "string"}
         )
-        orig.attr(f"gtag[{index}].gtagcmp")._store_data([component], "componentList")
+        orig.attr(f"gtag[{index}].gtagcmp")._store_data(texts, "componentList")
     node.attr("geomMatrix[0]")._store_data(place)
     if flags.get("relative"):
         set_attr(wiring(), (f"{name}.relative", True), {})
@@ -441,7 +438,7 @@ def deformer_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
     check_flags("deformer", flags, ("query", "geometry"))
     if not flags.get("geometry"):
         raise NotImplementedError(f"deformer query of {sorted(flags)}")
-    (word,) = strings(args)
+    word = single("deformer", args)
     node, _ = wiring.names.one(word)
     shapes = []
     for _, source, destination in wiring.entries(node):
@@ -503,6 +500,8 @@ def lattice(
         if holder is None:
             raise NotImplementedError(f"lattice of {shape.name}, with no transform")
         local = points(wiring(), rest_shape(wiring(), shape), single=True)
+        if not local:
+            raise NotImplementedError(f"lattice of {shape.name}, with no vertex")
         low = [min(p[a] for p in local) for a in range(3)]
         high = [max(p[a] for p in local) for a in range(3)]
         middle = [(a + b) / 2 for a, b in zip(low, high)]

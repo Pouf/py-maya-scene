@@ -3,11 +3,21 @@
 This page documents limitations of py_maya_scene that arise from reading a
 scene file rather than querying a running Maya.
 
-## The file, not the loaded scene
+## The file and its references
 
-py_maya_scene sees what the file stores. Referenced files are not loaded, so
-the nodes they hold are not in `Scene.nodes`; only the reference itself and
-the edits the file makes to referenced nodes are.
+py_maya_scene sees what files store. `parse()` loads the references Maya loads
+when it opens the scene, so `Scene.nodes` holds their nodes too, and
+`node.is_referenced` tells them from the scene's own.
+
+- A reference stays not loaded, with a warning in the log, when its file is
+  missing, is not a `.ma` or a `.mb` file (Alembic, USD), leads back to
+  itself, or is refused for another reason listed [below](#references). The
+  scene keeps the reference as it was, where Maya defers one it did not find.
+- Loading reads every referenced file, which can take 10 seconds on a shot
+  with several rigs. `parse(path, load_references=False)` reads the one file,
+  which is enough to list and remap its dependencies.
+- `Scene.reference_edits()` gives the edits of loaded references to read
+  only. Changing them takes a scene parsed with `load_references=False`.
 
 ## Attribute values
 
@@ -60,29 +70,24 @@ out of attribute records, where `.ma` writes `setAttr` statements.
 `sets -query`, `lockNode -query`, `xform -query`, `currentUnit -query`,
 `currentTime -query`, `fileInfo -query`, `namespaceInfo` and the scene
 name, type and references of `file -query` as Maya does for the same file
-opened without loading its references. Each is checked against Maya 2022 and 2025
+opened with its references loaded or not. Each is checked against Maya 2022 and 2025
 on every fixture. Not everything Maya knows is in a file:
 
 - Maya's own default nodes (`time1`, `lambert1`, `initialShadingGroup`...) and
   the connections between them are listed for the Maya version that saved the
   file, known for Maya 2019 and 2022 to 2025. The default nodes a plugin
   adds when it loads (Arnold's `defaultArnoldRenderOptions`) are not.
-- Referenced nodes are not listed, since references are not loaded.
+- The nodes and the namespace of a reference that is not loaded are not
+  listed.
 - A wildcard does not find the nodes Maya hides from a plain `ls`, its object
-  filters.
+  filters, neither in `ls` nor in `select` or any other command.
 - `listConnections` and `connectionInfo` give the connections plug by plug in
   file order. Maya orders the connections of one plug its own way.
-- A connection made with `-nextAvailable` takes the first free element. On
-  `defaultShaderList1`, Maya takes one that depends on what the session did
-  before.
 - `getAttr` gives the value the file stores. A connected plug gives the
-  value of the plug that drives it, through `unitConversion` nodes too,
-  when that plug holds a stored value. An animation curve gives its value
-  at the time the file was saved at where no key is interpolated, at a key
-  or outside the keys of a curve that stays constant there. `getAttr`
-  raises `NotImplementedError` when Maya computes the driving plug
-  otherwise, as between the keys of a curve, for a constraint, an
-  expression, a matrix of the hierarchy or the output of a shader.
+  value of the plug that drives it, through `unitConversion`, `pairBlend`
+  and `blendWeighted` nodes too, or what an animation curve or a constraint
+  gives. `getAttr` raises `NotImplementedError` when Maya computes the
+  driving plug otherwise, as for an expression or the output of a shader.
 - `getAttr` gives `None` for the data Maya's own `getAttr` shows nothing
   of, meshes, curves, surfaces, lattices, `Int64Array` and `matrixArray`.
   A compound or a multi with a child or an element that is not a number
@@ -91,7 +96,8 @@ on every fixture. Not everything Maya knows is in a file:
   whole list of layer ids of a layer manager, a multi of numbers Maya
   computes that the file does not store, an output of no known kind, and
   a plug name several nodes with the attribute share, of which Maya gives
-  each value.
+  each value, and several plugs at once of a kind Maya was not measured on,
+  as colours.
 - A plug that takes any data, as the member plugs of a set or the
   placeholders of a reference, shows what the plug driving it gives. For a
   member of a set that is an error, as in Maya once it has read the member.
@@ -106,16 +112,9 @@ on every fixture. Not everything Maya knows is in a file:
   and 2025. Attributes of other node types come in schema order. The
   attributes a plugin adds to Maya's own node types, as Arnold does, are
   listed when the file requires the plugin.
-- References answer as they do while not loaded. `referenceQuery -isLoaded`
-  is false, `-nodes` gives nothing, `file -query -deferReference` is true and
-  the references of a referenced file are not known. `-filename` expands
-  environment variables and does not search for a missing file.
-  `referenceQuery -namespace` fails as in Maya, since the namespace exists
-  once the reference is loaded. `file -query -namespace` gives it.
 - Edit strings show numbers the way Maya does, six decimals, or six digits
   below one. Maya shows another number for a whole number beyond 32 bits,
-  py_maya_scene shows the stored one. Edits on the references of a
-  referenced file are not listed, as in Maya while it is not loaded.
+  py_maya_scene shows the stored one.
 - `sets -query` lists members in file order, Maya orders them its own way,
   and so does `select` of a set.
 - `getAttr` of the matrices of a transform and `xform` compute them as Maya
@@ -126,11 +125,9 @@ on every fixture. Not everything Maya knows is in a file:
   from a connection, as a time warp, and tangent types Maya no longer
   makes raise `NotImplementedError`. `keyframe` and `keyTangent` take a
   curve, a plug or a node one curve drives, `keyframe -eval` one time.
-- `setKeyframe` of a node named alone refuses a plug something other
-  than a curve drives, where Maya adds a `pairBlend`, and a keyable multi,
-  whose elements Maya's session holds. `setDrivenKeyframe` refuses a
-  plug keyed over time, where Maya adds a `blendWeighted`. `cutKey`
-  does not keep the keys it cuts, which Maya puts in its clipboard, and
+- `setKeyframe` refuses a translate or a rotate next to one an animation
+  layer or a `blendWeighted` drives, and a node named alone with a keyable
+  multi, whose elements Maya's session holds. `cutKey` does not keep the keys it cuts, which Maya puts in its clipboard, and
   refuses the `-option` values that move the keys after the range
   (`curveCollapse`, `curveConnect`, `areaCollapse`), and `-option curve`
   where it would put a key on a weighted curve. No key is ever selected,
@@ -164,13 +161,16 @@ on every fixture. Not everything Maya knows is in a file:
   the commands still answer the stored values. After an edit that moves
   a constraint's target, Maya may list the constraint's connections in
   another order.
-- `setAttr` refuses a plug a constraint drives.
+- A value set on a plug an animation curve or a constraint drives is given
+  until something the plug is computed from changes, as in Maya, and no
+  file keeps it. A copy of a node with a blend Maya has not computed yet
+  may get other values than Maya's.
 - `delete` refuses an animation layer, which Maya deletes with the layers
   under it and their blend nodes.
 - `hide` and `showHidden` refuse a node whose visibility is animated,
   `camera` a name Maya has to change. A constraint command given a node
-  that has a constraint of its type adds its targets with `-weight`
-  only, another flag is refused. `keyframe -query` of a node or compound
+  that has a constraint of its type refuses an offset for an aim or a scale
+  constraint. `keyframe -query` of a node or compound
   several curves drive is refused for Maya 2023 and 2024, whose order
   was not measured. The default display layer does not list the holders
   Maya keeps under a shape with curves on it.
@@ -212,9 +212,11 @@ on every fixture. Not everything Maya knows is in a file:
   plugins the file requires, `undoInfo`, `refresh` and `dgdirty` change
   nothing, `help -popupMode` and `displayPref -materialLoadingMode` keep
   what they are given.
-- `referenceEdit` only removes edits, and refuses a local node or plug
-  as the target of connection edits, of which Maya drops more than those
-  of the plug, and `-editCommand lock`. `scaleKey` refuses
+- `referenceEdit` only removes edits. On a reference that is not loaded it
+  refuses a local node or plug as the target of connection edits, of which
+  Maya drops more than those of the plug. On a loaded one it refuses edits
+  that delete an attribute, the removal of which crashes Maya, and edits
+  Maya failed to make. `scaleKey` refuses
   tangents with a slope of their own and weighted curves when keys move, a
   key moved onto another, which Maya lands a tick later, a mirror of keys
   whose in and out tangents differ, and `-includeUpperBound` off. `delete
@@ -224,7 +226,8 @@ on every fixture. Not everything Maya knows is in a file:
   it had, so a driver whose output is not known is refused as for
   `disconnectAttr`. The key commands refuse a node named alone that a
   curve drives on a plug of no known kind, and `-shape` off.
-  `duplicate -parentOnly` refuses a node named with a node above it,
+  `duplicate -parentOnly` refuses a node named twice or with a node above
+  it, and so does `-name` with `#` for a node named twice,
   `pickWalk` a node under a shape, and a constraint command a constraint
   named as its own target. `getAttr -time` refuses a plug driven twice,
   by a connection into it and one into a compound above it.
@@ -246,8 +249,10 @@ on every fixture. Not everything Maya knows is in a file:
   mesh, raises `NotImplementedError`, but counts, components and UVs of a
   mesh whose history keeps the topology come from its original shape. The
   boxes of cameras, lights, plugin shapes and `gpuCache` nodes
-  raise it too, and so does `pointPosition` of lattice points and of
-  periodic surfaces. Numbers that come from mesh
+  raise it too, and so do `pointPosition` of edit points and of UVs,
+  `polyEvaluate` of components with no flag, and
+  `polyListComponentConversion` of `vtxFace` components. Numbers that come
+  from mesh
   points differ from Maya's after the seventh digit, Maya holds them as 32
   bit floats.
 - A command checks what it refuses before it writes, so a refused edit
@@ -285,9 +290,8 @@ answer what Maya answers after the same edit, and Maya 2022 and 2025 read
 the saved files back with those answers. What they refuse where Maya does
 not, with `NotImplementedError`:
 
-- `setAttr` on an animated plug. Maya keeps such a value only until it
-  reads the curve again. Also on a number Maya computes, as the output of
-  a curve, which Maya takes and computes again.
+- `setAttr` on a number Maya computes, as the output of a curve, which
+  Maya takes and computes again, and with `-type` on several plugs.
 - `setAttr -type matrix` from the values of a transform (`"xform"`), and
   of a matrix Maya computes, which Maya takes until it computes it
   again. Also `setAttr` on a plug of no known kind, an attribute of a
@@ -295,10 +299,9 @@ not, with `NotImplementedError`:
 - `lockNode` on a default node, since Maya does not save that lock.
   `lockName` locks the name until the scene is closed, as in Maya, which
   does not save it.
-- `parent -addObject` of a node of the world, of a node that is an
-  instance already, of a node with components in a set, or where Maya
-  would list the new path before the others. `parent -removeObject` is
-  not handled.
+- `parent -addObject` of a node that is an instance already, of a node with
+  components in a set, or where Maya would list the new path before the
+  others. `parent -removeObject` is not handled.
 - A number that does not fit its kind (40000 for a `short`) raises
   `RuntimeError`. Maya wraps it around.
 - `connectAttr` from a compound to one number and from a message to a
@@ -331,18 +334,26 @@ not, with `NotImplementedError`:
   order than the model. Also of a node under a shape or under a
   shape, of a shape under its own transform, after which Maya moves the
   transform under another node given, and with `addObject`. Without
-  `relative` under parents that move it, a node whose translation,
-  rotation, scale or shear an animation curve or a constraint gives is
-  refused, and a joint with an offset parent matrix. Without `relative` under parents that move
-  nothing, the node moves as with it.
-- `select` of a pattern, which Maya also finds the hidden nodes for, and
-  of an instanced node, which Maya selects by its path.
-- `sets` of components and plugs, `sets -renderable` of members, and a set
-  made with no name. A plugin shape given to a shading group.
-- `xform -worldSpace -scale`, relative
-  world `xform` edits of the rotation, scale and shear. `move`, `rotate`
+  `relative` under parents that move it, a joint with an offset parent
+  matrix is refused. Without `relative` under parents that move nothing,
+  the node moves as with it.
+- `select` of an instanced node, which Maya selects by its path, and of
+  the components of an instanced shape by another path than its first.
+- `sets` of an object after its own faces in a shading group, both of which
+  Maya makes members.
+- `sets` of plugs, of components of a shape with history, where Maya puts
+  `groupParts` nodes, of an instanced shape, of a surface or a lattice, and
+  of components in a set of a partition that is no shading group. A plugin
+  shape given to a shading group. Maya keeps the faces no shading group has
+  as its session last counted them, so it may list them in other ranges,
+  or list them only once the file is open again.
+  An object group emptied in Maya's session keeps its element there.
+- Commands that take one object refuse several, a pattern that finds
+  several included, where Maya takes the first or each of them.
+- `matchTransform` with a matrix that has no scale along an axis. `move`, `rotate`
   and `scale` of the points of lattices, of a curve or a surface with
-  history or tweaks, of a trimmed surface, or with one axis flag. `scale
+  history or tweaks, of a trimmed surface, or with one axis flag. `move
+  -objectSpace` of a node along some axes to a place. `scale
   -worldSpace` by factors that differ of a node above an instance or a
   shape whose history is not followed. Moved vertices of a
   mesh in a scene in another unit than centimetres are within 32 bit
@@ -350,17 +361,15 @@ not, with `NotImplementedError`:
   vertex up to the last one moved, at zero where Maya writes none.
   `polyEvaluate -accurateEvaluation` but of a
   bounding box or an area. `group` of a node that does not inherit its
-  parent's transform and has pivots. `xform -query` of a set or a pattern, which Maya takes the
-  members of, and of a node whose world matrix has no scale on an axis.
+  parent's transform and has pivots. `xform -query` of a node whose world
+  matrix has no scale on an axis. A matrix given to a joint that has a shear.
 - `addAttr -query` of a path below an attribute of the node type, which
   Maya answers for some and raises for others, and `addAttr` of a `byte`
   or `char` whose default falls out of 0 to 255, which Maya gives and then
   reads back as zero.
 - `setAttr` of `renderLayerManager.currentRenderLayer`, which takes the
   number of a render layer only.
-- `xform`, `move`, `rotate` and `scale` of a node whose translation,
-  rotation, scale or shear an animation curve gives, which Maya sets until
-  it reads the curve again, as `setAttr`. `addAttr -edit -hasMinValue
+- `addAttr -edit -hasMinValue
   true` and `-hasMaxValue true`, of `-category` on an attribute that has
   some, and of `-indexMatters`. `parent` of a node named alone under
   itself as the node selected last.
@@ -370,8 +379,8 @@ not, with `NotImplementedError`:
 was passed until the file is read again, the plug is not stored.
 - `connectAttr` of a number to a compound of numbers in another unit,
   which Maya connects through a conversion node.
-- `xform`, `move`, `rotate` and `scale` of channels a constraint drives,
-  which Maya sets until the constraint computes again.
+- `xform`, `move`, `rotate` and `scale` of a node a constraint drives
+  through a whole compound, `constraintTranslate` into `translate`.
 - Constraints driving a node with a rotate axis.
   `getAttr` of what a scale constraint with several targets and an offset
   gives, Maya then keeps an offset per target the node does not show.
@@ -415,6 +424,76 @@ Some node types refuse connections by rules of their own, as Alembic's
 cache node refuses its own `nodeState`. `connectAttr` makes those
 connections.
 
+### References
+
+`file` makes, loads, unloads, removes, imports and cleans references, and
+gives one another namespace. Loaded nodes take every command, and what is done
+to them is saved as reference edits.
+
+- A referenced file with references of its own made with `-renamingPrefix` or
+  `-defaultNamespace` is refused.
+- Once a referenced node is edited, or a node of the scene in a way that
+  changes the edits of a reference, a save writes the edits of every loaded
+  reference again, in the order Maya writes them. Other edits leave them as
+  the file has them.
+- After `remap_paths` and `replace_strings` the references are loaded again,
+  from their new paths.
+- A reference that shares nodes with the scene (`file -sharedNodes`,
+  `-sharedReferenceFile`) stays unloaded, with a warning, and keeps what it
+  shares when the scene is saved or converted.
+- `renameAttr` on a referenced node, `instance` of a referenced shape,
+  `bakeResults -preserveOutsideKeys` and new keys on a curve of a referenced
+  file are refused.
+  Animation layers, proxy attributes and sets of components on referenced
+  shapes were not measured and are refused too.
+- `file -reference -groupReference` needs a `-groupName`. `file -edit
+  -namespace` refuses a namespace two references share and a reference in
+  another namespace than the current one.
+- A mesh or a curve that a plug of an unloaded reference gives is not kept in
+  the placeholder.
+- `rename`, `parent` and `group` of a local node that holds nodes of an
+  unloaded reference rewrite the edits of that reference. Maya keeps the old
+  names there and drops the parent edit once the node has another name.
+- After `file -importReference`, the file keeps the light links of the
+  imported nodes, which Maya loses on saving.
+- Time values of placeholders are written in seconds as Maya does. Maya reads
+  them back as frames.
+- Maya lists the edits of a connection made again in the order of the
+  session. That order is not in the file and may differ.
+- `loadReference` of a missing file raises `RuntimeError` as in Maya, which
+  can also ask for another path.
+- `file -edit -namespace` and `-importReference` keep the edits of a nested
+  reference that is not loaded. Maya loses some of them.
+- `setAttr` on `pt[n]`, and moved points of referenced curves and surfaces,
+  are refused, `move` on the vertices of a referenced mesh is handled. So are
+  new skin weights on a referenced skin cluster.
+- Until Maya computes the scene again, a plug that lost its source shows the
+  last value of the session. py_maya_scene shows what the file keeps. The
+  copy numbers of files, the order of `ls` and of set members after a second
+  load follow the session too.
+- A relative `scale` of a referenced node with a connected `translateX`, or a
+  pivot moved in a referenced node, leaves an edit of the unchanged
+  `translate` in Maya, not here.
+- An edit that sets a value over the curve of a referenced node shows once the
+  scene is open again in Maya, until it reads the curve. py_maya_scene shows
+  what the curve gives, and writes that value when it writes the edit again.
+- With one of two connected references unloaded, Maya also lists the
+  connection on the other one as it was, next to the one to the placeholder.
+
+### Exports
+
+`file -exportSelected` and `-exportAll` write a `.ma` or a `.mb` file with the
+nodes Maya would write.
+
+- An export that would take a reference that is not loaded is refused. Maya
+  leaves the reference out with no warning.
+- `-constructionHistory`, `-channels`, `-constraints`, `-expressions` and
+  `-shader` are refused when off, and so are `-exportSelectedStrict`, a plug in
+  the selection, and a curve drawn on a surface exported without that surface.
+- The file keeps every `requires` of the scene. Maya writes only the plugins
+  the exported nodes use.
+- `-options` is accepted and changes nothing.
+
 ## Dependencies
 
 - Paths are reported as stored: unresolved, with environment variables kept.
@@ -435,7 +514,7 @@ connections.
   of the DAG gives the node's paths in the wrong order. Maya lists them in
   the order of the DAG, the model the stored parent first.
 
-- Reference nodes and default nodes cannot be renamed.
+- Reference nodes, referenced nodes and default nodes cannot be renamed.
 - Node names inside the MEL of expressions and script nodes are only
   rewritten on request (`in_strings=True`), and a string that only looks like
   a node name is rewritten too.
@@ -497,7 +576,3 @@ Saving to the other format gives the same scene to Maya, not Maya's own bytes.
 ## Maya versions
 
 Maya 2018 to 2025 (`FOR8` files).
-
-## Not available yet
-
-- `sets` that adds or removes components

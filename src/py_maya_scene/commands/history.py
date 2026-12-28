@@ -9,8 +9,11 @@ from typing import TYPE_CHECKING, Any, FrozenSet, Optional
 from ..attribute_paths import leaf_name, root_name
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.type_details import affected_by
+from .components import is_component
+from .connections import connected_plugs, plug_key
 from .flags import check_flags, strings
 from .geometry import geometry_input, has_history, shown
+from .nodes import has_attribute, unaliased
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -56,7 +59,9 @@ def _check_layer(node: Node) -> None:
 def _affects(node: Node, given: str, other: str) -> bool:
     """Whether attribute `given` affects attribute `other` of a node, as
     Maya tells for common node types, else for any attribute of no message
-    nor set membership."""
+    nor set membership. Nothing goes through a reference node."""
+    if node.type == "reference":
+        return False
     if given == other or _within(node, given, other) or _within(node, other, given):
         # A plug passes on its own value
         return True
@@ -97,17 +102,21 @@ def _inputs(wiring: Wiring, node: Node, reached: Reach) -> list[tuple[Node, Reac
 
 
 def _outputs(wiring: Wiring, node: Node, reached: Reach) -> list[tuple[Node, Reach]]:
-    """The nodes a node drives, each with the attributes the connections
-    reach. Past the first node, those an attribute it was reached through
-    affects."""
+    """The nodes a node drives, in the order `listConnections` gives them,
+    each with the attributes the connections reach. Past the first node,
+    those an attribute it was reached through affects."""
     _check_layer(node)
-    found: dict[int, tuple[Node, set[str]]] = {}
-    for _, source, destination in wiring.entries(node):
+    places = {key: place for place, key in enumerate(connected_plugs(wiring, node))}
+    driven = []
+    for position, source, destination in wiring.entries(node):
         if source.node is not node or destination.node is node:
             continue
         name = leaf_name(source.attribute)
         if reached is not None and not any(_affects(node, r, name) for r in reached):
             continue
+        driven.append((places[plug_key(source)], position, destination))
+    found: dict[int, tuple[Node, set[str]]] = {}
+    for _, _, destination in sorted(driven, key=lambda item: item[:2]):
         entry = found.setdefault(id(destination.node), (destination.node, set()))
         entry[1].add(leaf_name(destination.attribute))
     return [(other, frozenset(names)) for other, names in found.values()]
@@ -120,46 +129,65 @@ def list_history(
     if flags.get("allConnections"):
         # Maya lists them in an order of its own
         raise NotImplementedError("listHistory allConnections")
+    found: list[str] = []
+    for word in strings(args):
+        # Each object has its history whole, a node two share comes twice
+        found += _history_of(wiring, word, flags)
+    return found or None
+
+
+def _history_of(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[str]:
+    """The history of the node, plug or component `word`."""
     names = wiring.names
     future = bool(flags.get("future"))
     breadth = bool(flags.get("breadthFirst"))
     levels = int(flags.get("levels") or 0)
     leaf = flags.get("leaf", True)
     interest = int(flags.get("interestLevel") or 0)
-    found: list[Node] = []
-    seen: set[int] = set()
-    for word in strings(args):
-        node, _ = names.one(word)
-        start = _start(wiring, node) if leaf or future else node
-        through: Reach = None
-        if not future and has_history(wiring, start):
-            # What else drives a shape that another node makes is left out
-            through = frozenset(geometry_input(start))
-        queue: deque[tuple[Node, int, Reach]] = deque([(start, 0, through)])
-        while queue:
-            current, depth, reached = queue.popleft() if breadth else queue.pop()
-            if id(current) in seen:
-                continue
-            seen.add(id(current))
-            if current.attr("ihi").value >= interest:
-                found.append(current)
-            if levels and depth >= levels:
-                continue
-            if future:
-                following = _outputs(wiring, current, reached)
-            else:
-                following = _inputs(wiring, current, reached)
-            for other, attribute in following if breadth else list(reversed(following)):
-                # Levels count the nodes but transforms and shapes
-                deeper = depth if _dag_object(other) else depth + 1
-                queue.append((other, deeper, attribute))
-        if flags.get("pruneDagObjects"):
-            found = [
-                n
-                for n in found
-                if not n.is_dag or (n is not start and not _dag_object(n))
-            ]
-    return [names.name(node) for node in found] or None
+    prune = flags.get("pruneDagObjects")
+    name, dot, rest = word.partition(".")
+    node, _ = names.one(name)
+    start = _start(wiring, node) if leaf or future or dot else node
+    if dot and has_attribute(node, unaliased(node, rest)):
+        # A plug stands for its node, whatever drives it
+        start = node
+    elif dot and not has_attribute(start, rest) and not is_component(names, word):
+        raise ValueError(f"No object matches name: {word}")
+    through: Reach = None
+    if not future and has_history(wiring, start):
+        # What else drives a shape that another node makes is left out
+        through = frozenset(geometry_input(start))
+    found: dict[int, Node] = {}
+    # Each node with what it was reached through. A node reached another way
+    # leads to what drives that.
+    walked: set[tuple[int, Reach]] = set()
+    queue: deque[tuple[Node, int, Reach]] = deque([(start, 0, through)])
+    while queue:
+        current, depth, reached = queue.popleft() if breadth else queue.pop()
+        if (id(current), reached) in walked:
+            continue
+        walked.add((id(current), reached))
+        found.setdefault(id(current), current)
+        if levels and depth >= levels:
+            continue
+        if prune and current is not start and _dag_object(current):
+            continue
+        if future:
+            following = _outputs(wiring, current, reached)
+        else:
+            following = _inputs(wiring, current, reached)
+        for other, attribute in following if breadth else list(reversed(following)):
+            # Levels count the nodes but transforms and shapes
+            deeper = depth if _dag_object(other) else depth + 1
+            queue.append((other, deeper, attribute))
+    listed = []
+    for node in found.values():
+        if node.attr("ihi").value < interest:
+            continue
+        if prune and node.is_dag and (node is start or _dag_object(node)):
+            continue
+        listed.append(names.name(node))
+    return listed
 
 
 def _dag_object(node: Node) -> bool:

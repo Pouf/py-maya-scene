@@ -3,25 +3,25 @@
 from __future__ import annotations
 
 import re
+from bisect import insort
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from ..attribute_paths import leaf_name, root_name
+from ..attribute_paths import leaf_name
 from ..dag_paths import parent_path
-from ..models.attribute import full_path
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.type_details import attribute_details
-from .flags import check_flags, strings
+from .flags import check_flags, one_string, strings
+from .held import HeldValues
 from .nodes import (
-    _intermediate,
     check_plug,
     has_attribute,
     indexed,
     is_a,
     long_name,
-    makes_member,
     owner,
     per_instance,
+    spread,
     unaliased,
 )
 
@@ -70,7 +70,7 @@ def instanced(plug: Plug) -> str:
     return ".".join(parts)
 
 
-def _indexed(plug: Plug) -> str:
+def plug_key(plug: Plug) -> str:
     """The attribute of the plug with the index of the instance, also on a
     multi of a node type whose multis are not known."""
     attribute = instanced(plug)
@@ -95,6 +95,10 @@ _LINKS = {
     "shadowIgnore": ("sign", "slig", "soig"),
 }
 
+# An object group of a shape (`iog.og[2]`), or that of its faces in no
+# shading group (`ciog.cog[0]`)
+_GROUP = re.compile(r"c?iog(?:\[\d+\])?\.(c?og)\[(\d+)\]")
+
 _LINK_MULTIS = frozenset(multi for multi, _, _ in _LINKS.values())
 
 
@@ -102,18 +106,32 @@ class Wiring:
     """The connections of a scene, each end bound to its node. Maya's own
     between its default nodes come first, then those of the file in order."""
 
-    def __init__(self, names: Names) -> None:
+    def __init__(self, names: Names, before: Wiring | None = None) -> None:
+        """`before` is the wiring to read again, whose elements of multis
+        keep their numbers."""
         self.names = names
         # The time `getAttr -time` asks at, in the scene's unit
         self.time: float | None = None
         # The constraints being computed, to tell a cycle
         self.computing: set[int] = set()
+        self.held = HeldValues()
         self.links: list[tuple[Plug, Plug]] = []
         self._by_node: dict[int, list[int]] = {}
         # The records of the connections the file stores, by place in `links`
         self._records: dict[int, ConnectionRecord] = {}
-        # Elements taken in each multi, for `-nextAvailable`
+        # Elements taken in each multi and the highest one, for the next one
         self._used: dict[tuple[int, str], set[int]] = {}
+        self._highest: dict[tuple[int, str], int] = {}
+        # The number `-nextAvailable` gave each connection before, by record
+        numbers: dict[int, str] = {}
+        if before is not None:
+            self.held = before.held
+            for position, record in before._records.items():
+                if record.next_available:
+                    numbers[id(record)] = before.links[position][1].attribute
+        # The highest object group each shape has had in `og` and in `cog`,
+        # by the shape's id
+        self.groups: dict[tuple[int, str], int] = {}
         scene = names.scene
         # Files name the same nodes connection after connection
         named: dict[str, Named | None] = {}
@@ -132,14 +150,23 @@ class Wiring:
             )
             if stored_names not in stored:
                 self._add(source, destination, False)
+        found = []
         for record, source_name, destination_name in records:
             source = self._plug(source_name, named)
             destination = self._plug(destination_name, named)
             if source is not None and destination is not None:
-                position = self._add(source, destination, record.next_available)
-                self._records[position] = record
+                next_available = record.next_available
+                number = numbers.get(id(record), "") if next_available else ""
+                if number.rpartition("[")[0] == destination.attribute:
+                    self._take_named(destination.node, number)
+                    destination = destination._replace(attribute=number)
+                    next_available = False
+                found.append((record, source, destination, next_available))
+        for record, source, destination, next_available in found:
+            self._records[self._add(source, destination, next_available)] = record
         for relationship in scene._storage.relationships():
             self.relate(relationship, named)
+        self.held.check(self)
 
     def relate(
         self, relationship: RelationshipRecord, named: dict[str, Named | None]
@@ -150,7 +177,12 @@ class Wiring:
         if attributes is None or linker is None or len(relationship.plugs) != 2:
             return
         multi, light, linked = attributes
-        index = self._next(linker.node, multi)
+        # The first free element, one a deleted light link left included
+        taken = self._used.get((id(linker.node), multi), set())
+        index = 0
+        while index in taken:
+            index += 1
+        self._take(linker.node, multi, index)
         # `relationship` names the object then the light
         for name, attribute in zip(relationship.plugs, (linked, light)):
             try:
@@ -161,25 +193,40 @@ class Wiring:
             end = linker._replace(attribute=f"{multi}[{index}].{attribute}")
             self._add(source, end, False)
 
-    def _next(self, node: Node, attribute: str) -> int:
-        """Take the first free element of a multi."""
-        taken = self._used.setdefault((id(node), attribute), set())
-        index = 0
-        while index in taken:
-            index += 1
-        taken.add(index)
-        return index
+    def _take(self, node: Node, attribute: str, index: int) -> None:
+        """Take an element of a multi."""
+        key = (id(node), attribute)
+        self._used.setdefault(key, set()).add(index)
+        self._highest[key] = max(index, self._highest.get(key, index))
+
+    def _take_named(self, node: Node, attribute: str) -> None:
+        """Take the element of a multi a plug is, if it is one."""
+        if attribute.endswith("]"):
+            base, _, index_text = attribute[:-1].rpartition("[")
+            if index_text.isdigit():
+                self._take(node, base, int(index_text))
+
+    def _free(self, node: Node, attribute: str, index: int) -> None:
+        """Free an element of a multi."""
+        key = (id(node), attribute)
+        taken = self._used.get(key, set())
+        taken.discard(index)
+        if index == self._highest.get(key):
+            self._highest[key] = max(taken, default=-1)
 
     def _add(self, source: Plug, destination: Plug, next_available: bool) -> int:
         attribute = destination.attribute
         if next_available:
-            index = self._next(destination.node, attribute)
+            # The one after the highest element taken
+            index = self._highest.get((id(destination.node), attribute), -1) + 1
             destination = destination._replace(attribute=f"{attribute}[{index}]")
-        elif attribute.endswith("]"):
-            base, _, index_text = attribute[:-1].rpartition("[")
-            if index_text.isdigit():
-                key = (id(destination.node), base)
-                self._used.setdefault(key, set()).add(int(index_text))
+        self._take_named(destination.node, destination.attribute)
+        if "og[" in source.attribute:
+            group = _GROUP.fullmatch(source.attribute)
+            if group is not None:
+                key = (id(source.node), group.group(1))
+                number = int(group.group(2))
+                self.groups[key] = max(number, self.groups.get(key, number))
         position = len(self.links)
         self.links.append((source, destination))
         self._by_node.setdefault(id(source.node), []).append(position)
@@ -196,6 +243,7 @@ class Wiring:
     ) -> None:
         """Take in a connection the file just gained."""
         self._records[self._add(source, destination, next_available)] = record
+        self.held.rewired(destination.node, destination.attribute)
 
     def drop(self, position: int) -> None:
         """Leave out the connection at `position`, which the file lost."""
@@ -210,7 +258,29 @@ class Wiring:
             element = element.partition(".")[0]
         base, _, index = element[:-1].rpartition("[")
         if element.endswith("]") and index.isdigit():
-            self._used.get((id(destination.node), base), set()).discard(int(index))
+            self._free(destination.node, base, int(index))
+        self.held.rewired(destination.node, destination.attribute)
+
+    def cut(self, positions: list[int]) -> None:
+        """Remove the connections at some positions, from the file too."""
+        records = []
+        for position in positions:
+            record = self.record(position)
+            if record is not None:
+                records.append(record)
+        for position in positions:
+            self.drop(position)
+        self.names.scene._disconnect_all(records)
+
+    def redrive(self, position: int, source: Plug) -> None:
+        """Take in another source of the connection at `position`."""
+        old, destination = self.links[position]
+        self.links[position] = (source, destination)
+        if old.node is not destination.node:
+            self._by_node[id(old.node)].remove(position)
+        if source.node is not destination.node:
+            insort(self._by_node.setdefault(id(source.node), []), position)
+        self.held.rewired(destination.node, destination.attribute)
 
     def entries(self, node: Node) -> list[tuple[int, Plug, Plug]]:
         """The connections from or to `node` with their place, in file order."""
@@ -287,14 +357,14 @@ class Wiring:
     def name(self, plug: Plug, indexed: bool = False) -> str:
         """The name Maya gives a plug, the node then long attribute names."""
         node = plug.node
-        attribute = _indexed(plug) if indexed else plug.attribute
+        attribute = plug_key(plug) if indexed else plug.attribute
         attribute = long_name(node, attribute)
         # With the instance in the index, the node goes by its first path
         path = None if indexed else plug.path
         return f"{self.names.name(node, path)}.{attribute}"
 
     def same(self, plug: Plug, other: Plug) -> bool:
-        return plug.node is other.node and _indexed(plug) == _indexed(other)
+        return plug.node is other.node and plug_key(plug) == plug_key(other)
 
 
 def _within(plug: Plug, asked: Plug) -> bool:
@@ -303,11 +373,11 @@ def _within(plug: Plug, asked: Plug) -> bool:
     for its children."""
     if not asked.attribute:
         return True
-    held = _indexed(plug)
+    held = plug_key(plug)
     wanted = instanced(asked)
     if len(asked.node.paths if asked.node.is_dag else []) > 1:
         # An instanced node, the path asked tells the element
-        wanted = _indexed(asked)
+        wanted = plug_key(asked)
     return held == wanted or held.startswith(f"{wanted}[")
 
 
@@ -315,6 +385,49 @@ def _within(plug: Plug, asked: Plug) -> bool:
 CONVERSIONS = frozenset(
     ("unitConversion", "timeToUnitConversion", "unitToTimeConversion")
 )
+
+
+def first_sides(wiring: Wiring, plug: Attribute) -> list[Attribute]:
+    """The first input of each `pairBlend` behind a plug, from the one that
+    drives it."""
+    sides = []
+    found = wiring.into(plug)
+    while found is not None and found[1].node.type == "pairBlend":
+        output = leaf_name(found[1].attribute)
+        sides.append(found[1].node.attr(f"i{output[1:]}1"))
+        found = wiring.into(sides[-1])
+    return sides
+
+
+def curve_or_none(wiring: Wiring, plug: Attribute) -> bool:
+    """Whether nothing else than a curve drives a plug."""
+    found = wiring.into(plug)
+    return found is None or is_a(found[1].node, "animCurve")
+
+
+def key_plug(wiring: Wiring, plug: Attribute) -> Attribute:
+    """The plug that takes the keys of a plug, the first input of the last
+    `pairBlend` behind it unless something else than a curve drives it."""
+    sides = first_sides(wiring, plug)
+    return sides[-1] if sides and curve_or_none(wiring, sides[-1]) else plug
+
+
+def before_conversion(wiring: Wiring, source: Plug) -> Plug:
+    """The plug a conversion node converts, else the plug itself."""
+    if source.node.type in CONVERSIONS:
+        return wiring.driver(source.node, "i", "input") or source
+    return source
+
+
+def adder(wiring: Wiring, plug: Attribute) -> Node | None:
+    """The `blendWeighted` that drives a plug."""
+    found = wiring.into(plug)
+    if found is None:
+        return None
+    node = before_conversion(wiring, found[1]).node
+    return node if node.type == "blendWeighted" else None
+
+
 _CONNECTIONS_FLAGS = (
     "source",
     "destination",
@@ -342,33 +455,21 @@ def list_connections(
     names = wiring.names
     # Each asked plug, the plug at the other end, and whether it is the source
     pairs: list[tuple[Plug, Plug, bool]] = []
-    asked_plugs = []
-    for name in strings(args):
-        node_name, dot, attribute = name.partition(".")
-        if "*" not in node_name and "?" not in node_name:
-            asked_plugs.append(wiring.plug(name))
-            continue
-        # A pattern stands for each node it matches
-        for _, path in names.pick(node_name):
-            asked_plugs.append(wiring.plug(f"{path}{dot}{attribute}"))
+    asked_plugs = [wiring.plug(name) for name in strings(args)]
     for asked in asked_plugs:
         # Maya lists the connections plug by plug, in the order the plugs
         # were first connected, those from a plug before the one into it
         by_plug: dict[str, list[tuple[Plug, Plug, bool]]] = {}
-        # Every connected plug of the node has its place, listed or not
-        connected = []
         for _, source, destination in wiring.entries(asked.node):
             if source.node is asked.node:
-                key = _indexed(source)
-                connected.append(key)
                 if _within(source, asked) and flags.get("destination", True):
-                    by_plug.setdefault(key, []).append((source, destination, False))
+                    pair = (source, destination, False)
+                    by_plug.setdefault(plug_key(source), []).append(pair)
             if destination.node is asked.node:
-                key = _indexed(destination)
-                connected.append(key)
                 if _within(destination, asked) and flags.get("source", True):
-                    by_plug.setdefault(key, []).append((destination, source, True))
-        for key in _plug_order(asked.node, list(dict.fromkeys(connected))):
+                    pair = (destination, source, True)
+                    by_plug.setdefault(plug_key(destination), []).append(pair)
+        for key in connected_plugs(wiring, asked.node):
             pairs += sorted(by_plug.get(key, []), key=lambda pair: pair[2])
     types = []
     for flag in ("type", "exactType"):
@@ -417,24 +518,16 @@ def _listed(wiring: Wiring, plug: Plug) -> str:
     return name if plug.node.is_dag else _by_alias(plug.node, name)
 
 
-def _plug_order(node: Node, keys: list[str]) -> list[str]:
-    """The plugs of a node in the order Maya lists their connections, given
-    in the order they were first connected. The plugs of one attribute come
-    together where the first of them came, the elements of a multi by
-    index."""
-    specs = node._specs()
-    tops: dict[str, list[str]] = {}
-    for key in keys:
-        top, _ = full_path([(root_name(key), None)], specs)[0]
-        tops.setdefault(top, []).append(key)
+def connected_plugs(wiring: Wiring, node: Node) -> list[str]:
+    """The connected plugs of a node in the order Maya lists them."""
     found = []
-    for together in tops.values():
-        found += sorted(together, key=_indices)
-    return found
-
-
-def _indices(key: str) -> list[int]:
-    return [int(number) for number in re.findall(r"\[(\d+)\]", key)]
+    for position, source, destination in wiring.entries(node):
+        record = wiring.record(position)
+        if source.node is node:
+            found.append((record, plug_key(source)))
+        if destination.node is node:
+            found.append((record, plug_key(destination)))
+    return node.scene._plugs_in_turn(node, found)
 
 
 def _beyond(wiring: Wiring, plug: Plug, is_source: bool) -> list[Plug]:
@@ -461,8 +554,7 @@ def connection_info(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
     check_flags("connectionInfo", flags, _INFO_FLAGS)
-    (name,) = strings(args)
-    asked = wiring.plug(name)
+    asked = wiring.plug(one_string(spread(wiring.names, args)))
     sources = []
     destinations = []
     for _, source, destination in wiring.entries(asked.node):
@@ -510,7 +602,10 @@ def connection_info(
 
 def is_connected(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> bool:
     check_flags("isConnected", flags, ())
-    source_name, destination_name = strings(args)
+    words = strings(spread(wiring.names, args))
+    if len(words) > 2:
+        raise TypeError("Too many objects or values.")
+    source_name, destination_name = words
     asked_source = wiring.plug(source_name)
     asked_destination = wiring.plug(destination_name)
     for _, source, destination in wiring.entries(asked_source.node):
@@ -518,69 +613,3 @@ def is_connected(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
             if wiring.same(destination, asked_destination):
                 return True
     return False
-
-
-def sets(
-    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> list[str] | int | None:
-    check_flags("sets", flags, ("query", "size", "nodesOnly"))
-    if not flags.get("query"):
-        raise NotImplementedError("sets without query")
-    (name,) = strings(args)
-    if "*" in name or "?" in name:
-        raise NotImplementedError(f"sets query of the pattern {name}")
-    node, _ = wiring.names.picked(name)[0]
-    members = members_of(wiring, node, bool(flags.get("nodesOnly")))
-    if flags.get("size"):
-        return len(members)
-    return members or None
-
-
-def members_of(wiring: Wiring, node: Node, nodes_only: bool = False) -> list[str]:
-    """The members of a set as Maya names them, components on their
-    transform, or with `nodes_only` that transform once."""
-    names = wiring.names
-    members = []
-    for _, source, destination in wiring.entries(node):
-        if destination.node is not node:
-            continue
-        if not makes_member(source, destination):
-            continue
-        member = source.node
-        if member.type == "reference":
-            # A node of a reference, which Maya has once it is loaded
-            continue
-        path = None
-        groups, _, group = source.attribute.partition(".")
-        if member.is_dag:
-            # The element of `instObjGroups` tells the instance
-            groups = _indexed(source._replace(attribute=groups))
-            index = groups.rpartition("[")[2].rstrip("]")
-            path = member.paths[int(index)] if index.isdigit() else source.path
-        if not group:
-            members.append(names.name(member, path))
-            continue
-        # An object group of a shape, whose components go by the transform
-        # when it has no other child but intermediate shapes
-        parents = names.find(parent_path(path or ""))
-        if not parents:
-            raise NotImplementedError("components of a node with no transform")
-        holder = names.name(*parents[0])
-        others = 0
-        for child in names.scene._child_nodes(parents[0][0]):
-            if child is not member and not _intermediate(child):
-                others += 1
-        owner_name = names.name(member, path) if others else holder
-        components = None
-        for record in member.attr(f"{groups}.{group}.gcl")._exact_records():
-            components = record.components()
-        if components is None:
-            raise NotImplementedError(f"{source.attribute} holds no component list")
-        if nodes_only:
-            members.append(holder)
-            continue
-        for component in components:
-            members.append(f"{owner_name}.{component}")
-    if nodes_only:
-        members = list(dict.fromkeys(members))
-    return members

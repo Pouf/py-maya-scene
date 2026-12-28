@@ -19,8 +19,11 @@ from ..resolvers.attribute_specs import FLOAT_KINDS, INT_KINDS, NUMBER_KINDS
 from ..resolvers.file_attributes import file_attribute_names, type_chain
 from ..storage.base import RecordFlags
 from ..units import TICKS_PER_SECOND, round_half_away, scene_value
+from .reference_values import edit_name
 
 if TYPE_CHECKING:
+    from typing import Iterable
+
     from ..resolvers.attribute_specs import AttributeSpec
     from ..storage.base import AttributeRecord, AttributeValue
     from .node import Node
@@ -78,6 +81,26 @@ def full_path(
         path.extend(reversed(missing))
         path.append((name, index))
     return path
+
+
+def in_first_order(
+    attributes: Iterable[str], specs: dict[str, AttributeSpec]
+) -> list[str]:
+    """Plugs of a node in the order Maya lists them, given in that of their
+    connections. The plugs of one attribute come together where the first of
+    them came, a compound before its children and the elements of a multi by
+    index."""
+    # Where each attribute came among all, by the path that leads to it
+    places: dict[tuple[Any, ...], int] = {}
+    ranks: dict[str, list[tuple[int, tuple[int, int]]]] = {}
+    for attribute in dict.fromkeys(attributes):
+        path = full_path(parse_path(attribute), specs)
+        rank = []
+        for level, (name, index) in enumerate(path):
+            place = places.setdefault((*path[:level], name), len(places))
+            rank.append((place, index or (-1, -1)))
+        ranks[attribute] = rank
+    return sorted(ranks, key=ranks.__getitem__)
 
 
 def _contains(outer: tuple[int, int] | None, inner: tuple[int, int] | None) -> bool:
@@ -329,7 +352,10 @@ class Attribute:
         size = self.node.scene.units.size(kind)
         if size != 1:
             # Maya holds the number in internal units and gives it back from there
-            number = scene_value(number if internal else number * size, kind, size)
+            number = number if internal else number * size
+            if kind in FLOAT_KINDS:
+                return scene_value(float32_or_infinity(number), kind, size)
+            number = scene_value(number, kind, size)
         if kind == "bool":
             # A number rounds to a whole one first, a half away from zero
             return abs(number) >= 0.5
@@ -414,6 +440,9 @@ class Attribute:
         spec = self._spec
         if spec is not None and not spec.storable:
             raise NotImplementedError(f"{self} is not stored, Maya computes it")
+        changes = self.node._changes
+        if changes is not None and changes.unread and edit_name(self) in changes.unread:
+            raise NotImplementedError(f"{self} has a value of a reference edit")
         if self._path[0][0] in _MESH_DATA and "mesh" in type_chain(self.node.type):
             raise NotImplementedError(f"{self} is mesh data, not decoded yet")
         if spec is not None and spec.kind in _DATA_KINDS:
@@ -425,7 +454,7 @@ class Attribute:
                 return records[-1].get_value()
             if spec is not None:
                 raise NotImplementedError(f"{spec.kind} values are not decoded yet")
-        internal = self.node.scene._storage.internal_units
+        internal = self.node._record.internal_units
         if spec is None:
             return self._stored_numbers(internal)
         if len(self._path) == 2 and self._path[1][1] is not None:
@@ -596,7 +625,7 @@ class Attribute:
     def _elements(
         self, spec: AttributeSpec, leaves: dict[Leaf, list[Source]]
     ) -> dict[int, Any]:
-        internal = self.node.scene._storage.internal_units
+        internal = self.node._record.internal_units
         found = {}
         for index in sorted({key[0] for key in leaves}):
             found[index] = self._element_value(spec, leaves, (index,), internal)
@@ -666,7 +695,7 @@ class Attribute:
             raise NotImplementedError(f"{self} is kept by the node, not stored")
         # Every number is checked before the first write, the limits only for
         # those that change
-        internal = self.node.scene._storage.internal_units
+        internal = self.node._record.internal_units
         if spec.kind in NUMBER_KINDS:
             number_specs = [spec]
         else:
@@ -690,6 +719,7 @@ class Attribute:
             )
             if change:
                 changed.append(key)
+        self.node._touch(self)
         if not changed and (leaves or self._path[-1][1] is None):
             # Writing back the value read keeps the stored bytes, but a new
             # element of a multi is made, as in Maya
@@ -725,6 +755,43 @@ class Attribute:
             for record, position, _, kind in leaves[key]:
                 record.set_number(position, kind, files[key])
 
+    def _write_range(self, values: list[Any]) -> None:
+        """Store the elements of a range in one record. `values` holds a
+        number or a tuple of numbers in the scene's units for each. With no
+        lock or connection check."""
+        spec = self._spec
+        first, last = self._path[-1][1] or (0, 0)
+        if spec is None or not self._is_numeric() or last - first + 1 != len(values):
+            raise NotImplementedError(f"{self} is a range of elements")
+        for _, index in self._path[:-1]:
+            if index is not None and index[0] != index[1]:
+                raise NotImplementedError(f"{self} is a range of elements")
+        numbers = self._range_numbers(values)
+        name = path_name([*self._path[:-1], (self._path[-1][0], None)])
+        for index in range(first, last + 1):
+            self.node._touch(Attribute(self.node, f"{name}[{index}]"))
+        self.node.scene._before_edit()
+        flags = RecordFlags(False, spec.keyable, spec.channel_box)
+        self._add_record_with(numbers, flags)
+
+    def _range_numbers(self, values: list[Any]) -> list[float]:
+        """The numbers of elements of the multi as its file stores them."""
+        spec = self._spec
+        assert spec is not None  # checked by the caller
+        node = self.node
+        if spec.kind in NUMBER_KINDS:
+            number_specs = [spec]
+        else:
+            number_specs = [node._specs().get(child) for child in spec.children]
+        internal = node._record.internal_units
+        numbers = []
+        for value in values:
+            items = value if isinstance(value, tuple) else (value,)
+            for item, item_spec in zip(items, number_specs):
+                # A number the file cannot hold is refused with nothing changed
+                numbers.append(self._to_file(item, item_spec, internal, False))
+        return numbers
+
     def _replace_elements(self, values: list[Any]) -> None:
         """Store every element of a multi of numbers as one record of them
         all, as Maya writes them, in place of the records that held it.
@@ -734,17 +801,8 @@ class Attribute:
         if spec is None or not spec.multi or self._path[-1][1] is not None:
             raise ValueError(f"{self} is no multi of the node")
         node = self.node
-        if spec.kind in NUMBER_KINDS:
-            number_specs = [spec]
-        else:
-            number_specs = [node._specs().get(child) for child in spec.children]
-        internal = node.scene._storage.internal_units
-        numbers = []
-        for value in values:
-            items = value if isinstance(value, tuple) else (value,)
-            for item, item_spec in zip(items, number_specs):
-                # A number the file cannot hold is refused with nothing changed
-                numbers.append(self._to_file(item, item_spec, internal, False))
+        numbers = self._range_numbers(values)
+        node._own()
         node.scene._before_edit()
         depth = len(self._path)
         records = []
@@ -770,12 +828,13 @@ class Attribute:
         record of its own, in place of the records of the plug. With no lock
         or connection check."""
         node = self.node
+        node._touch(self)
         node.scene._before_edit()
         records = [record for record, path in self._records() if path == self._path]
         # A value the file cannot hold is refused with the old one kept
-        node._record.add_typed(path_name(self._path), value_type, value)
+        added = node._record.add_typed(path_name(self._path), value_type, value)
         node._record.remove_records(records)
-        node._forget_records()
+        node._swap_records(records, added, self._path)
 
     def _remove_element_records(self) -> None:
         """Remove the records of an element of a multi and of what is under
@@ -783,6 +842,7 @@ class Attribute:
         sets. With no lock or connection check."""
         path = self._path
         node = self.node
+        node._own()
         node.scene._before_edit()
         for record, record_path in list(self._records()):
             if record_path[: len(path)] == path:
@@ -822,6 +882,7 @@ class Attribute:
             if child is not None and child.multi and not child.children:
                 self._remove_sparse(index)
                 return
+        node._own()
         node.scene._before_edit()
         indices = Attribute(node, path_name(parent))._element_indices()
         count = len(indices) - (index in indices)
@@ -870,6 +931,7 @@ class Attribute:
             raise ValueError(f"{self} has no single child multi")
         child = spec.children[0]
         node = self.node
+        node._own()
         node.scene._before_edit()
         node._record.remove_records([record for record, _ in self._records()])
         node._record.add_size(self.name, len(lists))
@@ -919,6 +981,9 @@ class Attribute:
         if kind == "string":
             self._add_record(value)
             return
+        if kind == "stringArray":
+            self._store_data(value, kind)
+            return
         raise NotImplementedError(f"{self} has no record to store the value in")
 
     def _check_text(self, value: AttributeValue) -> None:
@@ -940,6 +1005,7 @@ class Attribute:
         lock or connection check. False when there are none."""
         self._check_text(value)
         record_type = _record_type(value)
+        self.node._touch(self)
         self.node.scene._before_edit()
         stored = False
         for record in self._exact_records():
@@ -1004,7 +1070,7 @@ class Attribute:
     def _is_connected(self) -> bool:
         """Whether a connection drives the attribute, one of its parents or children."""
         for attribute in self.node.scene._driven_plugs(self.node):
-            if _overlap(self._path, Attribute(self.node, attribute)._path):
+            if _overlap(self._path, self.node._plug_path(attribute)):
                 return True
         return False
 
@@ -1131,6 +1197,8 @@ class Attribute:
                 and _same_plug(index, record_path[-1][1])
             ):
                 records.append(record)
+        if self.node.is_referenced:
+            self.node._note_flags(self, current, state)
         self.node.scene._before_edit()
         for record in records:
             record.set_flags(flags)

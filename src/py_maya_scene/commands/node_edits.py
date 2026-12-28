@@ -5,32 +5,38 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..attribute_paths import root_name
+from ..attribute_paths import leaf_name, root_name
 from ..data.node_types import DEFAULT_NODES
-from ..models.rename import edited_nodes
+from ..models import referencing
+from ..models.rename import edited_nodes, taken_elsewhere
 from ..resolvers.attribute_specs import NUMBER_KINDS
 from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year, type_chain
 from ..resolvers.type_details import creation
 from .attributes import _drivers
-from .connections import CONVERSIONS, instanced
+from .connections import CONVERSIONS, before_conversion, instanced
 from .curves import curves_of
 from .edits import (
     _kept,
     _unwire,
+    asked_name,
     connect_attr,
+    delete_attr,
     disconnect_attr,
-    legal_name,
+    drop_targets,
     next_name,
+    redrive,
+    write_kept,
 )
 from .flags import check_flags, strings
 from .geometry import history, keep_made
 from .names import in_namespace
-from .nodes import has_attribute, is_a, is_startup, makes_member
+from .nodes import first_of, has_attribute, is_a, is_startup, makes_member
 from .primitives import Created
 from .transforms import (
     Placement,
     above_node,
+    changed_values,
     joint_holder,
     kept_values,
     world_matrix,
@@ -38,7 +44,7 @@ from .transforms import (
 )
 
 if TYPE_CHECKING:
-    from typing import Callable
+    from typing import Callable, Container
 
     from ..models.attribute import Attribute
     from ..models.node import Node
@@ -63,10 +69,6 @@ _PLACING = {
 }
 
 
-# Kinds of data a shape is made of, which no file tells while a node gives it
-_SHAPE_KINDS = frozenset(("mesh", "nurbsCurve", "nurbsSurface", "lattice", "subd"))
-
-
 def _shared(scene: Scene, name: str, dag: bool) -> bool:
     """Whether `createNode -shared` finds a node that has the name. A node of
     the DAG does not find a node outside it."""
@@ -84,11 +86,10 @@ def _shared(scene: Scene, name: str, dag: bool) -> bool:
 def _taken(scene: Scene, name: str, dag: bool, parent: Node | None) -> bool:
     """Whether a new node cannot have the name. Nodes of the DAG share a
     name under different parents, the other nodes share none."""
-    nodes = scene._names().get(name, ())
-    if not nodes:
-        return name in DEFAULT_NODES
-    for other in nodes:
-        if not (dag and other.is_dag) or other.parent is parent:
+    if taken_elsewhere(scene._names(), name):
+        return True
+    for other in scene._names().get(name, ()):
+        if not dag or other.parent is parent:
             return True
     return False
 
@@ -132,6 +133,27 @@ def create_named(
     return node
 
 
+def _own_transform(scene: Scene, default: str, name: str) -> tuple[str, str]:
+    """The names of the transform a shape gets of its own and of the shape.
+    The transform is named as the shape without `Shape`, or `default`, in
+    the namespace of the shape."""
+    namespace, colon, short = name.rpartition(":")
+    before, _, after = short.rpartition("Shape")
+    if not before:
+        return next_name(scene, f"{namespace}{colon}{default}"), name
+    holder = f"{namespace}{colon}{before}{after}"
+    if not _taken(scene, holder, True, None):
+        return holder, name
+    holder = next_name(scene, holder)
+    # The shape follows the number of the transform, but in a namespace
+    if colon or (after and not after.isdigit()):
+        return holder, name
+    if not after:
+        return holder, f"{holder}Shape"
+    number = holder[len(holder.rstrip("0123456789")) :]
+    return holder, f"{before}Shape{number}"
+
+
 def _new_node(
     scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Node | None:
@@ -150,7 +172,7 @@ def _new_node(
         if str(flags["name"]).startswith("|") and flags.get("parent") is not None:
             # Maya then numbers the name, `|a` under a parent gives `a1`
             raise NotImplementedError("createNode with a path for a name and a parent")
-        name = in_namespace(names, legal_name(str(flags["name"])))
+        name = asked_name(names, str(flags["name"]))
         if flags.get("shared") and _shared(scene, name, dag):
             return None
     parent = None
@@ -163,19 +185,13 @@ def _new_node(
             parent = found[0][0]
             if not parent.is_transform or len(parent.paths) > 1:
                 raise NotImplementedError(f"createNode under {parent.path}")
+    if name is not None:
+        name = names.settle(name)
     if dag and "transform" not in chain and parent is None and made.parent:
-        # A shape gets a transform of its own, named after the shape when
-        # its name ends with `Shape`
-        if name is not None and name.endswith("Shape") and len(name) > 5:
-            holder = _free_name(scene, name[:-5], True, None)
-            if ":" not in name:
-                # A shape in a namespace keeps its name, measured in Maya 2025
-                name = f"{holder}Shape"
+        if name is None:
+            holder = next_name(scene, in_namespace(names, made.parent))
         else:
-            # The transform takes the namespace of the shape
-            namespace = names.namespace if name is None else name.rpartition(":")[0]
-            stem = f"{namespace}:{made.parent}" if namespace else made.parent
-            holder = next_name(scene, stem)
+            holder, name = _own_transform(scene, made.parent, name)
         parent = scene._create_node("transform", holder, None)
     if name is None:
         name = next_name(scene, in_namespace(names, made.name))
@@ -206,8 +222,17 @@ def _keying(wiring: Wiring, node: Node, flags: dict[str, Any]) -> list[Node]:
                     )
             if len(set(curve.values)) > 1:
                 continue
+        _, driven = wiring.ends(curve.node)
+        if any(plug.node.type == "pairBlend" for plug in driven):
+            # Maya leaves the keys that go into a blend
+            continue
         if curve.node not in found:
             found.append(curve.node)
+    for source in wiring.ends(node)[0]:
+        if before_conversion(wiring, source).node.type == "blendWeighted":
+            raise NotImplementedError(
+                f"delete of the channels of {node.name}, with driven keys added up"
+            )
     return found
 
 
@@ -252,6 +277,11 @@ def _constraining(wiring: Wiring, node: Node) -> list[Node]:
     held: list[Node] = []
     for _, source, destination in wiring.entries(node):
         other = source.node
+        if destination.node is node and other.type == "pairBlend":
+            # Maya deletes the node itself
+            raise NotImplementedError(
+                f"delete of the constraints of {node.name}, blended by {other.name}"
+            )
         if destination.node is node and is_a(other, "constraint"):
             if other not in found:
                 found.append(other)
@@ -299,8 +329,13 @@ def _delete_history(scene: Scene, wiring: Wiring, args: tuple[Any, ...]) -> None
                 shapes = [b for b in scene._subtree(node) if b._is_shape]
             for shape in shapes:
                 given = history(wiring, shape)
-                if given is not None:
-                    found[id(shape)] = (shape, given)
+                if given is None:
+                    continue
+                if shape.is_referenced:
+                    raise NotImplementedError(
+                        f"delete of the history of {shape.name}, of a referenced file"
+                    )
+                found[id(shape)] = (shape, given)
     for shape, given in found.values():
         creator = given.creator
         _unwire(scene, wiring, given.position, given.plug, keep=False)
@@ -312,19 +347,16 @@ def _delete_history(scene: Scene, wiring: Wiring, args: tuple[Any, ...]) -> None
 def discard(scene: Scene, wiring: Wiring, node: Node) -> None:
     """Remove a node a refused command made and its connections. What it
     drove has the value it had before."""
-    records = []
-    for position, _, _ in list(wiring.entries(node)):
-        record = wiring.record(position)
-        if record is not None:
-            records.append(record)
-        wiring.drop(position)
-    scene._disconnect_all(records)
+    wiring.cut([position for position, _, _ in wiring.entries(node)])
     scene._remove_nodes([node])
 
 
 def _protected(scene: Scene, node: Node) -> bool:
-    """Whether Maya refuses to delete the node, one every scene has."""
-    return is_startup(node) or node.name in default_node_names(scene.version)
+    """Whether Maya refuses to delete the node, one every scene has or one
+    of a referenced file."""
+    if node.is_referenced or is_startup(node):
+        return True
+    return node.name in default_node_names(scene.version)
 
 
 def _element(plug: Plug) -> str | None:
@@ -335,6 +367,18 @@ def _element(plug: Plug) -> str | None:
     if not attribute.startswith("iog[") or position < 0:
         return None
     return attribute[: attribute.index("]", position) + 1]
+
+
+def drop_groups(node: Node, elements: set[str]) -> None:
+    """Remove object groups of a shape (`iog[0].og[1]`) from the file."""
+    for record in node._record.attributes():
+        name = record.name
+        for element in elements:
+            # Files leave the index off the first instance
+            for prefix in (element, element.replace("iog[0]", "iog", 1)):
+                if name == prefix or name.startswith(f"{prefix}."):
+                    node._record.remove_records([record])
+    node._forget_attributes()
 
 
 class _Removal:
@@ -383,7 +427,7 @@ class _Removal:
                 continue
             above = node.parent
             while above is not None and id(above) not in self.doomed:
-                if above.type != "transform" or above.locked:
+                if above.type not in ("transform", "fosterParent") or above.locked:
                     break
                 if not all(id(b) in self.doomed or b in found for b in above.children):
                     break
@@ -457,10 +501,11 @@ class _Removal:
             return not joints
         if node.type == "skinCluster" and lost_input and not joints:
             return True
+        if "constraint" in chain:
+            # A constraint goes with its last target only
+            return lost_input and made.input_lost != "-" and not targets
         if lost_input and made.input_lost != "-":
             if not inputs or (made.input_lost == "2" and not outputs):
-                return True
-            if "constraint" in chain and not targets:
                 return True
         if lost_output and made.output_lost != "-":
             if not outputs or (made.output_lost == "2" and not inputs):
@@ -482,7 +527,10 @@ def _plan(
         if id(node) in removal.doomed:
             continue
         if _protected(scene, node):
-            protected = True
+            if node.type == "reference":
+                locked = locked or names.name(node, path)
+            else:
+                protected = True
             continue
         if node.locked:
             locked = locked or names.name(node, path)
@@ -501,10 +549,18 @@ def _plan(
             raise RuntimeError(f"Cannot delete locked node '{locked}'.")
         return None
     removal.empty({id(node) for node, _ in targets} if by_name else set())
-    doomed = removal.doomed
-    for node in doomed.values():
+    for node in removal.doomed.values():
         if node.type == "reference":
             raise NotImplementedError(f"delete of the reference node {node.name}")
+    return removal, _keeping(scene, wiring, removal)
+
+
+def _keeping(
+    scene: Scene, wiring: Wiring, removal: _Removal, going: Node | None = None
+) -> list[tuple[Attribute, Any]]:
+    """What the plugs of the nodes that stay keep, after the refusals. The
+    edits of the reference node `going` go with it."""
+    doomed = removal.doomed
     for record in scene._storage.instances():
         # The child may be a node of a reference, which the file lacks
         for name in (record.child, record.parent):
@@ -512,7 +568,9 @@ def _plan(
             if found_node is not None and id(found_node) in doomed:
                 raise NotImplementedError(f"delete of the instanced node {name}")
     gone_names = {node.name for node in doomed.values()}
-    for _, edits in scene._edits_mentioning(gone_names):
+    for holder, edits in scene._edits_mentioning(gone_names):
+        if holder.node is going:
+            continue
         for name in edited_nodes(edits):
             try:
                 found_node = scene._find(name)
@@ -522,7 +580,7 @@ def _plan(
                 raise NotImplementedError(
                     f"delete of {name}, which a reference edit names"
                 )
-    # What the plugs of the nodes that stay keep, read before anything goes
+    # Read before anything goes
     kept: list[tuple[Attribute, Any]] = []
     for source, destination in removal.cut.values():
         node = destination.node
@@ -533,18 +591,11 @@ def _plan(
             continue
         element = node.attr(instanced(destination))
         spec = element.spec
-        if spec is not None and spec.kind in _SHAPE_KINDS:
-            # Maya leaves the shape as its source made it, a mesh without
-            # the component tags of a creator
-            given = history(wiring, node)
-            if given is None:
-                raise NotImplementedError(
-                    f"delete of {source.node.name}, which gives {element} its {spec.kind}"
-                )
-            kept.append((element, given.created._replace(tags=[])))
-            continue
         value = _kept(wiring, element)
         if value is None:
+            continue
+        if isinstance(value, Created):
+            kept.append((element, value))
             continue
         own = len(element._path)
         for level, locked in element._stated_flags()[0].items():
@@ -556,7 +607,73 @@ def _plan(
                     f"delete of {source.node.name}, which drives the locked {element}"
                 )
         kept.append((element, value))
-    return removal, kept
+    return kept
+
+
+def _sides(
+    wiring: Wiring, blend: Node, cut: Container[int]
+) -> tuple[dict[str, Plug], dict[str, Plug]]:
+    """What drives the two sides of a `pairBlend`, by channel, the
+    connections of the places `cut` left out."""
+    sides: tuple[dict[str, Plug], dict[str, Plug]] = ({}, {})
+    for position, source, destination in wiring.entries(blend):
+        if destination.node is not blend or position in cut:
+            continue
+        name = leaf_name(destination.attribute)
+        if name in ("it1", "it2", "ir1", "ir2"):
+            raise NotImplementedError(f"delete next to {blend.name}, fed by compounds")
+        if name[:2] in ("it", "ir"):
+            sides[int(name[3]) - 1][name[1:3]] = source
+    return sides
+
+
+def _one_sided(wiring: Wiring, removal: _Removal) -> list[Node]:
+    """The `pairBlend` nodes a deletion leaves with nothing to blend, one
+    side of them driven or none."""
+    found: list[Node] = []
+    for _, destination in removal.cut.values():
+        blend = destination.node
+        if blend.type != "pairBlend" or id(blend) in removal.doomed or blend in found:
+            continue
+        if leaf_name(destination.attribute)[:2] not in ("it", "ir"):
+            continue
+        if not all(_sides(wiring, blend, removal.cut)):
+            found.append(blend)
+    return found
+
+
+def _unblend(
+    scene: Scene, wiring: Wiring, blend: Node, cut: Container[int]
+) -> str | None:
+    """Connect what is left of each side of a `pairBlend` that goes to what
+    it drives, the first side first. Returns the plug that weighs it when
+    the node it drives was given it for that."""
+    first, second = _sides(wiring, blend, cut)
+    driven = []
+    for position, source, destination in list(wiring.entries(blend)):
+        if source.node is not blend:
+            continue
+        driven.append(destination.node)
+        channel = leaf_name(source.attribute)[1:]
+        giver = first.get(channel) or second.get(channel)
+        if giver is not None:
+            redrive(scene, wiring, position, giver)
+    weight = wiring.driver(blend, "w", "weight")
+    if weight is None or weight.node not in driven:
+        return None
+    name = root_name(weight.attribute)
+    if weight.node._added(name) is None or weight.node.attr(name).locked:
+        return None
+    return wiring.name(weight)
+
+
+def _delete_weight(scene: Scene, wiring: Wiring, plug: str) -> None:
+    """Delete the attribute that weighed a blend, with its keys."""
+    name, _, attribute = plug.partition(".")
+    found = wiring.into(wiring.names.one(name)[0].attr(attribute))
+    if found is not None and is_a(found[1].node, "animCurve"):
+        delete(scene, wiring, (wiring.names.name(found[1].node),), {})
+    delete_attr(scene, wiring, (plug,), {})
 
 
 def delete(
@@ -607,6 +724,35 @@ def delete(
         plan = _plan(scene, wiring, targets, by_name)
     if plan is None:
         return
+    if len(targets) > 1 and any(
+        end.node.type in ("pairBlend", "blendWeighted")
+        for _, end in plan[0].cut.values()
+    ):
+        # Maya deletes one after the other, and what is left of a blend
+        # tells what the plugs keep
+        for node, path in sorted(targets, key=lambda named: not named[0].is_dag):
+            if scene._find(path) is node:
+                delete(scene, wiring, (names.name(node, path),), {})
+        return
+    weights = []
+    unblended: list[Node] = []
+    while True:
+        # A blend named itself goes while everything still drives it
+        blends = [n for n, _ in targets if n.type == "pairBlend" and n not in unblended]
+        cut: Container[int] = () if blends else plan[0].cut
+        blends = blends or _one_sided(wiring, plan[0])
+        if not blends:
+            break
+        unblended += blends
+        targets += [(n, n.name) for n in blends if all(n is not m for m, _ in targets)]
+        # Refused before anything changes
+        _plan(scene, wiring, targets, by_name)
+        for blend in blends:
+            weight = _unblend(scene, wiring, blend, cut)
+            if weight is not None:
+                weights.append(weight)
+        plan = _plan(scene, wiring, targets, by_name)
+        assert plan is not None  # the same nodes go
     bypassed = False
     for node, _ in targets:
         if node.type in CONVERSIONS and id(node) in plan[0].doomed:
@@ -617,34 +763,69 @@ def delete(
     if bypassed:
         plan = _plan(scene, wiring, targets, by_name)
         assert plan is not None  # the same nodes go
-    removal, kept = plan
+    _take(scene, wiring, *plan)
+    for weight in weights:
+        _delete_weight(scene, wiring, weight)
+
+
+def delete_reference(scene: Scene, wiring: Wiring, node: Node) -> None:
+    """Remove a reference that is not loaded. Maya deletes its node, and
+    what a node deleted takes along."""
+    removal = _Removal(scene, wiring)
+    removal.doom([node])
+    removal.empty(set())
+    if _one_sided(wiring, removal):
+        raise NotImplementedError(f"removal of {node.name}, which drives a blend")
+    # Everything is refused before anything changes
+    _keeping(scene, wiring, removal, node)
+    fed = []
+    for position, (source, destination) in removal.cut.items():
+        other = destination.node
+        if other.type in CONVERSIONS and id(other) in removal.doomed:
+            # It passes what the placeholder holds until it goes too
+            continue
+        if source.node is node and other is not node:
+            element = other.attr(instanced(destination))
+            dropped = removal.dropped.get(id(other))
+            keep = dropped is None or _element(destination) not in dropped[1]
+            if keep:
+                _kept(wiring, element)
+            fed.append((position, element, keep))
+    for position, element, keep in fed:
+        # The placeholders go first, a constraint then gives what it does
+        # without them
+        _unwire(scene, wiring, position, element, keep)
+        del removal.cut[position]
+    kept = _keeping(scene, wiring, removal, node)
+    del removal.doomed[id(node)]
+    _take(scene, wiring, removal, kept)
+    referencing.remove(scene, node)
+
+
+def _take(
+    scene: Scene,
+    wiring: Wiring,
+    removal: _Removal,
+    kept: list[tuple[Attribute, Any]],
+) -> None:
+    """Take away what a deletion was found to."""
+    names = wiring.names
     doomed = removal.doomed
     for node in doomed.values():
         names.keep(node.name)
-    records = []
-    for position in sorted(removal.cut):
-        record = wiring.record(position)
-        if record is not None:
-            records.append(record)
-        wiring.drop(position)
-    scene._disconnect_all(records)
+    wiring.cut(sorted(removal.cut))
     for element, value in kept:
-        if isinstance(value, Created):
-            keep_made(element.node, value)
-        elif not _drivers(wiring, element):
-            # A locked plug keeps its value too
-            element._write(value)
+        if not _drivers(wiring, element):
+            write_kept(element, value)
     for node, elements in removal.dropped.values():
-        if id(node) in doomed:
-            continue
-        for record in node._record.attributes():
-            name = record.name
-            for element in elements:
-                # Files leave the index off the first instance
-                for prefix in (element, element.replace("iog[0]", "iog", 1)):
-                    if name == prefix or name.startswith(f"{prefix}."):
-                        node._record.remove_records([record])
-        node._forget_attributes()
+        if id(node) not in doomed:
+            drop_groups(node, elements)
+    lost = []
+    for _, destination in removal.cut.values():
+        node = destination.node
+        if id(node) not in doomed:
+            lost.append(node.attr(instanced(destination)))
+    drop_targets(scene, wiring, lost)
     scene._remove_nodes(list(doomed.values()))
 
 
@@ -653,6 +834,7 @@ def disconnect(
 ) -> str:
     """`disconnectAttr`, which deletes a conversion node the connection went
     through, as Maya does."""
+    args = first_of(wiring.names, args)
     told, middle = disconnect_attr(scene, wiring, args, flags)
     if middle is not None:
         delete(scene, wiring, (middle.name,), {})
@@ -747,6 +929,11 @@ def _check_order(scene: Scene, node: Node, target: Node | None, child: Node) -> 
         )
 
 
+def _check_unlocked(node: Node) -> None:
+    if node.locked:
+        raise RuntimeError(f"Node '{node.path}' is locked and cannot be reparented.")
+
+
 def parent(
     scene: Scene,
     names: Names,
@@ -794,6 +981,7 @@ def parent(
                 raise NotImplementedError(f"parent of the shape {node.path}")
             node = holder
         elif flags.get("shape") and not node._is_shape:
+            _check_unlocked(node)
             raise NotImplementedError("parent of the shapes of a transform")
         if node is target:
             # Maya then moves the target under another of the nodes given
@@ -814,12 +1002,25 @@ def parent(
     target_world = None
     for node in children:
         if node.parent is target:
+            if target is not None and node.is_referenced and target.is_referenced:
+                raise RuntimeError(
+                    "Cannot parent a referenced object to another referenced object."
+                    " Use the 'group' command."
+                )
             # Maya skips a node that is there already
             continue
-        if node.locked:
-            raise RuntimeError(
-                f"Node '{node.path}' is locked and cannot be reparented."
-            )
+        _check_unlocked(node)
+        if node.is_referenced:
+            if node.parent is not None and node.parent.is_referenced:
+                raise RuntimeError(
+                    "Referenced objects parented to referenced objects may not be"
+                    " reparented."
+                )
+            if target is not None and target.is_referenced:
+                raise RuntimeError(
+                    "Cannot parent a referenced object to another referenced object."
+                    " Use the 'group' command."
+                )
         own = {id(below) for below in scene._own_subtree(node)}
         for record in scene._storage.instances():
             child = scene._find(record.child, primary=True)
@@ -843,6 +1044,9 @@ def parent(
                     holder = joint_holder(placed, before, target_world)
                 if holder is None:
                     values = kept_values(placed, before, target_world, grouped)
+                if node.is_referenced:
+                    # Every value set is an edit
+                    values = changed_values(placed, values)
         moves.append((node, holder, values))
     if not moves:
         if maya_year(scene.version) < 2025:
@@ -863,6 +1067,7 @@ def parent(
         if name != node.name:
             node.rename(name, shapes=not node._is_shape)
         scene._reparent(node, above)
+        wiring().held.moved(node)
         if values:
             write(wiring(), node, values)
         if node.type == "joint" and not grouped and not flags.get("relative"):

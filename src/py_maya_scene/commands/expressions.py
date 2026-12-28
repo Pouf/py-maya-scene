@@ -237,10 +237,7 @@ def expression(
     if controlled:
         raise RuntimeError("\n".join(controlled))
     given = str(flags.get("name") or "")
-    if given.endswith("#"):
-        # Maya numbers the name in place of `#`
-        node_name = next_name(scene, _new_name(names, given[:-1]))
-    elif given:
+    if given:
         node_name = _free_name(scene, _new_name(names, given), False, None)
     else:
         node_name = next_name(scene, in_namespace(names, "expression"))

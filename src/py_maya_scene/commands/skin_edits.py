@@ -8,11 +8,12 @@ import math
 from typing import TYPE_CHECKING, Any, Callable, Dict, NamedTuple
 
 from ..binary.scene_chunks import Xform
+from .components import vertices_named
 from .connections import instanced
 from .deformer_edits import _deformer_name, deformed, rest_shape
 from .edits import _unwire, add_attr, connect_attr, next_name, set_attr
-from .flags import check_flags, pairs, strings
-from .geometry import _shape_named, points, topology
+from .flags import check_flags, pairs, single, strings
+from .geometry import _shape_named, points
 from .ik_edits import _position
 from .node_edits import create_named
 from .rig import _skin_cluster, _sources, _value, _weights
@@ -55,26 +56,6 @@ def _locked(wiring: Wiring, influences: dict[int, Node]) -> set[int]:
         if locked:
             found.add(index)
     return found
-
-
-def _vertices(wiring: Wiring, words: list[str]) -> list[int]:
-    """The vertices components name, every vertex for a whole mesh."""
-    found: list[int] = []
-    for word in words:
-        base, dot, component = word.partition(".")
-        shape, _ = _shape_named(wiring.names, base)
-        count = len(topology(wiring, shape).points) // 3
-        if not dot or component == "vtx[*]":
-            found += range(count)
-            continue
-        if not (component.startswith("vtx[") and component.endswith("]")):
-            raise NotImplementedError(f"skinPercent of {word}")
-        low, _, high = component[4:-1].partition(":")
-        first, last = int(low), int(high or low)
-        if last >= count:
-            raise ValueError(f"No object matches name: {word}")
-        found += range(first, last + 1)
-    return list(dict.fromkeys(found))
 
 
 def _normalized(weights: Weights, reciprocal: bool = False) -> Weights:
@@ -170,7 +151,7 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
             raise RuntimeError(f"{name} is not an influence of {node.name}.")
         given[indices[0]] = float(value)
     weights = _all_weights(node)
-    for vertex in _vertices(wiring, words[1:]):
+    for vertex in vertices_named(wiring, words[1:]):
         current = weights.get(vertex, {})
         if given:
             current = _transformed(current, given, order, locked, flags, mode)
@@ -213,7 +194,7 @@ def skin_cluster_edit(
     )
     # Maya keeps the bind matrices it reads again as they are in the file
     check_flags("skinCluster", flags, handled)
-    (word,) = strings(args)
+    word = single("skinCluster", args)
     node = _skin_cluster(wiring, word)
     names = wiring.names
     # What can refuse comes before an influence is removed

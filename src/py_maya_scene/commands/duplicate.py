@@ -3,20 +3,21 @@ their set memberships, and `instance`, measured in Maya 2022 and 2025."""
 
 from __future__ import annotations
 
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from ..dag_paths import parent_path
-from ..models.rename import shape_names, taken_elsewhere
+from ..models.rename import shape_names
+from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year
 from ..storage.base import RecordFlags
 from .attributes import resolved
-from .connections import in_component_sets, instanced
-from .edits import _new_name, _used, connect_attr, next_name
+from .component_sets import copy_groups
+from .connections import instanced
+from .edits import _new_name, _used, connect_attr, given_by, next_name
 from .flags import check_flags, strings
 from .geometry import history, keep_made
 from .names import in_namespace
-from .node_edits import dag_place, last_in_dag
+from .node_edits import _free_name, dag_place, last_in_dag
 from .nodes import is_member, makes_member
 
 if TYPE_CHECKING:
@@ -31,42 +32,19 @@ _FLAGS = ("name", "returnRootsOnly", "renameChildren", "parentOnly", "inputConne
 def _copy_name(scene: Scene, names: Any, name: str) -> str:
     """The name of a copy: the node's name in the current namespace when no
     node has it, else that name with the next number."""
-    short = in_namespace(names, name.rpartition(":")[2])
-    if not _used(scene, short):
-        return short
-    return next_name(scene, short)
+    return scene._names().free(in_namespace(names, name.rpartition(":")[2]))
 
 
-def _given_name(scene: Scene, names: Any, given: str, first: str) -> str:
+def _given_name(scene: Scene, names: Any, given: str, first: str, shaped: bool) -> str:
     """The name of a copy asked by name: the name made legal, then with
-    the next free number when a node has it. Maya names the copy `first`
-    before it renames it, so that name is taken too."""
+    the next number when a node has it. Maya names the copy `first` before
+    it renames it, and that number counts for `#` and with shapes."""
     name = _new_name(names, given)
-    stem = name.rstrip("0123456789")
-    number = int(name[len(stem) :] or 0)
-    while _used(scene, name) or (number and name == first):
-        number += 1
-        name = f"{stem}{number}"
-    return name
-
-
-def _instance_name(scene: Scene, names: Any, given: str, parent: Node | None) -> str:
-    """The name of an instance asked by name: the name made legal, which a
-    node elsewhere may have, then with the next free number when a
-    sibling has it."""
-    name = _new_name(names, given)
-    index = scene._names()
-    stem = name.rstrip("0123456789")
-    number = int(name[len(stem) :] or 0)
-    while True:
-        taken = taken_elsewhere(index, name)
-        for other in index.get(name, ()):
-            if other.is_dag and other.parent is parent:
-                taken = True
-        if not taken:
-            return name
-        number += 1
-        name = f"{stem}{number}"
+    if given.endswith("#"):
+        return scene._names().numbered(name, besides=(first,))
+    if not _used(scene, name):
+        return name
+    return scene._names().numbered(name, besides=(first,) if shaped else ())
 
 
 def _inputs(wiring: Wiring, node: Node) -> list[tuple[Any, Any]]:
@@ -78,11 +56,16 @@ def _inputs(wiring: Wiring, node: Node) -> list[tuple[Any, Any]]:
     return found
 
 
-def _driven(wiring: Wiring, node: Node) -> list[tuple[str, Any]]:
+def _driven(wiring: Wiring, node: Node, waiting: bool = False) -> list[tuple[str, Any]]:
     """The numbers and texts connections give plugs of a node, which its
-    copy keeps with no connection."""
+    copy keeps with no connection, with `waiting` those the placeholders of
+    a reference give."""
     found = []
-    for _, destination in _inputs(wiring, node):
+    for source, destination in _inputs(wiring, node):
+        if waiting:
+            given = source.node.attr(instanced(source))
+            if source.node.type != "reference" or given_by(wiring, given) is None:
+                continue
         plug = node.attr(instanced(destination))
         spec = plug.spec
         if spec is not None and spec.storable:
@@ -149,10 +132,16 @@ def duplicate(
     each node named with its copy."""
     check_flags("duplicate", flags, _FLAGS)
     names = wiring.names
+    # The node to copy for each word, and the node the word names
     roots: list[Node] = []
     asked: list[Node] = []
+    internal = []
+    defaults = default_node_names(scene.version)
     for word in strings(args):
         node, _ = names.one(word)
+        if node.name in defaults:
+            internal.append(node.name)
+            continue
         asked.append(node)
         if node._is_shape:
             # Maya copies the shape's transform
@@ -162,74 +151,68 @@ def duplicate(
                 f"duplicate of {word}, an instance or under a shape"
             )
         roots.append(node)
+    if internal and not roots:
+        raise RuntimeError(f"Cannot duplicate internal node - '{internal[0]}'.")
+    single = [root for i, root in enumerate(roots) if root not in roots[:i]]
+    if len(single) < len(roots):
+        if flags.get("parentOnly") or "#" in str(flags.get("name") or ""):
+            raise NotImplementedError("duplicate of a node named twice, with this flag")
     baked = {}
     driven = {}
-    for root in roots:
+    forms = {}
+    for root in single:
         # Nothing is copied when a node of what was asked cannot be
         for original in [root] if flags.get("parentOnly") else _below(root):
+            forms[id(original)] = scene._own_form(original)
             driven[id(original)] = _driven(wiring, original)
             given = history(wiring, original)
             if given is not None:
                 # The copy keeps what the history makes, with no history
                 baked[id(original)] = _copied(original, given.created)
-            if in_component_sets(wiring, original):
-                raise NotImplementedError(
-                    f"duplicate of {original.name}, with components in a set"
-                )
             if flags.get("inputConnections") and _inputs(wiring, original):
                 raise NotImplementedError(f"duplicate of the inputs of {original.name}")
     # A node under another one named is copied with it
     tops = []
-    for root in roots:
-        if not any(root.path.startswith(other.path + "|") for other in roots):
+    for root in single:
+        if not any(root.path.startswith(other.path + "|") for other in single):
             tops.append(root)
         elif flags.get("parentOnly"):
             raise NotImplementedError(
                 f"duplicate of {root.name} and of a parent of it, parents only"
             )
     made: list[tuple[Node, Node]] = []
-    found_roots = []
     for position, root in enumerate(tops):
         given = flags.get("name") if position == 0 else None
         name = _copy_name(scene, names, root.name)
         if given:
-            name = _given_name(scene, names, str(given), name)
-        copy = _copy(scene, root, name, root.parent, made)
-        found_roots.append(copy)
+            shaped = any(child._is_shape for child in root.children)
+            name = _given_name(scene, names, str(given), name, shaped)
+        copy = scene._create_node(root.type, name, root.parent)
+        made.append((root, copy))
         if not flags.get("parentOnly"):
             rename = bool(flags.get("renameChildren"))
             _children(scene, names, root, copy, made, rename, True)
     for original, copy in made:
+        scene._copy_records(copy, forms[id(original)])
         if id(original) in baked:
             keep_made(copy, baked[id(original)])
         for plug, value in driven[id(original)]:
             copy.attr(plug)._write(value)
         _join_sets(scene, wiring, original, names.name(copy))
+        copy_groups(wiring, original, copy)
         _join_layer(scene, wiring, original, names.name(copy))
         _join_joint(scene, wiring, original, copy)
-    found = [node.name for node in found_roots]
     copied = {id(original): copy for original, copy in made}
+    # One name for each word given, then the copies no word names
+    found = [copied[id(root)].name for root in roots]
     # Each node as it was named, a shape with the copy of its transform
     copies = [(named, copied[id(root)], "") for named, root in zip(asked, roots)]
     if flags.get("returnRootsOnly"):
         return found, copies
-    for _, copy in made:
-        if copy not in found_roots and not copy._is_shape:
+    for original, copy in made:
+        if original not in single and not copy._is_shape:
             found.append(copy.name)
     return found, copies
-
-
-def _copy(
-    scene: Scene,
-    original: Node,
-    name: str,
-    parent: Node | None,
-    made: list[tuple[Node, Node]],
-) -> Node:
-    copy = scene._create_node(original.type, name, parent)
-    scene._copy_records(copy, original)
-    made.append((original, copy))
-    return copy
 
 
 def _children(
@@ -246,8 +229,8 @@ def _children(
         # The shapes of the copied node follow its name, as `rename`
         children = [child.name for child in original.children]
         shapes = {child.name for child in original.children if child._is_shape}
-        refused = partial(taken_elsewhere, scene._names())
-        named = shape_names(original.name, copy.name, children, shapes, refused)
+        index = scene._names()
+        named = shape_names(original.name, copy.name, children, shapes, index)
     for child in original.children:
         if child.name in named:
             name = named[child.name]
@@ -255,7 +238,8 @@ def _children(
             name = _copy_name(scene, names, child.name)
         else:
             name = in_namespace(names, child.name.rpartition(":")[2])
-        made_child = _copy(scene, child, name, copy, made)
+        made_child = scene._create_node(child.type, name, copy)
+        made.append((child, made_child))
         _children(scene, names, child, made_child, made, rename, False)
 
 
@@ -315,14 +299,20 @@ def instance(
         if not scene._child_nodes(root):
             # Maya then puts the node itself under a new transform
             raise NotImplementedError(f"instance of {root.name}, which has no child")
+        form = scene._own_form(root)
+        # Maya copies what the plugs were last given, which a file tells for
+        # those of an unloaded reference alone
+        driven = _driven(wiring, root, waiting=True)
         if given:
-            name = _instance_name(scene, names, str(given), root.parent)
+            name = _free_name(scene, _new_name(names, str(given)), True, root.parent)
         holder = scene._create_node(root.type, name, root.parent)
-        scene._copy_records(holder, root)
+        scene._copy_records(holder, form)
         for record in holder._record.attributes():
             if record.flags.locked:
                 record.set_flags(RecordFlags(False, None, None))
         holder._forget_attributes()
+        for plug, value in driven:
+            holder.attr(plug)._write(value)
         made.append(holder)
         named = asked[position]
         if named is root:
@@ -355,6 +345,11 @@ def add_parent(
     if len(found) < 2:
         raise RuntimeError("Not enough objects or values.")
     target = found.pop()
+    if target.is_referenced and any(node.is_referenced for node in found):
+        raise RuntimeError(
+            "Cannot parent a referenced object to another referenced object. "
+            "Use the 'group' command."
+        )
     if not target.is_transform or len(target.paths) > 1 or "->" in target.path:
         raise NotImplementedError(f"parent addObject under {target.name}")
     children: list[Node] = []
@@ -367,11 +362,6 @@ def add_parent(
             node = holder
         elif flags.get("shape") and not node._is_shape:
             raise NotImplementedError("parent of the shapes of a transform")
-        if node.parent is None:
-            # The model then lists the new path of the node first
-            raise NotImplementedError(
-                f"parent addObject of {node.name}, a node of the world"
-            )
         if node.parent is target or node is target:
             raise NotImplementedError(
                 f"parent addObject of {node.name} under {target.name}"
@@ -407,7 +397,8 @@ def add_parent(
         # The file adds the parent once it made both nodes and what is under
         # them, so that the node comes last under its new parent
         both = [*scene._own_subtree(target), *scene._own_subtree(node)]
-        last = max(both, key=lambda below: order[id(below)])
+        own = [below for below in both if not below.is_referenced]
+        last = max(own, key=lambda below: order[id(below)])
         scene._add_instance(node, target, last)
         path = f"{target.path}|{node.name}"
         for below in scene._subtree(node):
@@ -426,7 +417,7 @@ def _join_sets(scene: Scene, wiring: Wiring, node: Node, path: str) -> None:
     for _, source, destination in list(wiring.entries(node)):
         if source.node is not node or not makes_member(source, destination):
             continue
-        if id(destination.node) in done:
+        if ".og[" in instanced(source) or id(destination.node) in done:
             continue
         done.add(id(destination.node))
         target = destination.attribute.partition("[")[0]

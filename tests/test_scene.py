@@ -55,7 +55,7 @@ def _content_rows(scene: Scene) -> list[Any]:
 
 @pytest.mark.parametrize("path", SCENE_FILES, ids=_id)
 def test_nodes_match_maya(path: Path) -> None:
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     truth = {n["name"]: n for n in _truth(path)["nodes"]}
     created = [n for n in scene.nodes if not n.is_default]
     assert created
@@ -70,7 +70,7 @@ def test_nodes_match_maya(path: Path) -> None:
 
 @pytest.mark.parametrize("path", SCENE_FILES, ids=_id)
 def test_connections_match_maya(path: Path) -> None:
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     truth = {
         (_long_name(scene, s.split(".")[0]), _long_name(scene, d.split(".")[0]))
         for s, d in _truth(path)["connections"]
@@ -166,7 +166,7 @@ def _sequences(scene: Scene) -> dict[str, bool]:
 
 def test_sequences_mb(tmp_path: Path) -> None:
     # As Maya stores `setAttr ".ufe" yes` (seen in production): flag 0x20, 1.0
-    scene = py_maya_scene.parse(SAMPLES / "maya2024" / "refs.mb")
+    scene = py_maya_scene.parse(SAMPLES / "maya2024" / "refs.mb", load_references=False)
     attribute, edits = next(
         (a, e) for a, e in scene.reference_edits() if e.owner == "depsRN"
     )
@@ -175,11 +175,11 @@ def test_sequences_mb(tmp_path: Path) -> None:
     group.append(ReferenceEdit(2, None, [texture, "useFrameExtension", " 1"]))
     attribute.value = edits
     _save(scene, tmp_path)
-    found = _sequences(py_maya_scene.parse(tmp_path / "out.mb"))
+    found = _sequences(py_maya_scene.parse(tmp_path / "out.mb", load_references=False))
     assert found.pop("P:/edited/in/parent.exr")
     assert not any(found.values())
 
-    scene = py_maya_scene.parse(SAMPLES / "maya2024" / "deps.mb")
+    scene = py_maya_scene.parse(SAMPLES / "maya2024" / "deps.mb", load_references=False)
     scene.node("unicodeTex")._record._group.chunks.append(
         Chunk(b"DBLE", b"ufe\x00\x20" + struct.pack(">d", 1.0))
     )
@@ -235,7 +235,7 @@ def test_refs_fixture(ext: str) -> None:
 
 @pytest.mark.parametrize("path", SCENE_FILES, ids=_id)
 def test_reference_edits_round_trip(path: Path, tmp_path: Path) -> None:
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     for attribute, edits in scene.reference_edits():
         attribute.value = edits
     assert _save(scene, tmp_path) == path.read_bytes()
@@ -243,7 +243,9 @@ def test_reference_edits_round_trip(path: Path, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("ext", FORMATS)
 def test_reference_edit_kinds(ext: str) -> None:
-    scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"refedits.{ext}")
+    scene = py_maya_scene.parse(
+        SAMPLES / "maya2024" / f"refedits.{ext}", load_references=False
+    )
     ((attribute, edits),) = scene.reference_edits()
     assert (attribute.name, scene.node("eRN").attr("ed").value) == ("ed", edits)
     (first,), ((node, node_edits),) = edits.sections
@@ -327,7 +329,9 @@ def test_remap_paths(ext: str, tmp_path: Path) -> None:
 def test_text_the_file_cannot_hold(ext: str, tmp_path: Path) -> None:
     """A NUL, an empty reference path, and characters the code page lacks
     where the file keeps text in it are refused before anything is written."""
-    scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"deps.{ext}")
+    scene = py_maya_scene.parse(
+        SAMPLES / "maya2024" / f"deps.{ext}", load_references=False
+    )
     before = scene._storage.to_bytes()
     reference = scene.references[0]
     texture = scene.node("unicodeTex").attr("ftn")
@@ -351,7 +355,7 @@ def test_text_the_file_cannot_hold(ext: str, tmp_path: Path) -> None:
         return
     uv_set.value = "map\u0100"
     _save(scene, tmp_path)
-    saved = py_maya_scene.parse(tmp_path / "out.mb")
+    saved = py_maya_scene.parse(tmp_path / "out.mb", load_references=False)
     assert saved.node("mySphereShape").attr("uvst[0].uvsn").value == "map\u0100"
 
 
@@ -428,7 +432,7 @@ def test_damaged_ma_statements(
 def test_damaged_mb_values(
     node: str, name: str, tag: bytes, kept: int, tmp_path: Path
 ) -> None:
-    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.mb")
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.mb", load_references=False)
     prefix = name.encode() + b"\x00"
     found = False
     for _, chunk in walk(scene._storage._root):
@@ -498,7 +502,7 @@ def test_damaged_mb_conversion(damage: str, tmp_path: Path) -> None:
 
 def test_damaged_plugin_refused(tmp_path: Path) -> None:
     """A plugin record cut inside a node type id is refused at parse."""
-    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.mb")
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.mb", load_references=False)
     found = False
     for _, chunk in walk(scene._storage._root):
         if isinstance(chunk, Chunk) and chunk.tag == b"PLUG":
@@ -509,7 +513,7 @@ def test_damaged_plugin_refused(tmp_path: Path) -> None:
     path = tmp_path / "damaged.mb"
     path.write_bytes(scene._storage.to_bytes())
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path)
+        py_maya_scene.parse(path, load_references=False)
 
 
 def _infinite_td() -> bytes:
@@ -596,7 +600,7 @@ def test_damaged_ma_conversion(
     path = tmp_path / "damaged.ma"
     path.write_bytes(data.replace(old, new, 1))
     with pytest.raises(ValueError):
-        py_maya_scene.parse(path)._convert("out.mb")
+        py_maya_scene.parse(path, load_references=False)._convert("out.mb")
 
 
 def test_damaged_files_refused(tmp_path: Path) -> None:

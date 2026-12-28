@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from ..attribute_paths import parse_path, root_name
 from ..dag_paths import below, last_name, parent_path
 from ..data.node_types import DEFAULT_NODES
+from ..models.referencing import SHARED
 from ..resolvers.attribute_names import long_attribute_name, short_attribute_name
 from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year, type_chain
@@ -60,9 +61,18 @@ _LS_FLAGS = (
     *_KINDS,
 )
 _UUID = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
-# The names Maya gives the parts of shapes, as in `block.f[0:2]`
-_COMPONENTS = frozenset(("vtx", "e", "f", "vtxFace", "map", "cv", "ep", "pt"))
-_RANGE = re.compile(r"\[([0-9]+):([0-9]+)\]$")
+# The components Maya finds on each type of shape, points by their plugs too
+_PARTS = {
+    "mesh": ("vtx", "e", "f", "map", "vtxFace", "pt", "cp"),
+    "nurbsCurve": ("cv", "ep", "u", "knot", "cp"),
+    "nurbsSurface": ("cv", "ep", "u", "v", "uv", "sf", "cp"),
+    "lattice": ("pt",),
+}
+_PART = re.compile(r"(\w+)((?:\[[^\]]*\])+)")
+_INDEX = r"\s*(?:-?\d+(?:\.\d+)?|\*)?\s*"
+_INDICES = re.compile(f"{_INDEX}(?::{_INDEX})?")
+# The plugs of a transform Maya takes for components
+_HANDLES = frozenset(("rp", "sp", "ra", "hdl"))
 
 
 def is_a(node: Node, node_type: str) -> bool:
@@ -138,11 +148,9 @@ def ls(
     args: tuple[Any, ...],
     flags: dict[str, Any],
     wiring: Wiring | None = None,
-    ordered: bool = False,
 ) -> list[str]:
     """`wiring` is needed for the `materials`, `textures` and `visible`
-    flags only. `ordered` keeps the order of the names given, as
-    `orderedSelection` does, where types otherwise list by name."""
+    flags only."""
     check_flags("ls", flags, _LS_FLAGS)
     if flags.get("showType") and flags.get("showNamespace"):
         raise RuntimeError(
@@ -150,8 +158,6 @@ def ls(
             "and cannot be used together."
         )
     patterns = strings(args)
-    if any("." in pattern for pattern in patterns):
-        return _ls_parts(names, patterns, flags)
     found: list[Named] = []
     if patterns:
         for pattern in patterns:
@@ -178,7 +184,7 @@ def ls(
     for flag, node_type in _KINDS.items():
         if flags.get(flag):
             types.append(node_type)
-    if types and (flags.get("dagObjects") or ordered):
+    if types and (patterns or flags.get("dagObjects")):
         found = [(n, p) for n, p in found if _of_types(n, types, "exactType" in flags)]
     elif types:
         # Type after type as asked, the nodes of each by name
@@ -196,6 +202,8 @@ def ls(
             if id(node) not in seen:
                 seen.add(id(node))
                 found.append((node, path))
+    if flags.get("references") and not patterns:
+        found = [(n, p) for n, p in found if n.name != SHARED]
     if flags.get("assemblies"):
         found = [(n, p) for n, p in found if n.is_dag and n.parent_name is None]
         # In the world's order, which `reorder` and `parent` change
@@ -212,14 +220,16 @@ def ls(
         listed = _listed(wiring, "defaultTextureList1", "tx")
         found = [(n, p) for n, p in found if id(n) in listed]
     if flags.get("referencedNodes") or flags.get("readOnly"):
-        # References are not loaded, the file holds none of their nodes
-        found = []
+        found = [(n, p) for n, p in found if n.is_referenced]
     if flags.get("noIntermediate"):
         found = [(n, p) for n, p in found if not _intermediate(n)]
     if flags.get("intermediateObjects"):
         found = [(n, p) for n, p in found if not n.is_dag or _intermediate(n)]
     if flags.get("visible"):
         found = [(n, p) for n, p in found if _visible(names, wiring, n, p)]
+    if flags.get("allPaths") and (patterns or types or flags.get("dagObjects")):
+        # Every node of the scene comes by its first path all the same
+        found = _all_paths(found)
     listed = []
     for node, path in found:
         if flags.get("uuid"):
@@ -233,6 +243,27 @@ def ls(
             listed.append(node.type)
         if flags.get("showNamespace"):
             listed.append(node.name.rpartition(":")[0] or ":")
+    if patterns and not flags.get("showType") and not flags.get("showNamespace"):
+        return _once(names, listed)
+    return listed
+
+
+def _all_paths(found: list[Named]) -> list[Named]:
+    """Each node by the path it was found by, then by its others."""
+    listed = []
+    for node, path in found:
+        listed.append((node, path))
+        if node.is_dag:
+            listed += [(node, other) for other in node.paths if other != path]
+    return listed
+
+
+def _once(names: Names, listed: list[str]) -> list[str]:
+    """What `ls` gives for names that lead to the same thing. Maya 2022
+    lists it each time, Maya 2025 once, and then everything by name. Maya
+    2023 and 2024 were not measured and go by Maya 2022."""
+    if maya_year(names.scene.version) >= 2025 and len(set(listed)) < len(listed):
+        return sorted(set(listed))
     return listed
 
 
@@ -265,67 +296,6 @@ def _with_uuid(names: Names, uuid: str) -> list[Named]:
         # Maya reads a UUID no node has as a name, which it cannot parse
         raise RuntimeError(f"Syntax error: {uuid}")
     return [(node, node.path if node.is_dag else node.name)]
-
-
-def _ls_parts(names: Names, given: list[str], flags: dict[str, Any]) -> list[str]:
-    """`ls` of names with plugs or components, which come back as given,
-    the node first by Maya's name for it. `objectsOnly` gives the node of a
-    plug and the shape of a component, `flatten` splits component ranges.
-    Maya 2025 gives a node `objectsOnly` finds again once, Maya 2022 each
-    time. Maya 2023 and 2024 were not measured and go by Maya 2022."""
-    if set(flags) - {"long", "objectsOnly", "flatten"}:
-        raise NotImplementedError(f"ls of plugs with {sorted(flags)}")
-    once = maya_year(names.scene.version) >= 2025
-    listed: list[str] = []
-    seen = set()
-    for text in given:
-        node_name, dot, rest = text.partition(".")
-        if not parses(node_name) or "*" in node_name or "?" in node_name:
-            raise NotImplementedError(f"ls of {text}")
-        node, path = names.one(node_name)
-        prefix = path if flags.get("long") else names.name(node, path)
-        part = root_name(rest)
-        if not dot:
-            entries = [prefix]
-        elif has_attribute(node, part):
-            entries = [prefix] if flags.get("objectsOnly") else [f"{prefix}.{rest}"]
-        elif part in _COMPONENTS:
-            shape = _component_shape(names, node, path)
-            if flags.get("objectsOnly"):
-                entries = [names.name(*shape) if not flags.get("long") else shape[1]]
-            elif flags.get("flatten"):
-                entries = [f"{prefix}.{item}" for item in _flattened(rest)]
-            else:
-                entries = [f"{prefix}.{rest}"]
-        else:
-            raise NotImplementedError(f"ls of {text}")
-        for entry in entries:
-            if flags.get("objectsOnly") and entry in seen and once:
-                continue
-            seen.add(entry)
-            listed.append(entry)
-    return listed
-
-
-def _component_shape(names: Names, node: Node, path: str) -> Named:
-    """The shape a component named on its node belongs to, the node itself
-    for a shape, the one shape of a transform otherwise."""
-    if node._is_shape:
-        return node, path
-    shapes = [(n, p) for n, p in _children(node, path) if n._is_shape]
-    if len(shapes) != 1:
-        raise NotImplementedError(f"components of {path}, which has no one shape")
-    return shapes[0]
-
-
-def _flattened(component: str) -> list[str]:
-    """`f[0:2]` as `f[0]`, `f[1]`, `f[2]`."""
-    match = _RANGE.search(component)
-    if match is None:
-        return [component]
-    head = component[: match.start()]
-    first, last = int(match.group(1)), int(match.group(2))
-    return [f"{head}[{index}]" for index in range(first, last + 1)]
 
 
 def object_type(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
@@ -403,9 +373,9 @@ def unaliased(node: Node, attribute: str) -> str:
 
 def per_instance(node: Node, name: str) -> bool:
     """Whether a multi has an element per instance of the node, as
-    `worldMatrix`. `instObjGroups` and an effector's `handlePath` have
-    one too, with no flag for it."""
-    if name == "iog" or (name == "hp" and node.type == "ikEffector"):
+    `worldMatrix`. `instObjGroups`, `compInstObjGroups` and an effector's
+    `handlePath` have one too, with no flag for it."""
+    if name in ("iog", "ciog") or (name == "hp" and node.type == "ikEffector"):
         return True
     details = attribute_details(node.type, node.scene.version)
     return name in details and details[name].per_instance
@@ -432,6 +402,59 @@ def having(names: Names, node_name: str, attribute: str) -> list[Named]:
     return found
 
 
+def is_pattern(name: str) -> bool:
+    return "*" in name or "?" in name
+
+
+def _finds(names: Names, word: str) -> bool:
+    """Whether a plug or a component is there."""
+    try:
+        plug_owners(names, word)
+    except ValueError:
+        return False
+    return True
+
+
+def spread(names: Names, args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """The arguments with each pattern replaced by the names of the nodes it
+    finds. A pattern of plugs or components gives those of the nodes that
+    have them, by their long names, the last node first as Maya takes them.
+    One that finds nothing stays, for the command to refuse."""
+    found: list[Any] = []
+    for arg in args:
+        if isinstance(arg, (list, tuple)):
+            found.append(list(spread(names, tuple(arg))))
+            continue
+        name, dot, rest = arg.partition(".") if isinstance(arg, str) else ("", "", "")
+        if not is_pattern(name) or not parses(name):
+            found.append(arg)
+            continue
+        picked = []
+        for node, path in names.find(name):
+            if not dot:
+                picked.append(names.name(node, path))
+            elif "[" in rest:
+                word = f"{names.name(node, path)}.{rest}"
+                if _finds(names, word):
+                    picked.append(word)
+            elif has_attribute(node, unaliased(node, rest)):
+                full = long_name(node, unaliased(node, rest))
+                picked.append(f"{names.name(node, path)}.{full}")
+        if dot:
+            picked.reverse()
+        found += picked or [arg]
+    return tuple(found)
+
+
+def first_of(names: Names, args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """The arguments with each pattern replaced by the first of what it
+    stands for, for the commands that take one plug."""
+    found = []
+    for arg in args:
+        found += spread(names, (arg,))[:1]
+    return tuple(found)
+
+
 def owner(names: Names, node_name: str, attribute: str) -> Named:
     """The node a plug names. Of the nodes that share the name, Maya takes
     the one that has the attribute."""
@@ -450,27 +473,133 @@ def long_name(node: Node, attribute: str) -> str:
     return long_attribute_name(node.type, attribute, added)
 
 
+def plug_name(node: Node, attribute: str) -> str:
+    """A plug as `ls` and the selection give it, by long names, a multi with
+    an element per instance without its index."""
+    short = short_attribute_name(node.type, attribute, node._added_names)
+    found = []
+    steps = zip(long_name(node, attribute).split("."), parse_path(short))
+    for step, (name, index) in steps:
+        found.append(
+            step.partition("[")[0]
+            if index == (0, 0) and per_instance(node, name)
+            else step
+        )
+    return ".".join(found)
+
+
 def obj_exists(names: Names, args: tuple[Any, ...]) -> bool:
     (name,) = strings(args)
-    node_name, _, attribute = name.partition(".")
-    found = names.find(node_name)
-    if not attribute:
-        return bool(found)
-    return any(has_attribute(node, attribute) for node, _ in found)
+    if "." not in name:
+        return bool(names.find(name))
+    try:
+        return bool(plug_owners(names, name)[0])
+    except (ValueError, TypeError):
+        return False
+
+
+def bracket_sides(bracket: str) -> tuple[str, str] | None:
+    """What is on each side of `0:3`, empty for a side left out, the same
+    twice for one index, None for what is no index."""
+    if not bracket.strip() or _INDICES.fullmatch(bracket) is None:
+        return None
+    first, colon, last = bracket.partition(":")
+    return first.strip(), last.strip() if colon else first.strip()
+
+
+def part_name(node: Node, rest: str) -> tuple[str, list[str]]:
+    """The kind of component what follows a shape's name tells, by its short
+    name, with what is between each pair of brackets, none for no component."""
+    match = _PART.fullmatch(rest)
+    if match is None:
+        return "", []
+    kind = short_attribute_name(node.type, match.group(1))
+    return kind, re.findall(r"\[([^\]]*)\]", match.group(2))
+
+
+def _is_part(node: Node, rest: str) -> bool:
+    """Whether what follows a node's name is a component of the node."""
+    if node.is_transform:
+        return short_attribute_name(node.type, rest) in _HANDLES
+    kind, brackets = part_name(node, rest)
+    if kind not in _PARTS.get(node.type, ()):
+        return False
+    if kind == "sf" and len(brackets) < 2:
+        return False
+    if node.type == "nurbsCurve" and len(brackets) > 1:
+        return False
+    for bracket in brackets:
+        sides = bracket_sides(bracket)
+        if sides is None:
+            raise TypeError(f"Object {node.name}.{rest} is invalid")
+        if all(side.isdigit() for side in sides) and int(sides[0]) > int(sides[1]):
+            return False
+    return True
+
+
+def _unread(names: Names, name: str, rest: str) -> bool:
+    """Whether Maya may find a plug these commands do not, every element of
+    a multi or a plug of a vertex."""
+    if re.match(r"(vtx|cv)\[[^\]]*\]\.", rest):
+        return bool(names.find(name))
+    if "[*]" not in rest:
+        return False
+    root = root_name(rest)
+    for node, _ in names.find(name):
+        spec = node._specs().get(short_attribute_name(node.type, root))
+        if spec is not None and spec.multi:
+            return True
+    return False
+
+
+def plug_owners(names: Names, word: str) -> tuple[list[Named], bool]:
+    """The nodes the plug or the components `word` names are of, and whether
+    it names components. The name of a transform stands for its shapes."""
+    name, _, rest = word.partition(".")
+    if re.search(r"[\[\]]", re.sub(r"\[[^\[\]]*\]", "", rest)):
+        raise TypeError(f"Object {word} is invalid")
+    parts: list[Named] = []
+    plugs: list[Named] = []
+    for node, path in names.find(name):
+        found = [(node, path)]
+        if node.is_transform and not (rest and has_attribute(node, rest)):
+            found += [n for n in _children(node, path) if n[0]._is_shape]
+        for one, place in found:
+            if _is_part(one, rest):
+                # A transform does not stand for its intermediate shapes
+                if one is node or not _intermediate(one):
+                    parts.append((one, place))
+            elif not rest or has_attribute(one, rest):
+                plugs.append((one, place))
+                break
+    if not parts and not plugs:
+        if _unread(names, name, rest):
+            raise NotImplementedError(f"the plug {word}")
+        raise ValueError(f"No object matches name: {word}")
+    return parts or plugs, bool(parts)
 
 
 def _typed(names: Names, args: tuple[Any, ...]) -> Node:
-    """The one node `nodeType` and `objectType` name."""
+    """The one node `nodeType` and `objectType` name, itself or by a plug or
+    a component."""
     (name,) = strings(args)
     try:
-        return names.one(name)[0]
+        if "." not in name:
+            return names.one(name)[0]
+        found, _ = plug_owners(names, name)
     except (ValueError, TypeError) as error:
         # Maya raises RuntimeError here, where most commands raise ValueError
         raise RuntimeError(str(error)) from None
+    if len(found) > 1:
+        raise RuntimeError(f"More than one object matches name: {name}")
+    return found[0][0]
 
 
 def node_type(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     check_flags("nodeType", flags, ("inherited",))
+    if len(strings(args)) > 1:
+        # Maya answers nothing for several nodes
+        return None
     node = _typed(names, args)
     if flags.get("inherited"):
         return list(reversed(type_chain(node.type, node.scene.version)))
@@ -557,20 +686,30 @@ def list_relatives(
 ) -> list[str] | None:
     """`wiring` is read for the relatives of a set only."""
     check_flags("listRelatives", flags, _RELATIVES_FLAGS)
-    found: list[Named] = []
-    asked = []
+    above = flags.get("parent") or flags.get("allParents")
+    # The nodes asked, `True` for one its components stand for, which counts
+    # as their parent
+    asked: list[tuple[Node, str, bool]] = []
     for name in strings(args):
+        if "." in name:
+            owners, parts = plug_owners(names, name)
+            if parts:
+                asked += [(node, path, True) for node, path in owners]
+            continue
         for node, path in names.pick(name):
             if node.is_dag or node.type == "animLayer" or not is_a(node, "objectSet"):
-                asked.append((node, path))
+                asked.append((node, path, False))
                 continue
-            # Maya takes a set for its members, and components for their shape
+            # Maya takes a set for its members
             whole, partly = _members(wiring(), node)
-            asked += whole
-            if flags.get("parent") or flags.get("allParents"):
-                found += partly
-    for node, path in asked:
-        if flags.get("allParents"):
+            asked += [(member, place, False) for member, place in whole]
+            if above:
+                asked += [(member, place, True) for member, place in partly]
+    found: list[Named] = []
+    for node, path, partial in asked:
+        if partial and above:
+            found.append((node, path))
+        elif flags.get("allParents"):
             for node_path in node.paths if node.is_dag else []:
                 found += names.find(parent_path(node_path))
         elif flags.get("parent"):

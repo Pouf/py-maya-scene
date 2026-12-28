@@ -2,26 +2,54 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, Union
 
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.type_details import creation
 from .attributes import get_attr
+from .component_sets import (
+    Components,
+    add,
+    connect,
+    drop,
+    force,
+    groups_of,
+    held_by,
+    leave,
+    leave_shading,
+    picked_components,
+    remove,
+    shared_with,
+    split,
+)
+from .component_sets import sets as set_members
+from .components import is_component
 from .connections import instanced
-from .connections import sets as set_members
-from .edits import _new_name, _unwire, connect_attr, set_attr
-from .flags import check_flags, strings
+from .edits import _new_name, next_name, set_attr
+from .flags import check_flags, single, strings
+from .names import in_namespace
 from .node_edits import create_node
-from .nodes import _intermediate, first_shape, is_a, long_name, makes_member
+from .nodes import (
+    _intermediate,
+    first_shape,
+    has_attribute,
+    is_a,
+    long_name,
+    makes_member,
+    spread,
+)
 
 if TYPE_CHECKING:
     from ..models.node import Node
+    from .components import Counts
     from .connections import Plug, Wiring
     from .names import Names
 
 # Makes a node as `createNode` does, from its arguments and flags
 Create = Callable[[Tuple[Any, ...], Dict[str, Any]], Optional["Node"]]
+# What a set takes, a whole node or components of a shape
+Member = Union["Node", Components]
 
 _SETS_FLAGS = (
     "query",
@@ -49,11 +77,6 @@ _EXCLUSIVE = (
     "Cannot add the following items to the set since they would break the "
     "exclusivity constraint: "
 )
-
-
-def _connect(wiring: Wiring, source: str, destination: str, loose: bool) -> None:
-    flags = {"nextAvailable": True} if loose else {}
-    connect_attr(wiring.names.scene, wiring, (source, destination), flags)
 
 
 def _member_plug(wiring: Wiring, node: Node) -> str:
@@ -104,19 +127,30 @@ def _shaded(node: Node) -> bool:
     return False
 
 
-def _members(wiring: Wiring, holder: Node, words: list[str]) -> list[Node]:
-    """The nodes `words` name as members of a set. A shading group takes the
-    surfaces under a transform."""
+def _members(wiring: Wiring, words: list[str], shading: bool) -> list[Member]:
+    """The nodes and the components `words` name as members of a set, each
+    once. A shading group takes the surfaces under a transform, and faces
+    only."""
     names = wiring.names
-    found = []
+    found: list[Member] = []
+    components: dict[int, Components] = {}
+    known: Counts = {}
     for word in words:
         if "." in word:
-            raise NotImplementedError(f"sets of the component or plug {word}")
+            shape, kind, picked = picked_components(wiring, word, known)
+            if shading and kind != "f":
+                continue
+            if id(shape) not in components:
+                components[id(shape)] = Components(shape, {})
+                found.append(components[id(shape)])
+            components[id(shape)].picked.setdefault(kind, set()).update(picked)
+            continue
         node, _ = names.one(word)
         if node.is_dag and len(node.paths) > 1:
             raise NotImplementedError(f"sets of the instanced node {word}")
-        if not is_a(holder, "shadingEngine"):
-            found.append(node)
+        if not shading:
+            if node not in found:
+                found.append(node)
             continue
         for below in names.scene._subtree(node):
             if below._is_shape and not _intermediate(below) and _shaded(below):
@@ -124,52 +158,170 @@ def _members(wiring: Wiring, holder: Node, words: list[str]) -> list[Node]:
                     raise NotImplementedError(
                         f"sets of the instanced node {below.name}"
                     )
-                found.append(below)
+                if below not in found:
+                    found.append(below)
     return found
+
+
+def _check_exclusive(
+    wiring: Wiring, holder: Node, members: list[Member], others: list[Node]
+) -> None:
+    """Refuse members that other sets of the partition have, the last named
+    first in the message."""
+    shared = []
+    held = {id(other) for other in others}
+    for member in reversed(members):
+        if isinstance(member, Components):
+            shared += shared_with(wiring, member, holder, others)
+        elif _memberships(wiring, member, held):
+            shared.append(wiring.names.name(member))
+    if shared:
+        raise RuntimeError(_EXCLUSIVE + " ".join(shared))
+
+
+def _check_once(wiring: Wiring, holder: Node, members: list[Member]) -> None:
+    """Refuse an object given to a shading group after its own faces, both
+    of which Maya then makes members."""
+    faces = set()
+    for member in members:
+        if isinstance(member, Components):
+            faces.add(id(member.shape))
+        elif id(member) in faces:
+            if not _memberships(wiring, member, {id(holder)}, whole=True):
+                raise NotImplementedError(f"sets of {member.name} after its own faces")
+
+
+def _free(wiring: Wiring, holder: Node, members: list[Member]) -> list[Member]:
+    """The members `include` adds, those that no other set of the partition
+    has. It leaves out a node another set has in whole or in part and the
+    components others have, but those of a shape another has as a whole."""
+    held = {id(other) for other in _partition_sets(wiring, holder)}
+    found: list[Member] = []
+    for member in members:
+        if not isinstance(member, Components):
+            if not _memberships(wiring, member, held):
+                found.append(member)
+            continue
+        picked = {kind: set(indices) for kind, indices in member.picked.items()}
+        for group in groups_of(wiring, member.shape):
+            if id(group.holder) in held and group.kind in picked:
+                picked[group.kind] -= group.picked
+        picked = {kind: indices for kind, indices in picked.items() if indices}
+        if picked:
+            found.append(Components(member.shape, picked))
+    return found
+
+
+def _check_cycle(wiring: Wiring, holder: Node, member: Node) -> None:
+    """Refuse a set that is the set it goes to, or that has it below."""
+    pending = [member]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node is holder:
+            names = wiring.names
+            raise RuntimeError(
+                f'Cannot add set "{names.name(member)}" to set '
+                f'"{names.name(holder)}" as it would cause a cycle'
+            )
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        for _, source, destination in wiring.entries(node):
+            if destination.node is node and is_a(source.node, "objectSet"):
+                if makes_member(source, destination):
+                    pending.append(source.node)
 
 
 def _add(
     wiring: Wiring,
     holder: Node,
-    words: list[str],
-    force: bool = False,
+    members: list[Member],
+    forced: bool = False,
     given_order: bool = False,
 ) -> None:
     """Add members to a set, the last named first as `addElement` and
     `forceElement` do, in the given order as a new set takes them."""
-    others = set()
-    for other in _partition_sets(wiring, holder):
-        others.add(id(other))
-    members = _members(wiring, holder, words)
-    for member in members:
-        positions = _memberships(wiring, member, others)
-        if positions and not force:
-            raise RuntimeError(_EXCLUSIVE + wiring.names.name(member))
-        for position in positions:
-            _drop(wiring, position)
+    others = _partition_sets(wiring, holder)
+    shading = is_a(holder, "shadingEngine")
+    if shading:
+        _check_once(wiring, holder, members)
+    if others and not shading:
+        for member in members:
+            if isinstance(member, Components):
+                raise NotImplementedError("sets of components in a partition")
+    if not forced:
+        _check_exclusive(wiring, holder, members, others)
+    held = {id(other) for other in others}
+    own = {id(holder)}
+    whole: list[Node] = []
+    partial: list[Components] = []
+    ordered: list[Member] = []
+    # Those the set has some faces of, which go last
+    known: list[Member] = []
     for member in members if given_order else reversed(members):
-        if member is holder or _memberships(wiring, member, {id(holder)}, True):
-            # Maya adds a set to itself no more than a member it has
+        if isinstance(member, Components):
+            partial.append(member)
+        elif _memberships(wiring, member, own, True):
+            continue
+        else:
+            whole.append(member)
+            if shading and _memberships(wiring, member, own):
+                known.append(member)
+                continue
+        ordered.append(member)
+    if shading:
+        # A shape named with some of its faces goes as a whole
+        partial = [found for found in partial if found.shape not in whole]
+        ordered = [m for m in ordered if not isinstance(m, Components) or m in partial]
+    for found in partial:
+        for position in _memberships(wiring, found.shape, held, True):
+            # The other set keeps the faces that are not moved
+            split(wiring, found.shape, wiring.links[position][1].node, position)
+    for node in whole:
+        for position in _memberships(wiring, node, held, True):
+            drop(wiring, position)
+        if shading:
+            leave_shading(wiring, node)
+    for member in ordered + known:
+        if isinstance(member, Components):
+            if not shading:
+                add(wiring, holder, member)
+            elif not _memberships(wiring, member.shape, own, True):
+                force(wiring, holder, member.shape, member.picked["f"])
             continue
         attribute = "dagSetMembers" if member.is_dag else "dnSetMembers"
         target = f"{wiring.names.name(holder)}.{attribute}"
-        _connect(wiring, _member_plug(wiring, member), target, True)
+        connect(wiring, _member_plug(wiring, member), target, True)
 
 
-def _held(wiring: Wiring, holder: Node) -> list[int]:
-    """The places of the connections that make members of a set."""
-    found = []
+def _remove(wiring: Wiring, holder: Node, members: list[Member]) -> None:
+    """Take members out of a set. The components of a whole node stay in a
+    set that is no shading group."""
+    shading = is_a(holder, "shadingEngine")
+    if shading:
+        for member in reversed(members):
+            if isinstance(member, Components):
+                for position in _memberships(wiring, member.shape, {id(holder)}, True):
+                    split(wiring, member.shape, holder, position)
+    for member in members:
+        if isinstance(member, Components):
+            remove(wiring, holder, member)
+            continue
+        for position in _memberships(wiring, member, {id(holder)}, True):
+            drop(wiring, position)
+        if shading:
+            leave(wiring, member, holder)
+
+
+def _clear(wiring: Wiring, holder: Node) -> None:
+    """Take every member out of a set."""
     for position, source, destination in wiring.entries(holder):
         if destination.node is holder and makes_member(source, destination):
-            found.append(position)
-    return found
-
-
-def _drop(wiring: Wiring, position: int) -> None:
-    """Remove the connection that makes a node a member of a set."""
-    destination = wiring.links[position][1]
-    element = destination.node.attr(destination.attribute)
-    _unwire(wiring.names.scene, wiring, position, element, keep=False)
+            if ".og[" in instanced(source):
+                leave(wiring, source.node, holder)
+            else:
+                drop(wiring, position)
 
 
 def _create(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Node:
@@ -180,12 +332,18 @@ def _create(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Nod
 
 
 def _make(wiring: Wiring, words: list[str], flags: dict[str, Any]) -> str:
-    if flags.get("name") is None:
-        raise NotImplementedError("sets with no name")
     scene = wiring.names.scene
-    # Maya leaves out a namespace the scene lacks, as `rename` does
-    name = _new_name(wiring.names, str(flags["name"]))
     renderable = bool(flags.get("renderable"))
+    members = [] if flags.get("empty") else _members(wiring, words, renderable)
+    if flags.get("name") is None:
+        name = next_name(scene, in_namespace(wiring.names, "set"))
+    else:
+        # Maya leaves out a namespace the scene lacks, as `rename` does
+        name = _new_name(wiring.names, str(flags["name"]))
+    if renderable and members:
+        partition, _ = wiring.names.one("renderPartition")
+        shading = [plug.node for plug in wiring.ends(partition)[0]]
+        _check_exclusive(wiring, partition, members, shading)
     node_type = "shadingEngine" if renderable else "objectSet"
     holder = _create(wiring, (node_type,), {"name": name})
     name = wiring.names.name(holder)
@@ -194,20 +352,26 @@ def _make(wiring: Wiring, words: list[str], flags: dict[str, Any]) -> str:
         # In Maya's order, which `listConnections` shows
         links = [f"{name}.message", ":defaultLightSet.message"]
         wiring.relate(scene._relate("link", ":lightLinker1", links), {})
-        _connect(wiring, f"{name}.message", f"{info.name}.shadingGroup", False)
+        connect(wiring, f"{name}.message", f"{info.name}.shadingGroup", False)
         wiring.relate(scene._relate("shadowLink", ":lightLinker1", links), {})
-        _connect(wiring, f"{name}.partition", "renderPartition.sets", True)
+        connect(wiring, f"{name}.partition", "renderPartition.sets", True)
         if not flags.get("noSurfaceShader"):
             # The surface shader of a new scene
             for source, destination in default_connections(scene.version):
                 if destination == "initialShadingGroup.surfaceShader":
-                    _connect(wiring, source, f"{name}.surfaceShader", False)
-    if not flags.get("empty"):
-        if renderable and words:
-            # Maya then takes the members out of their shading groups or not
-            raise NotImplementedError("sets -renderable of members")
-        _add(wiring, holder, words, given_order=True)
+                    connect(wiring, source, f"{name}.surfaceShader", False)
+    _add(wiring, holder, members, given_order=True)
     return name
+
+
+def _holder(wiring: Wiring, name: Any) -> Node:
+    """The set a flag names."""
+    if not wiring.names.find(str(name)):
+        raise TypeError(f"No object matches name: {name}")
+    node, _ = wiring.names.one(str(name))
+    if not is_a(node, "objectSet"):
+        raise RuntimeError("The argument provided is NOT a set")
+    return node
 
 
 def sets(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
@@ -216,31 +380,43 @@ def sets(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         return set_members(wiring, args, flags)
     words = strings(args)
     if "isMember" in flags:
-        holder, _ = wiring.names.one(str(flags["isMember"]))
-        for member in _members(wiring, holder, words):
-            if not _memberships(wiring, member, {id(holder)}, False):
-                return False
+        holder = _holder(wiring, flags["isMember"])
+        for member in _members(wiring, words, False):
+            if not isinstance(member, Components):
+                if not _memberships(wiring, member, {id(holder)}, True):
+                    return False
+                continue
+            for kind, picked in member.picked.items():
+                if picked - held_by(wiring, member.shape, kind, holder):
+                    return False
         return True
     if "clear" in flags:
-        holder, _ = wiring.names.one(str(flags["clear"]))
-        for position in _held(wiring, holder):
-            _drop(wiring, position)
+        holder = _holder(wiring, flags["clear"])
+        _clear(wiring, holder)
         return wiring.names.name(holder)
-    for flag, force in (
+    for flag, forced in (
         ("addElement", False),
         ("include", False),
         ("forceElement", True),
     ):
         if flag in flags:
-            holder, _ = wiring.names.one(str(flags[flag]))
-            _add(wiring, holder, words, force)
+            holder = _holder(wiring, flags[flag])
+            members = _members(wiring, words, is_a(holder, "shadingEngine"))
+            for member in list(members):
+                if isinstance(member, Components) or not is_a(member, "objectSet"):
+                    continue
+                if member is holder and flag == "include":
+                    members.remove(member)
+                    continue
+                _check_cycle(wiring, holder, member)
+            if flag == "include":
+                members = _free(wiring, holder, members)
+            _add(wiring, holder, members, forced)
             return wiring.names.name(holder)
     if "remove" in flags:
-        holder, _ = wiring.names.one(str(flags["remove"]))
-        for member in _members(wiring, holder, words):
-            # The components of the member stay in the set
-            for position in _memberships(wiring, member, {id(holder)}, True):
-                _drop(wiring, position)
+        holder = _holder(wiring, flags["remove"])
+        shading = is_a(holder, "shadingEngine")
+        _remove(wiring, holder, _members(wiring, words, shading))
         return wiring.names.name(holder)
     if flags.get("edit"):
         raise NotImplementedError("sets edit with none of its handled flags")
@@ -293,6 +469,17 @@ def list_sets(
     if kind not in (None, 1, 2):
         raise NotImplementedError(f"listSets of type {kind}")
     word = str(flags["object"])
+    name, dot, attribute = word.partition(".")
+    if len(spread(names, (word,))) > 1:
+        raise RuntimeError("The object flag requires 1 object.")
+    if dot and not names.find(name):
+        raise TypeError(f"No object matches name: {word}")
+    if is_component(names, word):
+        shape, kind_of, picked = picked_components(wiring(), word)
+        return _sets_of(wiring(), shape, kind, (kind_of, picked)) or None
+    if dot and has_attribute(names.one(name)[0], attribute):
+        # Only a node or its components are members
+        return None
     try:
         node, path = names.one(word)
     except TypeError:
@@ -321,10 +508,13 @@ def _blended_in(source: Plug, destination: Plug) -> bool:
     return long_name(layer, destination.attribute.partition("[")[0]) == "blendNodes"
 
 
-def _sets_of(wiring: Wiring, node: Node, kind: Any) -> list[str]:
+def _sets_of(
+    wiring: Wiring, node: Node, kind: Any, part: tuple[str, set[int]] | None = None
+) -> list[str]:
     """The sets a node is in, of every kind, the shading groups with 1, the
     sets of deformers with 2. Those the whole node is in come first, then
-    those its components are in, by object group."""
+    those its components are in, once for each object group. With `part`,
+    components of a kind, only the sets that have some of them."""
     names = wiring.names
     found: list[str] = []
     members = []
@@ -332,10 +522,11 @@ def _sets_of(wiring: Wiring, node: Node, kind: Any) -> list[str]:
         if source.node is not node:
             continue
         if makes_member(source, destination) or _blended_in(source, destination):
-            group = source.attribute.rpartition(".og[")[2].rstrip("]")
-            order = int(group) + 1 if group.isdigit() else 0
-            members.append((order, position, destination))
-    for _, _, destination in sorted(members, key=lambda member: member[:2]):
+            index = source.attribute.rpartition(".og[")[2].rstrip("]")
+            # The number of the object group, 0 for the whole node
+            group = int(index) + 1 if index.isdigit() else 0
+            members.append((group, position, destination))
+    for group, _, destination in sorted(members, key=lambda member: member[:2]):
         holder = destination.node
         if kind == 1 and not is_a(holder, "shadingEngine"):
             continue
@@ -349,8 +540,11 @@ def _sets_of(wiring: Wiring, node: Node, kind: Any) -> list[str]:
                     f"listSets with the deformer set {holder.name}"
                 )
             continue
+        if part is not None and group:
+            if not part[1] & held_by(wiring, node, part[0], holder):
+                continue
         name = names.name(holder)
-        if name not in found:
+        if group or name not in found:
             found.append(name)
     return found
 
@@ -391,7 +585,7 @@ def light_values(
     values of a light. An edit answers an empty string."""
     given = _light_flags(command, flags)
     names = wiring.names
-    (word,) = strings(args)
+    word = single(command, args)
     node, _ = names.one(word)
     shape = node
     if node.type != command:
@@ -433,10 +627,10 @@ def shading_node(
     node = _create(wiring, args, made_flags)
     name = wiring.names.name(node)
     if kinds[0] in _LISTS:
-        _connect(wiring, f"{name}.message", _LISTS[kinds[0]], True)
+        connect(wiring, f"{name}.message", _LISTS[kinds[0]], True)
         return node, node
     holder = node.parent if node._is_shape and node.parent is not None else node
     target = "defaultLightSet.dagSetMembers"
-    _connect(wiring, _member_plug(wiring, holder), target, True)
-    _connect(wiring, f"{name}.lightData", "lightList1.lights", True)
+    connect(wiring, _member_plug(wiring, holder), target, True)
+    connect(wiring, f"{name}.lightData", "lightList1.lights", True)
     return holder, node

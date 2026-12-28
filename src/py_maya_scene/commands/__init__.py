@@ -6,22 +6,28 @@ from typing import TYPE_CHECKING, Any
 
 from . import (
     attributes,
+    boxes,
+    components,
     connections,
     constraint_edits,
+    constraints,
     curves,
     deformer_edits,
     display,
     duplicate,
+    edit_removal,
     edits,
     expressions,
-    geometry,
     geometry_edits,
     history,
     ik_edits,
     key_edits,
     layers,
+    mesh_queries,
     node_edits,
     nodes,
+    placing,
+    reference_files,
     references,
     rig,
     scenes,
@@ -30,15 +36,16 @@ from . import (
     set_edits,
     skin_edits,
     spaces,
-    transforms,
 )
-from .flags import check_flags, long_flags, numbers_and_names, strings
+from .flags import check_flags, long_flags, strings
 from .names import Names
 
 if TYPE_CHECKING:
     from typing import Callable
 
+    from ..models.attribute import Attribute
     from ..models.node import Node
+    from ..models.reference_values import Driven
     from ..models.scene import Scene
 
 
@@ -83,20 +90,25 @@ class Commands:
         """The connections, which edit commands keep in step, read again
         after `Scene.replace_strings`."""
         if self._wiring is None or self._resets != self._scene._resets:
-            self._wiring = connections.Wiring(self._node_names())
+            self._wiring = connections.Wiring(self._node_names(), self._wiring)
             self._resets = self._scene._resets
         return self._wiring
 
-    def _or_selected(
-        self, args: tuple[Any, ...], moving: bool = False
-    ) -> tuple[Any, ...]:
-        """The arguments, or what is selected when there are none. `moving`
-        is for `move`, `rotate` and `scale`, which take it after their
-        numbers, also for an empty list. Measured in Maya 2025."""
-        given = numbers_and_names(args)[1] if moving else args
-        if given:
-            return args
-        return (*args, *self._selection.texts(self._node_names()))
+    def _driven(self, attribute: Attribute) -> Driven:
+        return attributes.driven(self._connections(), attribute)
+
+    def _or_selected(self, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The arguments, or what is selected when there are none."""
+        names = self._node_names()
+        if args:
+            return nodes.spread(names, args)
+        return tuple(self._selection.texts(names))
+
+    def _or_selected_keys(self, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The arguments of a key command, or what is selected when there
+        are none. The command reads the patterns itself, a curve that a
+        pattern finds with the node it drives counts once."""
+        return args or tuple(self._selection.texts(self._node_names()))
 
     def select(self, *args: Any, **flags: Any) -> None:
         """Select nodes, plugs or components, with `add`, `deselect`,
@@ -124,18 +136,25 @@ class Commands:
             args = self._or_selected(())
             if not args:
                 return []
+        words = strings(args)
+        if any("." in word for word in words):
+            return components.list_parts(
+                self._node_names(), self._connections, words, flags
+            )
         wiring = None
         if flags.get("materials") or flags.get("textures") or flags.get("visible"):
             wiring = self._connections()
-        return nodes.ls(self._node_names(), args, flags, wiring, bool(ordered))
+        return nodes.ls(self._node_names(), args, flags, wiring)
 
     def objExists(self, *args: Any) -> bool:  # noqa: N802
-        """Whether a node goes by that name. A name several nodes share exists."""
+        """Whether a node, a plug or a component goes by that name. A name
+        several nodes share exists."""
         return nodes.obj_exists(self._node_names(), args)
 
     def nodeType(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
-        """The type of a node, with `inherited` the types it inherits too.
-        `None` with no node, as in Maya, which does not take the selection."""
+        """The type of a node, or of the node of a plug or a component, with
+        `inherited` the types it inherits too. `None` with no node, as in
+        Maya, which does not take the selection."""
         flags = long_flags("nodeType", flags)
         if not args:
             return None
@@ -181,8 +200,9 @@ class Commands:
         flags = long_flags("addAttr", flags)
         names = self._node_names()
         if flags.pop("query", False):
-            return edits.query_attr(names, args, flags)
+            return edits.query_attr(names, nodes.first_of(names, args), flags)
         if flags.pop("edit", False):
+            args = nodes.first_of(names, args)
             edits.edit_attr(self._scene, names, args, flags)
             return None
         args = self._or_selected(args)
@@ -249,11 +269,13 @@ class Commands:
         elif len(words) == 1 and not flags.get("world"):
             last = self._selection.text(names, -1)
             if last is not None:
-                if names.one(last)[0] is names.one(words[0])[0]:
+                # Components and plugs are no parent
+                part = "." in last
+                if part or names.one(last)[0] is names.one(words[0])[0]:
                     if len(given) > 1:
                         # The node given twice, measured in Maya
                         raise RuntimeError("Not enough objects or values.")
-                    raise NotImplementedError(f"parent of {last} under itself")
+                    raise NotImplementedError(f"parent of {words[0]} under {last}")
                 # One node goes under the node selected last
                 args = (words[0], last)
         if flags.get("addObject"):
@@ -275,8 +297,11 @@ class Commands:
         select it. With `empty`, a transform named `null1`."""
         flags = long_flags("group", flags)
         names = self._node_names()
-        if not flags.get("empty"):
-            args = self._or_selected(args)
+        if args:
+            args = nodes.spread(names, args)
+        elif not flags.get("empty"):
+            # Plugs and components selected are passed over
+            args = tuple(w for w in self._selection.texts(names) if "." not in w)
         node = display.group(names, self._connections, args, flags)
         self._selection.take(node)
         return names.name(node)
@@ -325,6 +350,7 @@ class Commands:
         the members of a layer."""
         flags = long_flags("editDisplayLayerMembers", flags)
         names = self._node_names()
+        args = nodes.spread(names, args)
         return display.edit_display_layer_members(
             names, self._connections(), args, flags
         )
@@ -333,13 +359,13 @@ class Commands:
         """Where a point of a shape is, in the world or with `local` in the
         shape's own space, from the points and tweaks the file stores."""
         flags = long_flags("pointPosition", flags)
-        return geometry.point_position(self._connections(), args, flags)
+        return components.point_position(self._connections(), args, flags)
 
     def exactWorldBoundingBox(self, *args: Any, **flags: Any) -> list[float]:  # noqa: N802
         """The world box of the points of the shapes at or under the nodes."""
         flags = long_flags("exactWorldBoundingBox", flags)
         args = self._or_selected(args)
-        return geometry.exact_world_bounding_box(self._connections(), args, flags)
+        return boxes.exact_world_bounding_box(self._connections(), args, flags)
 
     def polyEvaluate(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """The counts, boxes, shells and areas of a mesh, from its topology,
@@ -347,21 +373,21 @@ class Commands:
         flags = long_flags("polyEvaluate", flags)
         names = self._node_names()
         selected = self._selection.texts(names)
-        args = self._or_selected(args)
-        return geometry.poly_evaluate(self._connections(), selected, args, flags)
+        args = nodes.spread(names, args)
+        return mesh_queries.poly_evaluate(self._connections(), selected, args, flags)
 
     def filterExpand(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
         """The objects and components given or selected of the kinds the
         `selectionMask` names, components one by one unless `expand` is off."""
         flags = long_flags("filterExpand", flags)
         args = self._or_selected(args)
-        return geometry.filter_expand(self._connections(), args, flags)
+        return components.filter_expand(self._connections(), args, flags)
 
     def polyListComponentConversion(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
         """Mesh components turned into vertices, edges, faces or UVs."""
         flags = long_flags("polyListComponentConversion", flags)
         args = self._or_selected(args)
-        return geometry.component_conversion(self._connections(), args, flags)
+        return mesh_queries.component_conversion(self._connections(), args, flags)
 
     def polyColorSet(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """With `query`, the colour sets of a mesh and the current one."""
@@ -369,7 +395,7 @@ class Commands:
         args = self._or_selected(args)
         if not flags.get("query"):
             return geometry_edits.color_set_edit(self._connections(), args, flags)
-        return geometry.color_set(self._connections(), args, flags)
+        return mesh_queries.color_set(self._connections(), args, flags)
 
     def polyUVSet(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """With `query`, the UV sets of a mesh and the current one."""
@@ -377,7 +403,7 @@ class Commands:
         args = self._or_selected(args)
         if not flags.get("query"):
             return geometry_edits.uv_set_edit(self._connections(), args, flags)
-        return geometry.uv_set(self._connections(), args, flags)
+        return mesh_queries.uv_set(self._connections(), args, flags)
 
     def xform(self, *args: Any, **flags: Any) -> Any:
         """With `query`, where a transform is in its parent, or in the world
@@ -386,30 +412,7 @@ class Commands:
         matrix or rotate order, in the world with `worldSpace`. Matrices are
         in centimetres, as Maya gives them."""
         flags = long_flags("xform", flags)
-        on_points = bool(flags.get("centerPivotsOnComponents"))
-        if (flags.get("centerPivots") or on_points) and not flags.get("query"):
-            if len(flags) > 1:
-                raise NotImplementedError("xform centerPivots with other flags")
-            (name,) = strings(args)
-            node, path = self._node_names().one(name)
-            wiring = self._connections()
-            pivots = geometry.centered_pivots(wiring, node, path, on_points)
-            return transforms.xform(wiring, (name,), pivots)
-        if flags.get("query") and flags.get("boundingBox"):
-            (name,) = strings(args)
-            node, path = self._node_names().one(name)
-            world = bool(flags.get("worldSpace"))
-            return geometry.transform_box(self._connections(), node, path, world)
-        words = strings(args)
-        if len(words) == 1 and "." in words[0]:
-            asked = set(flags) - {"query", "worldSpace", "objectSpace", "absolute"}
-            if not flags.get("query") or asked != {"translation"}:
-                raise NotImplementedError(f"xform of the component {words[0]}")
-            world = bool(flags.get("worldSpace"))
-            found = geometry.positions(self._connections(), words[0], world)
-            linear = self._scene.units.size("linear")
-            return [number / linear for number in found]
-        return transforms.xform(self._connections(), args, flags)
+        return placing.xform(self._connections(), self._selection, args, flags)
 
     def move(self, *args: Any, **flags: Any) -> None:
         """Move transforms to a place in the world, or by an offset with
@@ -417,58 +420,19 @@ class Commands:
         self._transform("move", args, flags)
 
     def rotate(self, *args: Any, **flags: Any) -> None:
-        """Set the rotation of transforms with no turned parent, or add to
-        it with `relative`."""
+        """Set the rotation of transforms, or turn them further with
+        `relative`, about the world's axes with `worldSpace`."""
         self._transform("rotate", args, flags)
 
     def scale(self, *args: Any, **flags: Any) -> None:
-        """Set the scale of transforms with no turned or scaled parent, or
-        multiply it with `relative`."""
+        """Set the scale of transforms, or multiply it with `relative`."""
         self._transform("scale", args, flags)
 
     def _transform(
         self, command: str, args: tuple[Any, ...], flags: dict[str, Any]
     ) -> None:
-        """Move, turn or scale transforms and the points named as
-        components."""
         flags = long_flags(command, flags)
-        numbers, words = numbers_and_names(self._or_selected(args, True))
-        names, wiring = self._node_names(), self._connections()
-        points, others = [], []
-        for word in words:
-            (points if geometry.is_component(names, word) else others).append(word)
-        # `move` takes the points from where the transforms have put them
-        after = command == "move"
-        if command == "rotate" and points and others:
-            # `rotate` goes by the last place each word has
-            ordered = list(dict.fromkeys(reversed(words)))
-            after = ordered[0] in points
-            turns = [(word in points) == after for word in ordered]
-            if turns != sorted(turns, reverse=True):
-                raise NotImplementedError("rotate of points before and after a node")
-        changes = []
-        if points:
-            # Points that are refused are refused before a transform changes
-            changes = geometry_edits.transform_points(
-                command, wiring, numbers, points, flags
-            )
-        by_points = (
-            command == "scale" and flags.get("worldSpace") and len(set(numbers)) > 1
-        )
-        if others and by_points:
-            geometry_edits.scale_under(wiring, numbers, others, flags, changes)
-            return
-        if others or not words:
-            if command == "move":
-                transforms.move(wiring, numbers, others, flags)
-            else:
-                transforms.turn_or_scale(command, wiring, numbers, others, flags)
-        if points and others and after:
-            changes = geometry_edits.transform_points(
-                command, wiring, numbers, points, flags
-            )
-        for change in changes:
-            change()
+        placing.change(command, self._connections(), self._selection, args, flags)
 
     def rename(self, *args: Any, **flags: Any) -> str:
         """Rename a node and return its new name. As in Maya, a name a
@@ -501,7 +465,10 @@ class Commands:
         `None` when there is none, as in Maya."""
         flags = long_flags("listRelatives", flags)
         names = self._node_names()
-        args = self._or_selected(args)
+        if args:
+            args = nodes.spread(names, args)
+        else:
+            args = tuple(self._selection.texts(names, once=True))
         return nodes.list_relatives(names, args, flags, self._connections)
 
     def listConnections(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
@@ -509,8 +476,12 @@ class Commands:
         A shape goes by its transform unless `shapes` is set. `None` when
         nothing is connected, as in Maya."""
         flags = long_flags("listConnections", flags)
-        args = self._or_selected(args)
-        return connections.list_connections(self._connections(), args, flags)
+        names = self._node_names()
+        given = strings(self._or_selected(args))
+        words = given
+        if any(components.is_component(names, word) for word in given):
+            words = components.point_plugs(self._connections(), given)
+        return connections.list_connections(self._connections(), tuple(words), flags)
 
     def connectionInfo(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Whether a plug is a source or a destination, and the plugs at the
@@ -537,7 +508,7 @@ class Commands:
         count of the keys of curves, or with `eval` their value at a time.
         Names a curve, a plug a curve drives, or a node one curve drives."""
         flags = long_flags("keyframe", flags)
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
         if flags.get("query"):
             return curves.keyframe_query(self._connections(), args, flags)
         return key_edits.keyframe_edit(self._connections(), args, flags)
@@ -548,7 +519,7 @@ class Commands:
         flags = long_flags("keyTangent", flags)
         if flags.get("global"):
             return self._new_tangents.run(flags)
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
         if not flags.get("query"):
             return key_edits.key_tangent_edit(self._connections(), args, flags)
         return curves.key_tangent_query(self._connections(), args, flags)
@@ -559,7 +530,7 @@ class Commands:
         named after it. Returns how many plugs got a key."""
         flags = long_flags("setKeyframe", flags)
         names = self._node_names()
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
         new = self._new_tangents.codes
         return key_edits.set_keyframe(names, self._connections, args, flags, new)
 
@@ -568,7 +539,7 @@ class Commands:
         that replace what drove them. Returns how many plugs."""
         flags = long_flags("bakeResults", flags)
         names = self._node_names()
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
         new = self._new_tangents.codes
         return key_edits.bake_results(names, self._connections, args, flags, new)
 
@@ -576,22 +547,27 @@ class Commands:
         """With `clear`, remove the keys `time`, `float` or `index` pick, all
         of them by default. A curve left with no key is deleted."""
         flags = long_flags("cutKey", flags)
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
         return key_edits.cut_key(self._scene, self._connections, args, flags)
 
-    def setDrivenKeyframe(self, *args: Any, **flags: Any) -> int:  # noqa: N802
+    def setDrivenKeyframe(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Key plugs on curves `currentDriver` drives, at `driverValue` or
-        the driver's value, with `value` or the plug's value."""
+        the driver's value, with `value` or the plug's value. The curves of
+        several drivers add up. With `query`, the `driver`, `currentDriver`
+        or `driven` plugs."""
         flags = long_flags("setDrivenKeyframe", flags)
         names = self._node_names()
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
+        if flags.get("query"):
+            wiring = self._connections()
+            return key_edits.driven_keyframe_query(wiring, args, flags)
         new = self._new_tangents.codes
         return key_edits.set_driven_keyframe(names, self._connections, args, flags, new)
 
     def setInfinity(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Set the infinity types of curves, or with `query` give them."""
         flags = long_flags("setInfinity", flags)
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
         return key_edits.set_infinity(self._connections(), args, flags)
 
     def playbackOptions(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
@@ -605,7 +581,7 @@ class Commands:
         """The time of the `first`, `last`, `next` or `previous` key of a
         curve, next and previous from the time the file was saved at."""
         flags = long_flags("findKeyframe", flags)
-        args = self._or_selected(args)
+        args = self._or_selected_keys(args)
         return curves.find_keyframe(self._connections(), args, flags)
 
     def listAttr(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
@@ -622,9 +598,9 @@ class Commands:
         return attributes.attribute_query(self._node_names(), args, flags)
 
     def referenceQuery(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
-        """What the file holds of a reference, named by its reference node
-        or its file, as Maya gives it while the reference is not loaded. Its
-        file, its reference node and the edits made on it."""
+        """What the scene knows of a reference, named by its reference node,
+        its file or one of its nodes. Its file, its reference node, its
+        namespace, its nodes and the edits made on it."""
         flags = long_flags("referenceQuery", flags)
         return references.reference_query(self._node_names(), args, flags)
 
@@ -632,7 +608,8 @@ class Commands:
         """Make a set named `name` of the nodes given, or of what is
         selected, a shading group with `renderable`. With `addElement`,
         `remove` or `forceElement` change the members of a set, with
-        `query` list them, `None` when there is none. Whole nodes only."""
+        `query` list them, `None` when there is none. Members are nodes or
+        components."""
         flags = long_flags("sets", flags)
         if not flags.get("query"):
             args = self._or_selected(args)
@@ -641,8 +618,23 @@ class Commands:
     def file(self, *args: Any, **flags: Any) -> Any:
         """With `query`, the path of the scene (`sceneName`), its file type
         (`type`) or the files it references (`reference`), and for a
-        referenced file its `namespace` or its `referenceNode`."""
-        return scenes.file(self._scene, args, long_flags("file", flags))
+        referenced file its `namespace` or its `referenceNode`. With
+        `reference`, reference a file. `loadReference`, `unloadReference`,
+        `removeReference`, `importReference` and `cleanReference` do what
+        they say to a reference, named by its node or its file.
+        `exportSelected` writes the nodes selected and what they need to
+        another file, `exportAll` the whole scene."""
+        flags = long_flags("file", flags)
+        names = self._node_names()
+        if flags.get("query"):
+            return scenes.file(names, args, flags)
+        files = reference_files.ReferenceFiles(
+            self._scene,
+            names,
+            self._connections,
+            self._selection,
+        )
+        return files.run(args, flags)
 
     def fileInfo(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
         """Store a value for a key, or with `remove` drop a key. With
@@ -714,10 +706,11 @@ class Commands:
         return self._plugins.load(args, long_flags("loadPlugin", flags))
 
     def matchTransform(self, *args: Any, **flags: Any) -> None:  # noqa: N802
-        """Put nodes where the last node is in the world, or with `pivots`
-        move their pivots to its own."""
+        """Put nodes where the last node is in the world, or only match its
+        `position`, `rotation`, `scale` or `pivots`."""
         flags = long_flags("matchTransform", flags)
-        transforms.match_transform(self._connections(), self._or_selected(args), flags)
+        wiring, args = self._connections(), self._or_selected(args)
+        constraints.match_transform(wiring, args, flags)
 
     def listSets(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
         """The sets an `object` is a member of, the shading groups with
@@ -767,7 +760,7 @@ class Commands:
         of one `editCommand` or of all."""
         flags = long_flags("referenceEdit", flags)
         names = self._node_names()
-        references.reference_edit(names, self._connections, args, flags)
+        edit_removal.reference_edit(names, self._connections, args, flags)
 
     def reference(self, *args: Any, **flags: Any) -> Any:
         """Whether a node comes from a reference, with `isNodeReferenced`."""
@@ -788,15 +781,15 @@ class Commands:
     def objectCenter(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """The center of the world bounding box of a node."""
         flags = long_flags("objectCenter", flags)
-        return geometry.object_center(
-            self._connections(), self._or_selected(args), flags
-        )
+        return boxes.object_center(self._connections(), self._or_selected(args), flags)
 
     def scaleKey(self, *args: Any, **flags: Any) -> int:  # noqa: N802
         """Scale keys in value, mirror them in time, or fit a range of them
         between `newStartTime` and `newEndTime`."""
         flags = long_flags("scaleKey", flags)
-        return key_edits.scale_key(self._connections(), self._or_selected(args), flags)
+        return key_edits.scale_key(
+            self._connections(), self._or_selected_keys(args), flags
+        )
 
     def _light(self, command: str, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         flags = long_flags(command, flags)
@@ -887,9 +880,10 @@ class Commands:
         )
 
     def dgdirty(self, *args: Any, **flags: Any) -> None:
-        """Nothing to compute again."""
-        handled = ("allPlugs", "propagation")
-        check_flags("dgdirty", long_flags("dgdirty", flags), handled)
+        """Compute what the nodes drive again, or with `allPlugs` everything,
+        which drops the values set on driven plugs."""
+        flags = long_flags("dgdirty", flags)
+        scenes.dirty(self._node_names(), self._connections(), args, flags)
 
     def evalDeferred(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Call a callable at once."""
@@ -958,6 +952,7 @@ class Commands:
                 command, self._connections(), self._or_selected(args), flags
             )
         names = self._node_names()
+        args = nodes.spread(names, args)
         return constraint_edits.constrain(
             names, self._connections, command, args, flags
         )
@@ -1091,7 +1086,7 @@ class Commands:
         if args:
             raise NotImplementedError("joint of names with no edit")
         names = self._node_names()
-        selected = [node for node, rest in self._selection.entries() if not rest]
+        selected = [e.node for e in self._selection.entries() if not e.rest]
         node = rig.make_joint(names, self._connections, selected, flags)
         self._selection.take(node)
         return names.name(node)
@@ -1112,6 +1107,7 @@ class Commands:
         flags = long_flags("blendShape", flags)
         if not flags.get("query"):
             names = self._node_names()
+            args = nodes.spread(names, args)
             return deformer_edits.blend_shape(names, self._connections, args, flags)
         return rig.blend_shape(self._connections(), self._or_selected(args), flags)
 
@@ -1192,7 +1188,7 @@ class Commands:
 
         return spaces.namespace(self._scene, names, delete, args, flags)
 
-    def namespaceInfo(self, *args: Any, **flags: Any) -> str | list[str] | None:  # noqa: N802
+    def namespaceInfo(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Every namespace of the scene, with `listOnlyNamespaces` and
         `recurse`, or with `currentNamespace` the root one."""
         flags = long_flags("namespaceInfo", flags)

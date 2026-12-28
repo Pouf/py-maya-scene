@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from .connections import instanced
+from .attributes import locked
+from .blend_edits import Blended, blend_constraint, unblend
 from .constraints import (
     _Target,
     evaluate,
@@ -17,14 +18,19 @@ from .edits import (
     add_attr,
     connect_attr,
     delete_attr,
+    disconnect_attr,
     named,
+    next_name,
     remove_multi_instance,
+    rename,
     set_attr,
 )
 from .flags import check_flags, strings
 from .node_edits import create_named, delete, discard
+from .nodes import is_a
 from .rig import _constraint_under, _sources
 from .transforms import (
+    NO_SCALE,
     Placement,
     _composed,
     _parent_side,
@@ -35,9 +41,11 @@ from .transforms import (
     product,
     rotation,
     scaling,
+    translation,
 )
 
 if TYPE_CHECKING:
+    from ..models.attribute import Attribute
     from ..models.node import Node
     from .connections import Wiring
     from .names import Names
@@ -164,7 +172,7 @@ def constrain(
     change the weights of targets or remove them."""
     check_flags(command, flags, _HANDLED)
     words = strings(args)
-    if len(words) < 2:
+    if len(words) < 2 and not (words and flags.get("edit") and "offset" in flags):
         raise NotImplementedError(f"{command} of the selection")
     targets: list[Node] = []
     for word in words[:-1]:
@@ -222,8 +230,9 @@ def _make(
     flags: dict[str, Any],
 ) -> str:
     """The constraint made, or none of it when it cannot be finished."""
+    blended: list[Blended] = []
     try:
-        return _build(names, wiring, command, targets, driven, flags)
+        return _build(names, wiring, command, targets, driven, flags, blended)
     except (NotImplementedError, RuntimeError, ValueError, ZeroDivisionError):
         # What only the constraint itself could tell. Every write was on
         # it or a connection to it, so it goes with them
@@ -231,6 +240,8 @@ def _make(
         for child in scene._child_nodes(driven):
             if child.type == command:
                 discard(scene, wiring(), child)
+        for made in blended:
+            unblend(names, wiring, made)
         raise
 
 
@@ -241,7 +252,10 @@ def _build(
     targets: list[Node],
     driven: Node,
     flags: dict[str, Any],
+    blended: list[Blended],
 ) -> str:
+    """The constraint made. The node that blends it with what drives the
+    node already goes in `blended`."""
     scene = names.scene
     driven_name = names.name(driven)
     placed = Placement(wiring(), driven)
@@ -254,13 +268,12 @@ def _build(
             raise NotImplementedError("parentConstraint with an offset")
         if len(list(flags["offset"])) != 3:
             raise NotImplementedError(f"{command} with an offset of other than 3")
-    skipped = {
-        "translate": _axes(flags.get("skipTranslate")) | _axes(flags.get("skip")),
-        "rotate": _axes(flags.get("skipRotate")) | _axes(flags.get("skip")),
-        "scale": _axes(flags.get("skip")),
-        "poleVector": set(),
-    }
-    _check_driven(wiring(), command, driven, skipped)
+    skipped = _skips(flags)
+    outputs = []
+    for source, destination in _OUTPUTS[command]:
+        for axis in "XYZ":
+            if axis.lower() not in skipped[destination]:
+                outputs.append((f"{source}{axis}", f"{destination}{axis}"))
     if command == "aimConstraint":
         _check_aim(names, flags)
     elif any(flag in flags for flag in (*_AIM_VALUES, "worldUpType", "worldUpObject")):
@@ -268,6 +281,7 @@ def _build(
     if command == "poleVectorConstraint":
         _start_of(wiring(), driven)
     name = named(names, flags, f"{_leaf(driven_name)}_{command}")
+    shared = _check_driven(wiring(), name, command, driven, outputs)
     node = create_named(names, wiring, command, name, driven_name)
     name = names.name(node)
     for attribute in ("visibility", "translate", "rotate", "scale"):
@@ -275,11 +289,14 @@ def _build(
     set_attr(wiring(), (f"{name}.nodeState",), {"keyable": True})
     set_attr(wiring(), (f"{name}.enableRestPosition", True), {})
     # Maya connects the outputs, the driven node's plugs, then the targets
-    for source, destination in _OUTPUTS[command]:
-        for axis in "XYZ":
-            if axis.lower() in skipped[destination]:
-                continue
-            plugs = (f"{name}.{source}{axis}", f"{driven_name}.{destination}{axis}")
+    if shared:
+        channels = []
+        for source, destination in outputs:
+            channels.append((source, driven.attr(destination)._path[-1][0]))
+        blended.append(blend_constraint(names, wiring, node, driven, channels))
+    else:
+        for source, destination in outputs:
+            plugs = (f"{name}.{source}", f"{driven_name}.{destination}")
             connect_attr(scene, wiring(), plugs, {})
     for source, destination in _driven_plugs(wiring(), command, driven):
         connect_attr(
@@ -378,49 +395,163 @@ def _more_targets(
     flags: dict[str, Any],
 ) -> str:
     """Add targets to the constraint a node has already, as Maya does when
-    the command is given that node or the constraint itself."""
-    for flag in flags:
-        if flag != "weight":
-            raise NotImplementedError(
-                f"{command} with {flag} on {node.name}, constrained already"
-            )
+    the command is given that node or the constraint itself. The flags then
+    change it, and `maintainOffset` keeps the node where it is now."""
+    _check_more(names, wiring(), command, node, flags)
+    kept = None
+    if flags.get("maintainOffset"):
+        kept = Placement(wiring(), _driven_node(wiring(), node))
     had = _sources(wiring(), node, "tg.tpm")
     if sorted(had) != list(range(len(had))):
         raise NotImplementedError(f"{command} on {node.name}, with targets left out")
-    for target in targets:
-        if target in had.values():
-            raise NotImplementedError(
-                f"{command} of {target.name}, a target of {node.name} already"
-            )
-    weight = float(flags.get("weight", 1.0))
+    skipped = _skipped_plugs(wiring(), command, node, flags)
     name = names.name(node)
-    for place, target in enumerate(targets):
+    if "weight" in flags:
+        for index, target in had.items():
+            if target in targets:
+                plug = f"{name}.w{index}"
+                set_attr(wiring(), (plug, float(flags["weight"])), {})
+    weight = float(flags.get("weight", 1.0))
+    added = [target for target in targets if target not in had.values()]
+    for place, target in enumerate(added):
         _add_target(names, wiring, command, name, len(had) + place, target, weight)
+    if command == "aimConstraint":
+        _aim_settings(names, wiring(), node, flags)
+    if kept is not None:
+        if command in ("pointConstraint", "orientConstraint"):
+            set_attr(wiring(), (f"{name}.offset", 0, 0, 0), {})
+        _offsets(wiring(), node, kept.node, kept, command, flags)
+    elif flags.get("offset") is not None:
+        _give_offset(wiring(), command, name, flags["offset"])
     # Maya takes the rest values again
     _set_rest(wiring(), node)
+    for source, destination in skipped:
+        disconnect_attr(names.scene, wiring(), (source, destination), {})
+    if flags.get("name") is not None:
+        given = (name, str(flags["name"]))
+        name = names.name(rename(names.scene, names, given, {}, ()))
     return name
 
 
-def _check_driven(
-    wiring: Wiring, command: str, driven: Node, skipped: dict[str, set[str]]
+def _driven_node(wiring: Wiring, node: Node) -> Node:
+    """The node a constraint drives, whose parent it reads."""
+    source = wiring.driver(node, "cpim", "constraintParentInverseMatrix")
+    if source is None:
+        raise NotImplementedError(f"what {node.name} drives, which it does not read")
+    return source.node
+
+
+def _check_more(
+    names: Names, wiring: Wiring, command: str, node: Node, flags: dict[str, Any]
 ) -> None:
-    """Refuse a constraint on plugs that are locked or connected, where
-    Maya fails or blends the constraint with what drives them."""
-    wanted = []
-    for _, destination in _OUTPUTS[command]:
+    """Refuse the flags a constraint made already does not take here."""
+    kept = flags.get("maintainOffset")
+    given = flags.get("offset") is not None
+    if (kept or given) and command in ("scaleConstraint", "aimConstraint"):
+        raise NotImplementedError(
+            f"{command} with an offset on {node.name}, constrained already"
+        )
+    if given and (command == "parentConstraint" or len(list(flags["offset"])) != 3):
+        raise NotImplementedError(f"{command} with the offset {flags['offset']}")
+    if command == "aimConstraint":
+        _check_aim(names, flags)
+        if flags.get("worldUpObject") and wiring.driver(node, "wum") is not None:
+            raise NotImplementedError(f"another up object for {node.name}")
+    elif any(flag in flags for flag in (*_AIM_VALUES, "worldUpType", "worldUpObject")):
+        raise TypeError(f"{command} has no aim flags")
+
+
+def _skipped_plugs(
+    wiring: Wiring, command: str, node: Node, flags: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """The connections of a constraint to the axes the flags skip, which it
+    leaves."""
+    skipped = _skips(flags)
+    if not any(skipped.values()):
+        return []
+    driven = _driven_node(wiring, node)
+    found = []
+    for output, destination in _OUTPUTS[command]:
         for axis in "XYZ":
-            if axis.lower() not in skipped[destination]:
-                wanted.append(driven.attr(f"{destination}{axis}"))
-    for plug in wanted:
-        if plug.locked:
-            raise NotImplementedError(f"{command} of {plug}, which is locked")
-    for _, _, end in wiring.entries(driven):
-        if end.node is not driven:
+            into = wiring.into(driven.attr(f"{destination}{axis}"))
+            if axis.lower() not in skipped[destination] or into is None:
+                continue
+            if into[1].node is not node:
+                raise NotImplementedError(f"{command} skipping a blended axis")
+            source = f"{wiring.names.name(node)}.{output}{axis}"
+            found.append((source, f"{wiring.names.name(driven)}.{destination}{axis}"))
+    return found
+
+
+def _skips(flags: dict[str, Any]) -> dict[str, set[str]]:
+    """The axes left out of what a constraint drives."""
+    both = _axes(flags.get("skip"))
+    return {
+        "translate": _axes(flags.get("skipTranslate")) | both,
+        "rotate": _axes(flags.get("skipRotate")) | both,
+        "scale": both,
+        "poleVector": set(),
+    }
+
+
+def _constrained(wiring: Wiring, plug: Attribute) -> bool:
+    """Whether a constraint drives a plug, blended with something else or
+    not."""
+    found = wiring.into(plug)
+    if found is None:
+        return False
+    source = found[1]
+    if source.node.type != "pairBlend":
+        return is_a(source.node, "constraint")
+    channel = source.node.attr(source.attribute)._path[-1][0][1:]
+    sides = [source.node.attr(f"i{channel}{side}") for side in "12"]
+    return any(_constrained(wiring, side) for side in sides)
+
+
+def _check_driven(
+    wiring: Wiring,
+    name: str,
+    command: str,
+    driven: Node,
+    outputs: list[tuple[str, str]],
+) -> bool:
+    """Whether something drives one of the plugs a constraint is to drive.
+    Raises as Maya does for those it cannot connect."""
+    names = wiring.names
+    driven_name = names.name(driven)
+    sources = {}
+    for _, destination in outputs:
+        found = wiring.into(driven.attr(destination))
+        if found is not None:
+            sources[destination] = wiring.name(found[1])
+    if sources and command == "poleVectorConstraint":
+        raise NotImplementedError(f"{command} of {driven.name}, which is connected")
+    if command != "parentConstraint" and any(
+        _constrained(wiring, driven.attr(destination)) for destination in sources
+    ):
+        raise RuntimeError("Object is already connected.")
+    for output, destination in outputs:
+        if command == "scaleConstraint" and destination in sources:
+            raise RuntimeError(
+                f"Connection not made: '{name}.{output}' -> "
+                f"'{driven_name}.{destination}'.  Destination attribute must be "
+                "writable."
+            )
+    # Maya connects what drives a plug anew first
+    for output, destination in sorted(outputs, key=lambda pair: pair[1] not in sources):
+        if not locked(wiring, driven.attr(destination)):
             continue
-        path = driven.attr(instanced(end))._path
-        for plug in wanted:
-            if plug._path[: len(path)] == path:
-                raise NotImplementedError(f"{command} of {plug}, which is connected")
+        source = f"{name}.{output}"
+        if destination in sources:
+            source = sources[destination]
+        elif sources:
+            blend = next_name(names.scene, "pairBlend")
+            source = f"{blend}.out{destination[0].upper()}{destination[1:]}"
+        raise RuntimeError(
+            f"Connection not made: '{source}' -> '{driven_name}.{destination}'.  "
+            "Destination is locked."
+        )
+    return bool(sources)
 
 
 def _check_aim(names: Names, flags: dict[str, Any]) -> None:
@@ -493,6 +624,15 @@ def _kept_rotation(
     return [v / angle for v in _composed(list(own), back, order)]
 
 
+def _give_offset(wiring: Wiring, command: str, name: str, offset: Any) -> None:
+    """Set the offset given to a constraint, distances in centimetres."""
+    values = [float(value) for value in offset]
+    if command == "pointConstraint":
+        linear = wiring.names.scene.units.size("linear")
+        values = [value / linear for value in values]
+    set_attr(wiring, (f"{name}.offset", *values), {})
+
+
 def _offsets(
     wiring: Wiring,
     node: Node,
@@ -510,14 +650,20 @@ def _offsets(
     linear = scene.units.size("linear")
     if not flags.get("maintainOffset"):
         if flags.get("offset") is not None:
-            set_attr(wiring, (f"{name}.offset", *flags["offset"]), {})
+            _give_offset(wiring, command, name, flags["offset"])
         return
     # The parent matrix the constraint reads, offset parent matrix included
     above = _parent_side(wiring, driven, driven.paths[0])
     order = placed.order
     inward = inverse(above)
     if command == "parentConstraint":
-        position = placed.pivot("rotatePivot", above)
+        # The rotate pivot, that of a joint by its attribute through the
+        # inverse scale
+        position = [0.0, 0.0, 0.0]
+        for part in ("rotatePivot", "rotatePivotTranslate"):
+            position = [a + b for a, b in zip(position, values[part])]
+        out = multiply(scaling(*placed.unscale), translation(*values["translate"]))
+        position = point(position, multiply(out, above))
         # The rotation of the node, with the joint orient and the inverse
         # scale of a joint, which Maya leaves in
         whole = rotation(values["rotate"], order)
@@ -548,7 +694,11 @@ def _offsets(
         turned = without_orient(wiring, node, orientation(wiring, node, inward))
         offset = _kept_rotation(values["rotate"], turned, order, angle)
     else:
-        offset = [a / b for a, b in zip(values["scale"], found["cs"])]
+        if not all(found["cs"]):
+            raise NotImplementedError(f"{command} to a target of no scale, offset")
+        # None as it is set, where the matrix has a scale that is never none
+        own = [0.0 if abs(v) <= NO_SCALE else v for v in values["scale"]]
+        offset = [a / b for a, b in zip(own, found["cs"])]
     set_attr(wiring, (f"{name}.offset", *offset), {})
 
 
@@ -564,6 +714,14 @@ def _edit(
     names = wiring.names
     node = driven if driven.type == command else _constraint_under(driven, command)
     name = names.name(node)
+    others = set(flags) - {"edit", "weight", "remove", "offset"}
+    if others:
+        raise NotImplementedError(f"{command} edit of {sorted(others)}")
+    if "offset" in flags:
+        if command not in ("pointConstraint", "orientConstraint") or targets:
+            raise NotImplementedError(f"{command} edit of the offset of {name}")
+        _give_offset(wiring, command, name, flags["offset"])
+        return name
     known = _sources(wiring, node, "tg.tpm") or _sources(wiring, node, "tg.tt")
     if flags.get("remove") and set(known.values()) == set(targets):
         delete(names.scene, wiring, (name,), {})

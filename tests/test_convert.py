@@ -176,7 +176,7 @@ def _state(scene: Scene) -> dict[str, object]:
 
 
 def _convert(path: Path) -> tuple[Scene, Scene]:
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     return scene, scene._convert("out.ma" if path.suffix == ".mb" else "out.mb")
 
 
@@ -212,11 +212,13 @@ def test_a_renaming_prefix_stays_one(version: str) -> None:
                 found.append([t.text for t in document.tokens(index)])
         return found
 
-    made = _binary(py_maya_scene.parse(text))
+    made = _binary(py_maya_scene.parse(text, load_references=False))
     assert references(made) == references(binary.read_bytes())
-    converted = py_maya_scene.parse(binary)._convert("out.ma")
+    converted = py_maya_scene.parse(binary, load_references=False)._convert("out.ma")
     assert "-rpr" in statements(converted)[0]
-    assert statements(converted) == statements(py_maya_scene.parse(text))
+    assert statements(converted) == statements(
+        py_maya_scene.parse(text, load_references=False)
+    )
 
 
 @pytest.mark.parametrize("path", MB_FILES, ids=_id)

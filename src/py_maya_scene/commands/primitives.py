@@ -6,6 +6,7 @@ import math
 from typing import TYPE_CHECKING, List, NamedTuple, Tuple
 
 from ..ascii.values import face_words
+from ..attribute_paths import index_text
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import float32_or_infinity as single
@@ -154,12 +155,8 @@ def ranges(kind: str, indices: list[int]) -> list[str]:
         if index is not None and previous is not None and index == previous + 1:
             previous = index
             continue
-        if start is not None:
-            found.append(
-                f"{kind}[{start}]"
-                if start == previous
-                else f"{kind}[{start}:{previous}]"
-            )
+        if start is not None and previous is not None:
+            found.append(kind + index_text(start, previous))
         start = previous = index
     return found
 

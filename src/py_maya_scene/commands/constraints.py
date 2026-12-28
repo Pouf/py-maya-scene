@@ -1,6 +1,6 @@
-"""What point, orient, parent and scale constraints give the plugs they
-drive, computed as Maya does from their inputs. Measured in Maya 2022 and
-2025 on `rig`, with targets and driven nodes turned, scaled and parented."""
+"""What constraints give the plugs they drive, computed as Maya does from
+their inputs, and `matchTransform`. Measured in Maya 2022 and 2025 on `rig`,
+with targets and driven nodes turned, scaled and parented."""
 
 from __future__ import annotations
 
@@ -8,23 +8,32 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from ..binary.scene_chunks import angles_quaternion
-from .attributes import internal, resolved
+from .attributes import _child, internal, resolved
+from .flags import check_flags, strings
 from .transforms import (
+    _PIVOTS,
+    IDENTITY,
     Matrix,
+    Placement,
     Quaternion,
     _composed,
     _matrix,
     _transposed,
+    above_node,
     decompose,
     inverse,
     maya_angles,
+    moved_nodes,
     multiply,
     nearest_angles,
+    opposite_turn,
     point,
     quaternion_matrix,
     quaternion_product,
     rotation,
     scaling,
+    write,
+    xform,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +51,13 @@ KINDS = (
     "poleVectorConstraint",
     "aimConstraint",
 )
+# What each kind gives once no target has a weight, where it rests
+_RESTS = {
+    "pointConstraint": {"ct": "rst"},
+    "orientConstraint": {"cr": "rsrr"},
+    "parentConstraint": {"ct": "rst", "cr": "rsrr"},
+    "aimConstraint": {"cr": "rsrr"},
+}
 # The outputs of a constraint and the unit of their numbers
 _OUTPUTS = {"ct": "linear", "cr": "angle", "cs": None}
 _AXES = "xyz"
@@ -91,11 +107,6 @@ def _targets(wiring: Wiring, node: Node) -> list[int]:
         if destination.node is node and destination.attribute.startswith("tg["):
             found.add(int(destination.attribute[3:].partition("]")[0]))
     return sorted(found)
-
-
-def _turn(matrix: Matrix) -> Matrix:
-    """The rotation of a matrix, its scale and shear taken out."""
-    return decompose(matrix)[2]
 
 
 def _slerp(start: Quaternion, end: Quaternion, share: float, spin: int) -> Quaternion:
@@ -176,8 +187,10 @@ def _blend(wiring: Wiring, node: Node, turns: list[tuple[float, Quaternion]]) ->
     else:
         found = _averaged(turns)
     length = math.sqrt(sum(value * value for value in found))
-    if not length:
-        raise NotImplementedError("constraint targets that turn opposite ways")
+    if length < 1e-10:
+        # The targets cancel out, as one rotation given by two opposite
+        # quaternions does
+        return list(IDENTITY)
     return quaternion_matrix([value / length for value in found])
 
 
@@ -187,7 +200,11 @@ class _Target:
     def __init__(self, wiring: Wiring, node: Node, index: int) -> None:
         name = f"tg[{index}]"
         self.weight = _number(wiring, node, f"{name}.tw")
-        self.frame = _matrix(wiring, node, f"{name}.tpm")
+        given = resolved(wiring, node.attr(f"{name}.tpm"))
+        # Without the matrix Maya reads no rotation above the target, not
+        # even that of the driven node's parent
+        self.bare = not isinstance(given, list)
+        self.frame = list(IDENTITY) if self.bare else [float(n) for n in given]
         self.node = node
         self.name = name
         self.wiring = wiring
@@ -228,7 +245,7 @@ class _Target:
         node, the target's parent matrix times `inward`, the inverse parent
         matrix of that node. An orient constraint scales it by the inverse
         scale of a driven joint that follows no parent scale."""
-        found = multiply(self.frame, inward)
+        found = list(IDENTITY) if self.bare else multiply(self.frame, inward)
         unscaled = self.unscaled()
         if unscaled is not None:
             found = multiply(unscaled, found)
@@ -237,10 +254,14 @@ class _Target:
             found = multiply(found, scaling(*_three(self.wiring, node, "is")))
         return found
 
+    def oriented(self) -> bool:
+        """Whether the constraint reads the joint orient of its target."""
+        return "tjo" in self.node._specs()
+
     def own_turn(self) -> Matrix:
         """The rotation of the target in its parent, with its joint orient."""
         turn = rotation(self.three("tr"), self.order())
-        if "tjo" in self.node._specs():
+        if self.oriented():
             turn = multiply(turn, rotation(self.three("tjo")))
         return turn
 
@@ -249,17 +270,17 @@ class _Target:
         inverse parent matrix of that node. Maya takes the rotation of the
         target's parent matrix times that matrix, which under a sheared
         parent is not the rotations of the two in turn."""
-        return multiply(self.own_turn(), _turn(self.above(inward)))
+        return multiply(self.own_turn(), opposite_turn(self.above(inward)))
 
     def quaternion_into(self, inward: Matrix) -> Quaternion:
         """The rotation of `turn_into` as the quaternion Maya blends, made
         of the angles of the target, of its joint orient and of the angles
         Maya gives the matrix above it."""
         found = angles_quaternion(self.three("tr"), self.order())
-        if "tjo" in self.node._specs():
+        if self.oriented():
             joint = angles_quaternion(self.three("tjo"), 0)
             found = quaternion_product(found, joint)
-        above = maya_angles(_turn(self.above(inward)), 0)
+        above = maya_angles(opposite_turn(self.above(inward)), 0)
         return quaternion_product(found, angles_quaternion(above, 0))
 
     def frame_turn(self) -> Matrix:
@@ -279,6 +300,137 @@ class _Target:
         times the scale Maya splits its parent matrix into."""
         above = decompose(self.frame)[0]
         return [a * b for a, b in zip(self.three("ts"), above)]
+
+
+class _Followed(_Target):
+    """A transform read as the one target of a constraint, with none made.
+    `driven` is the node that would be constrained."""
+
+    def __init__(
+        self, wiring: Wiring, node: Node, path: str, driven: Placement
+    ) -> None:
+        self.weight = 1.0
+        self.node = node
+        self.placed = Placement(wiring, node)
+        self.driven = driven
+        self.frame = above_node(wiring, self.placed, path)
+        self._read = {}
+        for short, name in _READ.items():
+            if name in self.placed.values:
+                self._read[short] = list(self.placed.values[name])
+        if self.placed.joint:
+            # `matchTransform` leaves out the rotate pivot of a joint, which
+            # constraints read
+            self._read["trp"] = [0.0, 0.0, 0.0]
+
+    def order(self) -> int:
+        return self.placed.order
+
+    def oriented(self) -> bool:
+        return self.placed.joint
+
+    def above(self, inward: Matrix) -> Matrix:
+        found = multiply(self.frame, inward)
+        if self.driven.joint:
+            # Followed with `segmentScaleCompensate` or not
+            joint = self.driven
+            shrunk = _three(joint.wiring, joint.node, "is")
+            if not all(shrunk):
+                raise NotImplementedError(f"the rotation of {joint.node.name}")
+            found = multiply(found, scaling(*[1.0 / value for value in shrunk]))
+        return found
+
+
+# What a constraint reads of its target, by the attribute of the target
+_READ = {
+    "tt": "translate",
+    "trp": "rotatePivot",
+    "trt": "rotatePivotTranslate",
+    "tr": "rotate",
+    "ts": "scale",
+    "tjo": "jointOrient",
+}
+
+# What the flags of `matchTransform` set
+_MATCHED = {"position": "translate", "rotation": "rotate", "scale": "scale"}
+
+
+def match_transform(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    """Put nodes where the last node is in the world, as a point, an orient
+    and a scale constraint would. The flags pick the numbers or the pivots."""
+    allowed = ["pivots", "rotatePivot", "scalePivot"]
+    only = set()
+    for flag, attribute in _MATCHED.items():
+        allowed.append(flag)
+        for axis in "XYZ":
+            allowed.append(flag + axis)
+            if flags.get(flag) or flags.get(flag + axis):
+                only.add(attribute + axis)
+    check_flags("matchTransform", flags, tuple(allowed))
+    pivots = []
+    for name in ("rotatePivot", "scalePivot"):
+        if flags.get(name) or flags.get("pivots"):
+            pivots.append(name)
+    moving = moved_nodes(wiring, strings(args))
+    if len(moving) < 2:
+        raise RuntimeError(
+            "At least one source and one target object is needed to match "
+            f"transforms. Found {len(moving)}."
+        )
+    target, target_path = moving.pop()
+    # The target is read once, though a node moved may take it along
+    goals = []
+    for node, _ in moving:
+        driven = Placement(wiring, node)
+        goals.append(_Followed(wiring, target, target_path, driven))
+    for (node, path), goal in zip(moving, goals):
+        placed = goal.driven
+        if only or not pivots:
+            values = _matched(goal, inverse(above_node(wiring, placed, path)))
+            write(wiring, node, values, only or None)
+        if placed.joint:
+            continue
+        name = wiring.names.name(node, path)
+        size = wiring.names.scene.units.size("linear")
+        for pivot in pivots:
+            _check_pivot(goal.placed)
+            there = goal.placed.pivot(pivot, goal.frame)
+            asked = {"worldSpace": True, pivot: [value / size for value in there]}
+            xform(wiring, (name,), asked)
+
+
+def _check_pivot(placed: Placement) -> None:
+    """Refuse to match the pivots of a joint that has some."""
+    for name in _PIVOTS:
+        if placed.joint and any(placed.values[name]):
+            raise NotImplementedError(
+                f"matchTransform to the pivots of the joint {placed.node.name}"
+            )
+
+
+def _matched(goal: _Followed, inward: Matrix) -> dict[str, list[float]]:
+    """The values that put the driven node of `goal` where the target is,
+    `inward` the inverse of the matrix above that node."""
+    values = goal.driven.values
+    local = point(goal.position(), inward)
+    pivot, shift = values["rotatePivot"], values["rotatePivotTranslate"]
+    turn = quaternion_matrix(_unit(list(goal.quaternion_into(inward))))
+    if goal.driven.joint:
+        pivot = (0.0, 0.0, 0.0)
+        turn = multiply(turn, inverse(rotation(values["jointOrient"])))
+    order = goal.driven.order
+    if goal.order() == order:
+        angles = nearest_angles(turn, goal.three("tr"), order)
+    else:
+        angles = maya_angles(turn, order)
+    shrink = decompose(inward)[0]
+    return {
+        "translate": [a - b - c for a, b, c in zip(local, pivot, shift)],
+        "rotate": angles,
+        "scale": [a * b for a, b in zip(goal.scale(), shrink)],
+    }
 
 
 def _weighted(wiring: Wiring, node: Node) -> Iterator[_Target]:
@@ -304,6 +456,19 @@ def _mean(
     return found
 
 
+def _mean_scale(node: Node, targets: list[_Target], total: float) -> list[float]:
+    """The scales of targets averaged by their weights, as powers."""
+    logs = [0.0, 0.0, 0.0]
+    for target in targets:
+        for axis, value in enumerate(target.scale()):
+            if value <= 0:
+                raise NotImplementedError(
+                    f"{node.name} with a target scaled to {value}"
+                )
+            logs[axis] += target.weight * math.log(value)
+    return [math.exp(value / total) for value in logs]
+
+
 def evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
     """The outputs of a constraint by short name, in centimetres and radians."""
     if id(node) in wiring.computing:
@@ -319,7 +484,18 @@ def evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
 def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
     targets = list(_weighted(wiring, node))
     if not targets:
-        raise NotImplementedError(f"{node.name} with no target weighted")
+        rests = _RESTS.get(node.type)
+        if rests is None or not _number(wiring, node, "erp"):
+            # Maya then gives what it computed last, or a rest scale that no
+            # file keeps
+            raise NotImplementedError(f"{node.name} with no target weighted")
+        found = {}
+        for given, rest in rests.items():
+            compound = node.attr(rest)
+            assert compound.spec is not None  # of the node type
+            children = [_child(compound, name) for name in compound.spec.children]
+            found[given] = [internal(wiring, child) for child in children]
+        return found
     total = sum(target.weight for target in targets)
     # From the world into the space of the driven node's parent
     inward = _matrix(wiring, node, "cpim")
@@ -353,17 +529,12 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
         found["cr"] = aim_angles(wiring, node, targets, inward)
     if kind == "scaleConstraint":
         offset = _three(wiring, node, "o")
-        if len(targets) > 1 and offset != [1.0, 1.0, 1.0]:
+        if len(_targets(wiring, node)) > 1 and offset != [1.0, 1.0, 1.0]:
             # Maya then keeps an offset per target that the node does not show
             raise NotImplementedError(f"{node.name} with an offset and several targets")
-        logs = [0.0, 0.0, 0.0]
-        for target in targets:
-            for axis, value in enumerate(target.scale()):
-                if value <= 0:
-                    raise NotImplementedError(
-                        f"{node.name} with a target scaled to {value}"
-                    )
-                logs[axis] += target.weight * math.log(value)
+        mean = targets[0].scale()
+        if len(targets) > 1:
+            mean = _mean_scale(node, targets, total)
         # The scale of the inverse parent matrix, left out for a joint
         # that follows no parent scale
         shrink = [1.0, 1.0, 1.0]
@@ -371,7 +542,7 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
             shrink = decompose(inward)[0]
         found["cs"] = []
         for axis in range(3):
-            value = offset[axis] * math.exp(logs[axis] / total)
+            value = offset[axis] * mean[axis]
             if abs(shrink[axis]) > 1e-10:
                 value *= shrink[axis]
             found["cs"].append(value)

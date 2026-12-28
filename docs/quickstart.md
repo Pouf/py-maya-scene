@@ -97,6 +97,47 @@ for reference in scene.nested_references:
     print(f"depth {reference.depth}: {reference.path}")
 ```
 
+`parse()` loads the references Maya loads when it opens the scene. Their nodes
+are in `scene.nodes` with the scene's own:
+
+```python
+own = [node for node in scene.nodes if not node.is_referenced]
+```
+
+A reference whose file is missing stays unloaded, with a warning in the log.
+To read the one file and nothing else, which is faster and enough to list or
+remap paths:
+
+```python
+scene = py_maya_scene.parse("shot.mb", load_references=False)
+```
+
+What is done to a referenced node is saved as a reference edit. `scene.cmds`
+also loads, unloads and makes references:
+
+```python
+cmds = scene.cmds
+cmds.setAttr("prop:root.translateX", 5)
+cmds.file(loadReference="deferredRN")
+print(cmds.referenceQuery("propRN", editStrings=True))
+cmds.file("assets/lamp.ma", reference=True, namespace="lamp")
+scene.save_as("edited.ma")
+```
+
+Loading is no edit. A scene saved with nothing changed keeps the bytes of its
+file.
+
+## Export part of a scene
+
+`file -exportSelected` writes the selected nodes with what they need, such as
+their shading groups and their animation curves:
+
+```python
+cmds = scene.cmds
+cmds.select("lamp")
+cmds.file("lamp.ma", exportSelected=True, type="mayaAscii", force=True)
+```
+
 ## List file dependencies
 
 `dependencies()` lists every file path the scene stores: references at every

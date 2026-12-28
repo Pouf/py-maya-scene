@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..storage.base import MAYA_FILE_TYPES
 from ..units import ANGLE_NAMES, LINEAR_NAMES
 from .attributes import get_attr
-from .flags import check_flags, strings
-from .references import file_names, find_reference
+from .flags import check_flags, single, strings
+from .references import file_names, find_reference, shown_file
 
 if TYPE_CHECKING:
     from ..models.scene import Scene
@@ -20,34 +19,55 @@ if TYPE_CHECKING:
 _FILE_FLAGS = (
     "query",
     "sceneName",
+    "list",
     "type",
     "reference",
     "namespace",
+    "parentNamespace",
     "referenceNode",
     "deferReference",
 )
 
 
-def file(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+def file(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+    """What `file -query` tells of the scene, or of a referenced file."""
     check_flags("file", flags, _FILE_FLAGS)
-    if not flags.get("query"):
-        raise NotImplementedError("file without query")
+    scene = names.scene
     if args:
         (name,) = strings(args)
-        reference, _ = find_reference(scene, name)
+        known, _ = find_reference(names, name)
         if flags.get("namespace"):
-            return reference.namespace
+            return known.value.namespace
+        if flags.get("parentNamespace"):
+            return [known.space]
         if flags.get("referenceNode"):
-            return reference.node
+            return known.node.name
         if flags.get("deferReference"):
-            # No reference is loaded
-            return True
+            return known.loaded is None
+        if flags.get("reference"):
+            loaded = known.loaded
+            made = [] if loaded is None else [node for _, node in loaded.made]
+            return [
+                shown_file(one, path)
+                for one, path in file_names(names)
+                if any(one.node is node for node in made)
+            ]
     elif flags.get("sceneName"):
         return "" if scene.path is None else scene.path.resolve().as_posix()
+    elif flags.get("list"):
+        paths = [shown_file(one, path) for one, path in file_names(names)]
+        return [
+            "" if scene.path is None else scene.path.resolve().as_posix(),
+            *paths,
+        ]
     elif flags.get("type"):
         return [MAYA_FILE_TYPES[scene._format]]
     elif flags.get("reference"):
-        return [os.path.expandvars(path) for _, path in file_names(scene)]
+        return [
+            shown_file(one, path)
+            for one, path in file_names(names)
+            if one.parent is None
+        ]
     raise NotImplementedError("file query with none of its handled flags")
 
 
@@ -69,6 +89,19 @@ def current_time(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     if args or not flags.get("query"):
         raise NotImplementedError("currentTime without query")
     return get_attr(wiring, ("time1.outTime",), {})
+
+
+def dirty(
+    names: Names, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    """Drop the values set on driven plugs, all of them with `allPlugs`, or
+    those the nodes named take part in."""
+    check_flags("dgdirty", flags, ("allPlugs", "propagation"))
+    if flags.get("allPlugs"):
+        wiring.held.clear()
+    for word in strings(args):
+        for node, _ in names.picked(word.partition(".")[0]):
+            wiring.held.dirtied(node)
 
 
 def current_unit(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> str:
@@ -147,34 +180,88 @@ def render_layer_globals(names: Names, flags: dict[str, Any]) -> Any:
     return None
 
 
+# What `namespaceInfo` is asked for, one at a time
+_NAMESPACE_ASKED = (
+    "listOnlyNamespaces",
+    "listNamespace",
+    "listOnlyDependencyNodes",
+    "currentNamespace",
+    "parent",
+    "baseName",
+    "shortName",
+    "fullName",
+    "isRootNamespace",
+)
+
+
 def namespace_info(
     names: Names, args: tuple[Any, ...], flags: dict[str, Any]
-) -> str | list[str] | None:
+) -> str | bool | list[str] | None:
     check_flags(
         "namespaceInfo",
         flags,
-        ("listOnlyNamespaces", "recurse", "currentNamespace", "absoluteName"),
+        (*_NAMESPACE_ASKED, "recurse", "absoluteName", "dagPath"),
     )
+    asked = [flag for flag in _NAMESPACE_ASKED if flags.get(flag)]
+    if asked == ["listOnlyNamespaces", "shortName"]:
+        asked.pop()
+    if asked == ["currentNamespace"]:
+        # Whatever the namespace given
+        if not names.namespace:
+            return ":"
+        return f":{names.namespace}" if flags.get("absoluteName") else names.namespace
+    known = names.scene._names().spaces()
+    space = names.namespace
     if args:
-        raise NotImplementedError("namespaceInfo of a namespace")
-    listing = flags.get("listOnlyNamespaces") and flags.get("recurse")
-    if not listing:
-        if flags.get("listOnlyNamespaces") or flags.get("recurse"):
-            raise NotImplementedError("namespaceInfo but to list every namespace")
-        return names.namespace or ":"
-    found = sorted(namespaces(names))
-    if names.namespace:
-        # The namespaces under the current one
-        prefix = names.namespace + ":"
-        found = [name for name in found if name.startswith(prefix)]
-        if not found:
-            return None
-    if flags.get("absoluteName"):
-        return [f":{name}" for name in found]
-    return found
-
-
-def namespaces(names: Names) -> set[str]:
-    """Every namespace of the scene, the ones its nodes are in and Maya's own."""
-    # Every scene has these two
-    return {"UI", "shared"} | names.empty_namespaces | names.node_namespaces()
+        space = single("namespaceInfo", args).strip(":")
+        if space and space not in known:
+            if f"{names.namespace}:{space}" in known:
+                raise NotImplementedError("namespaceInfo of a relative namespace")
+            raise RuntimeError(f"No namespace matches name: '{space}'.")
+    absolute = bool(flags.get("absoluteName"))
+    if absolute and any(flags.get(f) for f in ("shortName", "baseName", "fullName")):
+        raise RuntimeError(
+            'Format flags "shortName", "baseName", "fullName", "absoluteName" '
+            "are mutually exclusive"
+        )
+    if not asked:
+        if absolute and not flags.get("recurse") and not flags.get("dagPath"):
+            return f":{space}"
+        raise RuntimeError("A flag is required for this command.")
+    if len(asked) > 1:
+        raise NotImplementedError(f"namespaceInfo with {sorted(flags)}")
+    (kind,) = asked
+    above, _, base = space.rpartition(":")
+    if kind == "isRootNamespace":
+        return not space
+    if kind in ("baseName", "shortName"):
+        return base
+    if kind == "fullName":
+        return space
+    if kind == "parent":
+        if not space:
+            return ""
+        return f":{above}" if absolute or not above else above
+    prefix = f"{space}:" if space else ""
+    # Nodes that share a name come newest first
+    found: list[tuple[list[str], int, str]] = []
+    if kind != "listOnlyDependencyNodes":
+        for name in known:
+            under = name[len(prefix) :]
+            if name.startswith(prefix) and (flags.get("recurse") or ":" not in under):
+                found.append((name.split(":"), 0, name))
+    if kind != "listOnlyNamespaces":
+        for node in names.nodes:
+            name = node.name
+            under = name[len(prefix) :]
+            if name.startswith(prefix) and (flags.get("recurse") or ":" not in under):
+                shown = node.path if node.is_dag and flags.get("dagPath") else name
+                found.append((name.split(":"), -names.order[id(node)], shown))
+    # By each part of the name, `a:b` before `a1`
+    found.sort(key=lambda entry: entry[:2])
+    listed = [shown for _, _, shown in found]
+    if flags.get("shortName"):
+        listed = [name.rpartition(":")[2] for name in listed]
+    if absolute:
+        listed = [name if name.startswith("|") else f":{name}" for name in listed]
+    return listed or None

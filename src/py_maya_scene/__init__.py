@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .binary import GROUP_TAGS
 from .models import Scene
 from .resolvers.schema import add_node_types
-from .storage.ma import MaScene
-from .storage.mb import MbScene
+from .storage import read_storage
 
 try:
     import importlib.metadata as importlib_metadata
@@ -24,9 +22,16 @@ except importlib_metadata.PackageNotFoundError:
 __all__ = ["Scene", "add_node_types", "parse"]
 
 
-def parse(path: str | Path) -> Scene:
-    """Parse a Maya scene file, `.mb` or `.ma` (told apart by content, not extension)."""
+def parse(path: str | Path, load_references: bool = True) -> Scene:
+    """Parse a Maya scene file, `.mb` or `.ma` (told apart by content, not extension).
+
+    The references the scene loads are loaded too, at every depth, as Maya
+    does when it opens the file. One whose file is missing or cannot be read
+    is logged as a warning and stays unloaded. With `load_references` off
+    only the file itself is read, which is enough to list or remap paths.
+    """
     path = Path(path)
     data = path.read_bytes()
-    storage = MbScene(data) if data[:4] in GROUP_TAGS else MaScene(data)
-    return Scene(storage, path)
+    scene = Scene(read_storage(data), path)
+    scene._open(data, load_references)
+    return scene

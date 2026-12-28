@@ -52,6 +52,23 @@ def numbers_and_names(args: tuple[Any, ...]) -> tuple[list[float], list[str]]:
     return numbers, strings(tuple(rest))
 
 
+def one_string(args: tuple[Any, ...]) -> str:
+    """The one name a command takes, with Maya's error for several."""
+    words = strings(args)
+    if len(words) > 1:
+        raise TypeError("Too many objects or values.")
+    (word,) = words
+    return word
+
+
+def single(command: str, args: tuple[Any, ...]) -> str:
+    """The one name a command is given, refused for another number of them."""
+    words = strings(args)
+    if len(words) != 1:
+        raise NotImplementedError(f"{command} of {len(words)} objects")
+    return words[0]
+
+
 def strings(values: tuple[Any, ...]) -> list[str]:
     """Arguments as one list of strings, Maya takes names loose or in lists."""
     found = []

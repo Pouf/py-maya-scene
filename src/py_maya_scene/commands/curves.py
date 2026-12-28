@@ -19,6 +19,7 @@ from ..resolvers.file_attributes import maya_year
 from ..resolvers.type_details import attribute_order
 from ..units import frames_per_second
 from .animx import Key, auto_tangent, evaluate, flat_tangent
+from .connections import key_plug
 from .flags import check_flags, strings
 from .nodes import (
     check_plug,
@@ -248,7 +249,7 @@ def _elements(node: Node, name: str) -> dict[int, Any]:
     leaves = {}
     if kind in NUMBER_KINDS and len(multi._path) == 1:
         leaves = multi._number_leaves()
-    internal = node.scene._storage.internal_units
+    internal = node._record.internal_units
     found = {}
     for index in multi._element_indices():
         element = node.attr(f"{name}[{index}]")
@@ -493,8 +494,15 @@ def _driving(
     for _, source, destination in wiring.entries(node):
         if destination.node is not node:
             continue
-        blended = is_a(source.node, "animBlendNodeBase")
-        if not blended and not is_a(source.node, "animCurve"):
+        curve = source.node
+        if curve.type == "pairBlend":
+            # The keys of a blended plug are on what goes into the blend
+            behind = wiring.into(key_plug(wiring, node.attr(destination.attribute)))
+            if behind is None:
+                continue
+            curve = behind[1].node
+        blended = is_a(curve, "animBlendNodeBase")
+        if not blended and not is_a(curve, "animCurve"):
             continue
         if wanted is not None:
             if long_name(node, destination.attribute) not in wanted:
@@ -511,7 +519,7 @@ def _driving(
             raise NotImplementedError(f"keys of {word}, in animation layers")
         if unlocked and plug.locked:
             continue
-        driving.append((destination.attribute, source.node))
+        driving.append((destination.attribute, curve))
     return driving
 
 
@@ -580,6 +588,15 @@ _KEYFRAME_FLAGS = (
 )
 
 
+_KEYFRAME_ANSWERS = (
+    "timeChange",
+    "floatChange",
+    "valueChange",
+    "indexValue",
+    "breakdown",
+)
+
+
 def keyframe_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """`keyframe -query` of curves, in the scene's units. No key is ever
     selected, Maya keeps that selection in its session."""
@@ -592,26 +609,31 @@ def keyframe_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
     if flags.get("name"):
         return [curve.name for curve in curves] or None
     found: list[Any] = []
+    # Maya gives the times when it is asked for nothing
+    asked = [flag for flag in _KEYFRAME_ANSWERS if flags.get(flag)]
     for curve in curves:
         if flags.get("eval"):
             span = _range(flags, "time") if curve.timed else _range(flags, "float")
             if span is None and flags.get("time" if not curve.timed else "float"):
                 # A time asks nothing of a curve of no time, and the reverse
                 continue
+            if span is None and curve.timed:
+                span = stored_time(wiring.names), stored_time(wiring.names)
             if span is None:
-                raise NotImplementedError("keyframe -eval at the current time")
+                raise NotImplementedError("keyframe -eval of a driven key curve")
             if span[0] != span[1]:
                 raise NotImplementedError("keyframe -eval of a range")
             given = span[0] / curve.fps if curve.timed else span[0]
             found.append(curve.value(given) / curve.size)
             continue
+        inputs = flags.get("timeChange" if curve.timed else "floatChange")
+        if curve.timed and not asked:
+            inputs = True
         for index in _picked(curve, flags):
-            if flags.get("timeChange") and flags.get("valueChange") and curve.timed:
-                # Maya gives the time and the value of each key in turn
+            if inputs and flags.get("valueChange"):
+                # Maya gives the input and the value of each key in turn
                 found += [curve.inputs[index], curve.values[index] / curve.size]
-            elif flags.get("timeChange") and curve.timed:
-                found.append(curve.inputs[index])
-            elif flags.get("floatChange") and not curve.timed:
+            elif inputs:
                 found.append(curve.inputs[index])
             elif flags.get("valueChange"):
                 found.append(curve.values[index] / curve.size)
@@ -656,11 +678,14 @@ def key_tangent_query(
         for flag in flags
         if flag not in ("query", "time", "float", "index", "absolute", "attribute")
     ]
-    both = sorted(asked) == ["inTangentType", "outTangentType"]
-    if len(asked) != 1 and not both:
-        raise NotImplementedError(f"keyTangent query of {sorted(flags)}")
-    # Maya gives the in and the out tangent type of each key in turn
-    asked = ["inTangentType", "outTangentType"] if both else asked
+    if len(asked) != 1:
+        # Maya gives these of each key in turn, in this order
+        for several in (["inTangentType", "outTangentType"], ["ix", "ox", "iy", "oy"]):
+            if sorted(asked) == sorted(several):
+                asked = several
+                break
+        else:
+            raise NotImplementedError(f"keyTangent query of {sorted(flags)}")
     found: list[Any] = []
     for curve in curves_named(wiring, args, flags):
         if asked == ["weightedTangents"]:

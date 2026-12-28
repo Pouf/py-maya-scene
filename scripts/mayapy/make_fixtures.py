@@ -1179,6 +1179,35 @@ cmds.setAttr("in:refCube.translateX", 4)
 cmds.connectAttr(ctl + ".size", "in:refCube.scaleY")
 save("prop")
 
+# stage: references of both formats of prop with an edit of each kind made
+# from here, values, connections both ways, a constraint, parents and members
+cmds.file(new=True, force=True)
+cmds.file("$PY_MAYA_SAMPLES/prop.ma", reference=True, namespace="a")
+cmds.file("$PY_MAYA_SAMPLES/prop.mb", reference=True, namespace="b")
+lamp = cmds.spaceLocator(name="lamp")[0]
+cmds.setAttr(lamp + ".rotate", 10, 20, 30)
+shelf = cmds.createNode("transform", name="shelf")
+cmds.setAttr(shelf + ".translateX", 5)
+floor = cmds.createNode("transform", name="floor")
+extra = cmds.createNode("transform", name="extra")
+cmds.setAttr("a:ctl.translate", 3, 1, 0)
+cmds.setAttr("a:ctl.size", 2)
+cmds.setAttr("a:ctl.label", "high", type="string")
+cmds.setAttr("a:in:refCube.translateY", 5)
+cmds.setAttr("b:ctl.scaleX", lock=True)
+cmds.addAttr("a:tip", longName="note", attributeType="double", defaultValue=7)
+cmds.connectAttr("a:ctl.translate", lamp + ".translate")
+cmds.connectAttr(lamp + ".rotate", "a:tip.rotate")
+cmds.connectAttr("a:ctl.size", "b:ctl.size")
+cmds.disconnectAttr("b:ctl.size", "b:tip.scaleX")
+cmds.pointConstraint("b:ctl", floor, name="floorPoint")
+cmds.setKeyframe("b:tip.translateY", time=1, value=0)
+cmds.setKeyframe("b:tip.translateY", time=10, value=3)
+cmds.parent(extra, "a:tip", relative=True)
+cmds.parent("b:root", shelf)
+cmds.sets("a:crate", floor, name="mine")
+save("stage")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):

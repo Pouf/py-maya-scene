@@ -9,13 +9,16 @@ from ..dag_paths import below
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import added_attribute_specs, attribute_specs
 from .attribute import Attribute, attribute_path, full_path
+from .loaded import Changes
+from .reference_values import check_edit, edit_name
 from .rename import rename_node
 
 if TYPE_CHECKING:
     from ..attribute_paths import Component
     from ..binary.scene_chunks import AddedAttribute, Attr
     from ..resolvers.attribute_specs import AttributeSpec
-    from ..storage.base import AttributeRecord, NodeRecord
+    from ..storage.base import AttributeRecord, NodeRecord, RecordFlags
+    from .loaded import Loaded
     from .scene import Scene
 
 
@@ -23,8 +26,12 @@ class Node:
     """A node the file creates, or a default node whose attributes it edits."""
 
     def __init__(self, _record: NodeRecord, scene: Scene) -> None:
-        self._record = _record
         self.scene = scene
+        self._read(_record)
+
+    def _read(self, record: NodeRecord) -> None:
+        """Take a record, with nothing read of it yet."""
+        self._record = record
         self._spec_cache: dict[str, AttributeSpec] | None = None
         # The attributes the file adds to the node, by short name, and their
         # short names by long name, read with the specs
@@ -34,7 +41,63 @@ class Node:
         self._paths_cache = {}
         # The sparse lists of records by record, None for a record of none
         self._sparse_cache: dict[int, list[list[tuple[int, float]]] | None] = {}
+        self._plug_paths: dict[str, list[Component]] = {}
         self._paths_read = False
+        # The loaded reference that brings the node, None for one of the file
+        self._reference: Loaded | None = None
+        self._changes: Changes | None = None
+
+    def _changed(self) -> Changes | None:
+        """What the file keeps as edits of a referenced node, None for a
+        node of its own."""
+        if self._reference is None:
+            return None
+        if self._changes is None:
+            self._changes = Changes()
+        # The value a plug has already makes an edit too
+        self.scene._edits += 1
+        self.scene._unloaded = None
+        return self._changes
+
+    def _touch(self, attribute: Attribute, over: bool = False) -> None:
+        """Count the value of a plug as set by the file, `over` the curve or
+        the constraint that drives it."""
+        changes = self._changed()
+        if changes is None:
+            return
+        check_edit(attribute)
+        name = path_name(attribute._path)
+        changes.values[name] = changes.values.pop(name, False) or over
+        changes.unread.discard(edit_name(attribute))
+
+    def _own(self) -> None:
+        """Refuse a change of a referenced node no edit is known to hold."""
+        if self._reference is not None:
+            raise NotImplementedError(f"changing {self.name} of a referenced file")
+
+    @property
+    def is_referenced(self) -> bool:
+        """True for a node of a reference whose file is loaded."""
+        return self._reference is not None
+
+    def _note_flags(
+        self, attribute: Attribute, old: RecordFlags, new: RecordFlags
+    ) -> None:
+        """Count a plug of a referenced node as locked or unlocked. Its
+        other flags stay as its file has them."""
+        changes = self._changed()
+        assert changes is not None  # a referenced node has them
+        if (old.keyable, old.channel_box) != (new.keyable, new.channel_box):
+            added = [self._added_names.get(long) for long in changes.added]
+            if attribute._path[0][0] not in added:
+                raise ValueError(
+                    f"The attribute '{self.name}.{edit_name(attribute)}' is from a"
+                    " referenced file, thus the keyable state cannot be changed."
+                )
+        if old.locked != new.locked:
+            name = path_name(attribute._path)
+            changes.locks.pop(name, None)
+            changes.locks[name] = bool(new.locked)
 
     @property
     def is_default(self) -> bool:
@@ -195,7 +258,8 @@ class Node:
                 stack += pending
                 continue
             stack.pop()
-            paths = []
+            # An instance may be under the world too
+            paths = [node.path] if node.parent_name is None else []
             for parent_name, parent in parents:
                 if parent is None:
                     absolute = parent_name.startswith("|")
@@ -205,7 +269,7 @@ class Node:
                 else:
                     for parent_path in cache[id(parent)]:
                         paths.append(below(parent_path, parent._is_shape) + node.name)
-            cache[id(node)] = paths or [node.path]
+            cache[id(node)] = paths
         return cache[id(self)]
 
     def _parents(self) -> list[tuple[str, Node | None]]:
@@ -247,6 +311,30 @@ class Node:
             self._paths_read = True
         return self._paths_cache.get(attribute, [])
 
+    def _plug_path(self, name: str) -> list[Component]:
+        """The full path of a plug as a connection names it, parsed once."""
+        path = self._plug_paths.get(name)
+        if path is None:
+            path = full_path(parse_path(name), self._specs())
+            self._plug_paths[name] = path
+        return path
+
+    def _swap_records(
+        self,
+        gone: list[AttributeRecord],
+        added: AttributeRecord,
+        path: list[Component],
+    ) -> None:
+        """Keep the records read in step with one added after the others in
+        place of those `gone`, all of one attribute."""
+        if not self._paths_read:
+            return
+        ids = {id(record) for record in gone}
+        held = self._paths_cache.get(path[0][0], [])
+        kept = [one for one in held if id(one[0]) not in ids]
+        self._paths_cache[path[0][0]] = [*kept, (added, path)]
+        self._sparse_cache = {}
+
     def _forget_records(self) -> None:
         """Read the records again after one was added."""
         self._paths_cache = {}
@@ -256,6 +344,7 @@ class Node:
     def _forget_attributes(self) -> None:
         """Read the attributes again after one was added or removed."""
         self._spec_cache = None
+        self._plug_paths = {}
         self._forget_records()
 
     def _specs(self) -> dict[str, AttributeSpec]:

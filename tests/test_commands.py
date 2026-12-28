@@ -27,6 +27,8 @@ PLUGIN_NODES = re.compile(r"defaultArnold(RenderOptions|Filter|Driver|DisplayDri
 # The element a `-nextAvailable` connection takes on this list depends on
 # what the Maya session did before, so any element is taken for the same
 SESSION_PLUG = re.compile(r"defaultShaderList1\.shaders\[[0-9]+\]")
+# The flags of `referenceQuery` that list the edits of a reference
+LISTED_EDITS = ("editStrings", "editNodes", "editAttrs")
 # Maya lists the connections of a plug, and so the members of a set, in an
 # order files do not give
 UNORDERED = (
@@ -66,7 +68,7 @@ def test_every_scene_has_answers() -> None:
     scenes = []
     for version in ("maya2022", "maya2025"):
         scenes += sorted(p.with_suffix("") for p in (SAMPLES / version).glob("*.mb"))
-    assert len(scenes) == 60
+    assert len(scenes) == 62
     answered = [
         p.with_name(p.name.replace(".commands.json", "")) for p in COMMAND_FILES
     ]
@@ -143,6 +145,8 @@ def _of_set(scene: py_maya_scene.Scene, call: dict[str, Any]) -> bool:
 # Numbers Maya computes from several others, which may differ from ours in
 # their last bits: matrices, places in the world and what moving a node sets
 COMPUTED = re.compile(r"atrix\b|atrix\[")
+# Nodes of Maya's session that patterns find too and no file holds
+HIDDEN = re.compile(r"\w+Filter\d*|selectionListOperator\d+|internal_\w+Shader")
 # The plugs a constraint drives, computed too in a scene that has some
 DRIVEN = re.compile(r"\.(translate|rotate|scale)[XYZ]?\"")
 MOVING = (
@@ -165,6 +169,8 @@ def _moving(call: dict[str, Any]) -> bool:
     """Whether a call places nodes or keys from computed numbers, which
     Maya rounds otherwise."""
     flags = call["flags"]
+    if call["command"] == "setKeyframe" and flags.get("value") is None:
+        return True
     return call["command"] in MOVING or bool(
         flags.get("insert")
         or flags.get("orientJoint")
@@ -197,7 +203,7 @@ def _close(want: Any, got: Any, tolerance: float = 1e-9) -> bool:
         )
     if isinstance(want, float) and isinstance(got, (float, int)):
         return math.isclose(want, got, rel_tol=tolerance, abs_tol=tolerance * 10)
-    return json.dumps(want) == json.dumps(got)
+    return json.dumps(want, sort_keys=True) == json.dumps(got, sort_keys=True)
 
 
 def _tolerance(call: dict[str, Any]) -> float:
@@ -243,10 +249,16 @@ def _agrees(
         return kind == "error" and got == call["error"][0]
     if kind != "result":
         return False
-    want = json.loads(SESSION_PLUG.sub("*", json.dumps(call["result"])))
-    # A path the file stores with the variable Maya saved it with
+    # Paths are stored with the variable Maya saved them with, or shown whole
+    text = json.dumps(call["result"]).replace("$PY_MAYA_SAMPLES", folder)
+    want = json.loads(SESSION_PLUG.sub("*", text))
     got = json.dumps(got).replace("$PY_MAYA_SAMPLES", folder)
     got = json.loads(SESSION_PLUG.sub("*", got))
+    if call["command"] == "ls" and call["flags"].get("selection") and want:
+        want = [name for name in want if not HIDDEN.fullmatch(str(name))]
+    if call["command"] == "referenceQuery":
+        # Maya goes by the first connection each plug had in the session
+        unordered = any(call["flags"].get(flag) for flag in LISTED_EDITS)
     if (
         (unordered or call["command"] in UNORDERED)
         and isinstance(want, list)
@@ -258,14 +270,15 @@ def _agrees(
         return _close(want, got, max(close, _tolerance(call)))
     # As text, so that a whole number does not pass for a decimal one. The
     # sign of a zero Maya computes follows its order of operations
-    return ZERO.sub("0.0", json.dumps(got)) == ZERO.sub("0.0", json.dumps(want))
+    texts = [json.dumps(answer, sort_keys=True) for answer in (got, want)]
+    return ZERO.sub("0.0", texts[0]) == ZERO.sub("0.0", texts[1])
 
 
 @lru_cache(maxsize=None)
 def _replay(path: Path, extension: str) -> tuple[Counter[str], list[str]]:
     """Replay Maya's calls on the scene: how many agree, are left out or are
     not handled yet, and the calls answered otherwise."""
-    scene = py_maya_scene.parse(_scene_file(path, extension))
+    scene = py_maya_scene.parse(_scene_file(path, extension), load_references=False)
     folder = path.parent.resolve().as_posix()
     counts: Counter[str] = Counter()
     different = []
@@ -524,8 +537,6 @@ REFUSED = {
         "delete what drives a plug, a node with inputs",
         "delete what drives a plug, a keyed node",
         "key a plug driven through its compound",
-        "set a driven key on a whole node",
-        "key a whole node with a connected plug",
         "cut a weighted curve by option",
         "cut and close the gap",
     ],
@@ -546,7 +557,6 @@ REFUSED = {
         "instance then parent relative",
         "list an ordered selection with components",
         "parent a transform under a second one",
-        "parent a transform under a second one without the flag for shapes",
         "parent a shape twice under a transform",
         "remove an instance of a shape",
         "remove the first instance of a shape",
@@ -561,9 +571,12 @@ REFUSED = {
         "freeze a rotation driven whole",
         "rotate vertices before and after their node",
         "instance a joint with no child",
+        "add a parent to nodes of the world and of a group",
     ],
-    "instances": [],
-    "refedits": ["remove a connection edit", "remove the lock edits of a node"],
+    "instances": ["select components of a second instance"],
+    "refedits": ["remove a connection edit"],
+    "refs_nested": [],
+    "stage": ["move nodes between references and the scene"],
     "underworld": ["walk from a curve on a surface"],
     "names": [
         "connect a name of two",
@@ -572,7 +585,6 @@ REFUSED = {
         "parent a dg node",
         "parent under a dg node",
         "parent an instance",
-        "move a driven node",
         "turn relative names on",
         "turn relative names on in a namespace",
         "name the colour spaces",
@@ -582,26 +594,21 @@ REFUSED = {
         "change a sound",
         "evaluate in parallel",
         "evaluate in a mode Maya lacks",
+        "leave a constraint no weight nor rest position",
     ],
     "queries": [
-        "keyed",
         "connect in a loop",
         "connect a compound to a number",
         "connect a message to a number",
         "connect to an output",
         "connect an output",
-        "select a pattern",
-        "remove a component",
-        "add a component",
-        "force faces",
         "expression on a missing object",
         "add a proxy of a compound",
         "deform a mesh with components in sets",
+        "force faces and then their object into a shading group",
     ],
     "transforms": [],
     "units": [
-        "animated",
-        "animated time",
         "lock a default node",
         "matrix of a computed plug",
     ],
@@ -661,7 +668,9 @@ def _differing(
             members = members or any(
                 _is_set(scene, name) for name in call["args"] if isinstance(name, str)
             )
-    constrained = _constrained(scene)
+    constrained = _constrained(scene) or any(
+        call["command"].endswith("Constraint") for call in made
+    )
     for call in calls:
         kind, got = _answer(scene, call)
         if kind == "todo":
@@ -699,6 +708,32 @@ def _statements(text: str, nodes: list[str]) -> dict[str, list[str]]:
 SELECTING = ("listRelatives", "listConnections", "listAttr", "lockNode", "filterExpand")
 
 
+# Cases whose answers Maya does not save, the values set on plugs a connection
+# drives, which last until Maya computes them, the input a driven key loses,
+# the numbers of the elements of a set, which it gives again, that a plug of an
+# unloaded reference drives another one, the place of a node among those of
+# references, and the copy numbers of a file referenced twice.
+UNSAVED = {
+    "animated",
+    "animated time",
+    "move a driven node",
+    "keyed",
+    "hold a value over keys",
+    "hold what move and xform give over keys",
+    "hold a value over a constraint",
+    "connect to the next element",
+    "delete attributes that drive",
+    "unload a reference",
+    "set a referenced plug over its curve",
+    "name nodes like the namespaces of references",
+    "reference a file twice and remove the first",
+}
+
+
+# Commands after which Maya lists nodes in another order than a file does
+RELISTING = ("delete", "parent", "group", "reorder", "file")
+
+
 def _of_session(call: dict[str, Any]) -> bool:
     """Whether a query reads the selection, the undo queue, the locked
     names, the tangents of new keys, what is hilited, the preferences of
@@ -709,6 +744,14 @@ def _of_session(call: dict[str, Any]) -> bool:
     ):
         return True
     if call["command"] == "undoInfo":
+        return True
+    if call["command"] == "polyEvaluate" and not call["args"]:
+        return True
+    if call["command"] == "polyEvaluate" and "Component" in str(call["flags"]):
+        # The components selected
+        return "boundingBoxComponent2d" not in call["flags"]
+    if call["command"] == "referenceQuery" and call["flags"].get("namespace"):
+        # That of an unloaded reference stays until the scene is closed
         return True
     if call["command"] == "keyTangent" and call["flags"].get("global"):
         return True
@@ -725,6 +768,49 @@ def _of_session(call: dict[str, Any]) -> bool:
     return call["command"] in SELECTING and not call["args"]
 
 
+def _load_again(scene: py_maya_scene.Scene, again: py_maya_scene.Scene) -> None:
+    """Load in a scene read again the references `scene` has loaded."""
+    # A file lists each reference before those under it
+    for reference in scene._own_storage().references():
+        node = reference.node
+        if not scene.cmds.objExists(node):
+            # Under a reference that is not loaded
+            continue
+        if scene.cmds.referenceQuery(node, isLoaded=True):
+            again.cmds.file(loadReference=node, loadReferenceDepth="topOnly")
+
+
+# What Maya makes when it opens a file that lacks it
+MADE = {f"|{name}" for name in ("persp", "top", "front", "side")}
+MADE |= {f"{name}|{name[1:]}Shape" for name in MADE}
+MADE |= {
+    "defaultLayer",
+    "defaultRenderLayer",
+    "layerManager",
+    "lightLinker1",
+    "poseInterpolatorManager",
+    "renderLayerManager",
+    "shapeEditorManager",
+}
+
+
+def _of_part(
+    part: py_maya_scene.Scene, queries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """What Maya was asked of a file it exported, without the nodes it made
+    once it opened that file."""
+    kept = []
+    for call in queries:
+        if call["command"] == "ls":
+            names = []
+            for name in call["result"]:
+                if name not in MADE or part.cmds.objExists(name):
+                    names.append(name)
+            call = dict(call, result=names)
+        kept.append(call)
+    return kept
+
+
 def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
     """Replay Maya's edit cases on the scene. Each runs the edits, then asks
     what Maya was asked of the edited scene, of the file it saves and of the
@@ -739,6 +825,7 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
     os.environ["PY_MAYA_SAMPLES"] = folder
     try:
         with tempfile.TemporaryDirectory() as temp:
+            os.environ["PY_MAYA_EXPORTS"] = temp
             skipped: list[str] = []
             if path.parent.name == "maya2022":
                 skipped = SESSION_2022.get(path.name.replace(".edits.json", ""), [])
@@ -746,20 +833,34 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
                 if case["name"] in skipped:
                     continue
                 case = case["formats"][extension] if "formats" in case else case
-                scene = py_maya_scene.parse(source)
+                scene = py_maya_scene.parse(source, load_references=False)
                 calls = case["edits"] + case["queries"]
                 found = _differing(scene, calls, folder, case["name"])
+                exported = case.get("exported")
+                if found is not None and exported is not None:
+                    part = py_maya_scene.parse(
+                        os.path.expandvars(exported["file"]), load_references=False
+                    )
+                    stage = f"{case['name']}, the file exported"
+                    queries = _of_part(part, exported["queries"])
+                    other = _differing(
+                        part, queries, folder, stage, True, case["edits"]
+                    )
+                    found += [f"{stage} is refused"] if other is None else other
                 moved = False
                 for call in case["edits"]:
-                    moved = moved or call["command"] in ("delete", "parent", "reorder")
+                    moved = moved or call["command"] in RELISTING
                 for target in targets:
                     if found is None:
                         break
                     saved = Path(temp) / f"{number}.{target}"
                     scene.save_as(saved)
-                    again = py_maya_scene.parse(saved)
+                    again = py_maya_scene.parse(saved, load_references=False)
+                    _load_again(scene, again)
                     stage = f"{case['name']}, saved as {target}"
                     queries = [q for q in case["queries"] if not _of_session(q)]
+                    if case["name"] in UNSAVED:
+                        queries = []
                     found += (
                         _differing(again, queries, folder, stage, moved, case["edits"])
                         or []
@@ -776,6 +877,7 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
                 else:
                     different += found
     finally:
+        os.environ.pop("PY_MAYA_EXPORTS", None)
         if before is None:
             del os.environ["PY_MAYA_SAMPLES"]
         else:
@@ -791,6 +893,39 @@ def test_edits_answer_like_maya(path: Path, extension: str) -> None:
     refused, different = _replay_edits(path, extension)
     assert different == []
     assert refused == REFUSED[path.name.replace(".edits.json", "")]
+
+
+@pytest.mark.parametrize("extension", FORMATS)
+@pytest.mark.parametrize("name", ["refedits", "stage"])
+@pytest.mark.parametrize("version", ["maya2022", "maya2025"])
+def test_loading_references_is_no_edit(
+    version: str,
+    name: str,
+    extension: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """References loaded one by one, as the file says, change no byte of it
+    until something is edited. Setting the value a plug has makes an edit too."""
+    monkeypatch.setenv("PY_MAYA_SAMPLES", (SAMPLES / version).as_posix())
+    path = SAMPLES / version / f"{name}.{extension}"
+    scene = py_maya_scene.parse(path, load_references=False)
+    cmds = scene.cmds
+    for reference in scene.references:
+        cmds.file(loadReference=reference.node, loadReferenceDepth="all")
+    joined = [n for n in scene.nodes if n.is_referenced and n.is_transform]
+    assert joined
+    cmds.listAttr(joined[0].path)
+    scene.save_as(tmp_path / path.name)
+    assert (tmp_path / path.name).read_bytes() == path.read_bytes()
+
+    cmds.setAttr(f"{joined[0].path}.rotateOrder", 0)
+    edited = tmp_path / f"edited.{extension}"
+    scene.save_as(edited)
+    names = set()
+    for _, edits in py_maya_scene.parse(edited).reference_edits():
+        names.update(edit.strings[1] for _, edit in edits.all_edits())
+    assert "rotateOrder" in names
 
 
 def test_file_info_keeps_its_escapes(tmp_path: Path) -> None:
@@ -928,9 +1063,11 @@ def test_refused_delete_leaves_conversions_alone() -> None:
     cmds.createNode("transform", name="grown")
     cmds.connectAttr("spin.rx", "grown.sx")
     (conversion,) = cmds.ls(type="unitConversion")
+    cmds.createNode("transform", name="held", parent="spin")
+    cmds.instance("spin", name="twin")
     with pytest.raises(NotImplementedError):
-        # A reference edit names `localLoc`
-        cmds.delete(conversion, "localLoc")
+        # An instanced node
+        cmds.delete(conversion, "spin|held")
     assert cmds.ls(type="unitConversion") == [conversion]
     assert cmds.listConnections("grown.sx", source=True) == [conversion]
 

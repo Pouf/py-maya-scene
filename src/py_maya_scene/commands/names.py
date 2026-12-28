@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING, Any, Tuple
 
 from ..dag_paths import last_name, names_path, path_parts
+from ..models.name_index import spaces_of
 from ..resolvers.file_attributes import maya_year
 
 if TYPE_CHECKING:
@@ -23,12 +24,6 @@ def parses(name: str) -> bool:
     return _NAME.fullmatch(name) is not None
 
 
-def spaces_of(name: str) -> list[str]:
-    """The namespaces a name is in, the outermost first."""
-    parts = name.split(":")[:-1]
-    return [":".join(parts[:count]) for count in range(1, len(parts) + 1)]
-
-
 class Names:
     """Every node Maya has for a scene, by the names its commands use. It
     reads the scene's own index of names, which edits keep in step."""
@@ -40,17 +35,33 @@ class Names:
         self.order = scene._order
         self._partial: dict[str, dict[str, str]] = {}
         self._uuids: dict[str, Node] | None = None
-        self._namespaces: set[str] | None = None
         self._naming = scene._naming
-        # The session's current namespace, "" for the root, and the ones made
-        # or emptied since, which the file does not hold
+        # The session's current namespace, "" for the root, which the file
+        # does not hold
         self.namespace = ""
-        self.empty_namespaces: set[str] = set()
+        # The copy number of each reference by the id of its node, with the
+        # node and the path it was given for
+        self.copies: dict[int, tuple[Node, str, int]] = {}
 
     def keep(self, name: str) -> None:
         """Note the namespaces of a name, which stay for the session once
         no node is in them."""
-        self.empty_namespaces.update(spaces_of(name))
+        for space in spaces_of(name):
+            self.scene._names().keep(space)
+
+    def settle(self, name: str) -> str:
+        """The name a new node takes, in the namespaces Maya makes for it. One
+        that has the name of a node takes the next number."""
+        index = self.scene._names()
+        made = ""
+        *spaces, last = name.split(":")
+        for part in spaces:
+            space = f"{made}:{part}" if made else part
+            if not index.is_space(space) and index.used(space):
+                space = index.numbered(space)
+            index.keep(space)
+            made = space
+        return f"{made}:{last}" if made else last
 
     def _named(self, last: str) -> list[Named]:
         """The nodes whose name is `last`, each with each of its paths."""
@@ -86,18 +97,7 @@ class Names:
         if self._naming != self.scene._naming:
             self._partial.clear()
             self._uuids = None
-            self._namespaces = None
             self._naming = self.scene._naming
-
-    def node_namespaces(self) -> set[str]:
-        """The namespaces the nodes are in, with those above them."""
-        self._fresh()
-        if self._namespaces is None:
-            found: set[str] = set()
-            for node in self.nodes:
-                found.update(spaces_of(node.name))
-            self._namespaces = found
-        return self._namespaces
 
     def with_uuid(self, uuid: str) -> Node | None:
         """The node that has the UUID, None when none has."""
@@ -233,15 +233,23 @@ class Names:
         return found[0]
 
 
-_DIGITS = re.compile(r"(\d+)")
+_RUNS = re.compile(r"0|[1-9][0-9]*|[^0-9]+")
 
 
-def _natural(name: str) -> list[Any]:
+def _natural(name: str) -> list[list[tuple[int, int, str]]]:
     """A name as Maya orders it, its digits read as numbers, `above2`
-    before `above10`."""
-    key: list[Any] = []
-    for place, part in enumerate(_DIGITS.split(name)):
-        key.append(int(part) if place % 2 else part)
+    before `above10`. Zeros before a number come first, `above010` before
+    `above1`. The names of namespaces count one by one, `a:b` before
+    `a1:b`."""
+    key = []
+    for space in name.split(":"):
+        parts = []
+        for part in _RUNS.findall(space):
+            if part[0] in "0123456789":
+                parts.append((0, int(part), ""))
+            else:
+                parts.append((1, 0, part))
+        key.append(parts)
     return key
 
 

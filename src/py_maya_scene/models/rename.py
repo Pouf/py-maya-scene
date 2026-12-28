@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from typing import Callable
 
     from ..storage.base import ConnectionRecord, RelationshipRecord
+    from .name_index import NameIndex
     from .node import Node
     from .scene import Scene
 
@@ -33,23 +34,6 @@ _MEL_PLUG_NODE = re.compile(
 # Attributes holding MEL: expression text, script node before and after scripts
 _MEL_ATTRIBUTES = {"expression": ("ixp",), "script": ("b", "a")}
 _DIGITS = "0123456789"
-
-# Per reference edit kind, the strings that name a node and those that name a
-# plug (kind 5 by side); the others are attribute names, flags or arguments
-_EDIT_NODES: dict[int, tuple[int, ...]] = {
-    0: (0, 1),
-    1: (0,),
-    2: (0,),
-    4: (0,),
-    8: (0,),
-    9: (0,),
-}
-_EDIT_PLUGS: dict[int, tuple[int, ...]] = {3: (0, 1)}
-_CONNECTION_PLUGS: dict[int, tuple[int, ...]] = {
-    0: (1, 2, 3, 4, 5),
-    3: (1, 2, 3),
-    4: (1, 2, 3),
-}
 
 StringValue = Union[str, List[str], ReferenceEdits]
 
@@ -75,22 +59,14 @@ def _shape_name(old: str, new: str, shape: str) -> str | None:
     return new_base + shape[len(base) :].rstrip(_DIGITS) + new[len(new_base) :]
 
 
-def taken_elsewhere(names: dict[str, list[Node]], name: str) -> bool:
-    """Whether a node outside the DAG or one of Maya's default nodes has a
-    name, which no DAG node can then take."""
-    if name in DEFAULT_NODES and name not in names:
+def taken_elsewhere(names: NameIndex, name: str) -> bool:
+    """Whether a node outside the DAG, one of Maya's default nodes or a
+    namespace has a name, which no DAG node can then take."""
+    if name not in names:
+        return names.used(name)
+    if names.is_space(name):
         return True
     return any(not other.is_dag for other in names.get(name, ()))
-
-
-def numbered(name: str, taken: Callable[[str], bool]) -> str:
-    """`name`, or with the next number at its end for which `taken` is false."""
-    stem = name.rstrip(_DIGITS)
-    number = int(name[len(stem) :] or 0)
-    while taken(name):
-        number += 1
-        name = f"{stem}{number}"
-    return name
 
 
 def shape_names(
@@ -98,20 +74,16 @@ def shape_names(
     new: str,
     children: Sequence[str],
     shapes: Collection[str],
-    refused: Callable[[str], bool],
+    names: NameIndex,
 ) -> dict[str, str]:
     """The names the shapes under a transform take when it is renamed or
     copied from `old` to `new`, by the names they have. `children` are
     the names under the transform in order, `shapes` those of its shapes.
     Maya renames them in turn, a name a child has then takes the next
-    free number (`ctlShape5` and `ctlShape9` under `ctl` renamed `arm`
-    become `armShape` and `armShape1`). `refused` tells the names another
-    node keeps them from."""
+    number (`ctlShape5` and `ctlShape9` under `ctl` renamed `arm` become
+    `armShape` and `armShape1`), and so does one a node outside the DAG
+    has. `names` are those of the scene."""
     taken = set(children)
-
-    def held(name: str) -> bool:
-        return name in taken or refused(name)
-
     found = {}
     for name in children:
         if name not in shapes:
@@ -120,7 +92,8 @@ def shape_names(
         if wanted is None or wanted == name:
             continue
         taken.discard(name)
-        wanted = numbered(wanted, held)
+        if wanted in taken or taken_elsewhere(names, wanted):
+            wanted = names.numbered(wanted, besides=taken)
         taken.add(wanted)
         found[name] = wanted
     return found
@@ -146,9 +119,8 @@ def rename_node(
         # transform, instanced ones included
         children = scene._child_nodes(node)
         of_shapes = {c.name for c in children if c.is_dag and not c.is_transform}
-        refused = partial(taken_elsewhere, scene._names())
         listed = [c.name for c in children]
-        named = shape_names(old_name, new_name, listed, of_shapes, refused)
+        named = shape_names(old_name, new_name, listed, of_shapes, scene._names())
         for child in children:
             if child.name in named and child.name in of_shapes:
                 plan.append((child, named[child.name]))
@@ -160,6 +132,16 @@ def rename_node(
     for target, name in plan:
         if name != target.name:
             _rename_one(scene, target, name, in_strings)
+
+
+def _under_loaded(node: Node | None) -> bool:
+    """Whether a node, or one above it, belongs to a loaded reference or
+    stands for one that is not loaded."""
+    while node is not None:
+        if node.is_referenced or node.type == "fosterParent":
+            return True
+        node = node.parent
+    return False
 
 
 def move_node(scene: Scene, node: Node, parent: Node | None) -> None:
@@ -281,7 +263,12 @@ def _rename_one(
             new_child, new_parent = edit_node(child), rewrite_node(parent)
             if (new_child, new_parent) != (child, parent):
                 writes.append(partial(instance.set_names, new_child, new_parent))
-    for attribute, edits in scene._edits_mentioning(needles):
+    held = []
+    if not moved or not (_under_loaded(under) or _under_loaded(node.parent)):
+        # The path of what a referenced node holds changes when that reference
+        # is unloaded, and Maya finds the node by its name
+        held = scene._edits_mentioning(needles)
+    for attribute, edits in held:
         changed = _rewrite_edits(edits, edit_node, edit_plug)
         if in_strings:
             changed |= _rewrite_edit_strings(edits, rewrite_keeping_form)
@@ -321,6 +308,54 @@ def _rename_one(
     for link in links:
         scene._index_link(link)
     scene._renamed(node, old_name, stale)
+
+
+def spell_out(scene: Scene, names: Collection[str]) -> None:
+    """Name the DAG nodes of these names by their full path wherever the
+    file names them by less."""
+
+    def rewrite_node(text: str) -> str:
+        body = text.lstrip(":")
+        if last_name(body) not in names:
+            return text
+        target = scene._find(body)
+        if target is None or not target.is_dag:
+            return text
+        path = target.path
+        if "|" in body:
+            path = next(p for p in target.paths if ends_with(p, body))
+        return text[: len(text) - len(body)] + path
+
+    def rewrite_plug(text: str) -> str:
+        node_part, dot, attribute = text.partition(".")
+        return rewrite_node(node_part) + dot + attribute if text else text
+
+    writes: list[Callable[[], object]] = []
+    for node in scene._nodes:
+        parent_name = node.parent_name
+        if parent_name is not None and last_name(parent_name) in names:
+            writes.append(
+                partial(node._record.set_parent_name, rewrite_node(parent_name))
+            )
+    links = scene._links_naming(names)
+    for connection in links:
+        writes += _rewrite_connection(connection, rewrite_plug)
+    for relationship in scene._storage.relationships():
+        writes += _rewrite_relationship(relationship, rewrite_node, rewrite_plug)
+    for instance in scene._storage.instances():
+        writes.append(
+            partial(
+                instance.set_names,
+                rewrite_node(instance.child),
+                rewrite_node(instance.parent),
+            )
+        )
+    for link in links:
+        scene._unindex_link(link)
+    for write in writes:
+        write()
+    for link in links:
+        scene._index_link(link)
 
 
 def _is_below(path: str, ancestor: str) -> bool:
@@ -368,26 +403,19 @@ def _rewrite_relationship(
 def _rewrite_edits(
     edits: ReferenceEdits, rewrite_node: Rewrite, rewrite_plug: Rewrite
 ) -> bool:
+    def change(role: str, text: str) -> str:
+        if role in "no":
+            return rewrite_node(text)
+        return rewrite_plug(text) if role in "phd" else text
+
     changed = False
     for section in edits.sections:
-        for index, (group_node, group_edits) in enumerate(section):
-            section[index] = (rewrite_node(group_node), group_edits)
-            changed |= section[index][0] != group_node
-            for edit in group_edits:
-                if edit.side is None:
-                    node_indices = _EDIT_NODES.get(edit.kind, ())
-                    plug_indices = _EDIT_PLUGS.get(edit.kind, ())
-                else:
-                    node_indices = (0,)
-                    plug_indices = _CONNECTION_PLUGS.get(edit.side, ())
-                for rewrite, indices in (
-                    (rewrite_node, node_indices),
-                    (rewrite_plug, plug_indices),
-                ):
-                    for i in indices:
-                        new = rewrite(edit.strings[i])
-                        changed |= new != edit.strings[i]
-                        edit.strings[i] = new
+        for index, (group_node, group) in enumerate(section):
+            renamed = rewrite_node(group_node)
+            rewritten = [edit.mapped(change) for edit in group]
+            if renamed != group_node or rewritten != group:
+                section[index] = (renamed, rewritten)
+                changed = True
     return changed
 
 

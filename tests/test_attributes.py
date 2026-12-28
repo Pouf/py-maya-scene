@@ -419,7 +419,9 @@ def test_write_back(path: Path) -> None:
 @pytest.mark.parametrize("version", ["maya2018", "maya2022", "maya2025"])
 def test_write_back_long_string(version: str) -> None:
     # Maya writes a long string as `("..." + "...")`
-    scene = py_maya_scene.parse(SAMPLES / version / "longstrings.ma")
+    scene = py_maya_scene.parse(
+        SAMPLES / version / "longstrings.ma", load_references=False
+    )
     before = scene._storage.to_bytes()
     note = scene.node("noteHolder").attr("longNote")
     note.value = note.value
