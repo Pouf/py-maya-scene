@@ -9,6 +9,7 @@ from .binary.scene_chunks import float32, float32_or_infinity
 
 _ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r"}
 _UNESCAPES = {v[1]: k for k, v in _ESCAPES.items()}
+_ESCAPED = str.maketrans(_ESCAPES)
 _LITERAL = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
 # A bare word as `.ma` files are read. `//` starts a comment, and a lone `(`,
 # `+` or `)` joins the string literals around it
@@ -22,7 +23,7 @@ def quote(text: str) -> str:
     """`text` as a MEL string literal."""
     if "\x00" in text:
         raise ValueError(f"{text!r} holds a NUL character")
-    return '"' + "".join(_ESCAPES.get(c, c) for c in text) + '"'
+    return f'"{text.translate(_ESCAPED)}"'
 
 
 def raw_literal(text: str) -> str:
@@ -57,11 +58,11 @@ def unquote(literal: str) -> str:
     match = _LITERAL.fullmatch(literal)
     if match is None:
         raise ValueError(f"not a MEL string literal: {literal!r}")
+    text = match.group(1)
+    if "\\" not in text:
+        return text
     return re.sub(
-        r"\\(.)",
-        lambda m: _UNESCAPES.get(m.group(1), m.group(1)),
-        match.group(1),
-        flags=re.S,
+        r"\\(.)", lambda m: _UNESCAPES.get(m.group(1), m.group(1)), text, flags=re.S
     )
 
 

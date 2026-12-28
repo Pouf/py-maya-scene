@@ -9,6 +9,7 @@ Setters write through to the storage; untouched records are never re-encoded.
 from __future__ import annotations
 
 import re
+import uuid
 from abc import ABC, abstractmethod
 from itertools import filterfalse
 from typing import (
@@ -28,7 +29,7 @@ from ..binary.scene_chunks import (
     AddedAttribute,
     Attr,
     DataValue,
-    ReferenceEdit,
+    ReferenceChunk,
     ReferenceEdits,
 )
 from ..dag_paths import path_parts
@@ -50,6 +51,8 @@ class RecordFlags(NamedTuple):
 
 MAYA_FILE_TYPES = {".ma": "mayaAscii", ".mb": "mayaBinary"}
 _DATA_TYPE = re.compile(r'-(?:dataType|dt) "([^"]*)"')
+# A flag of a `requires`, with the space before it and its word
+_REQUIRES_FLAG = re.compile(r' -\w+(?: "[^"]*"| [^\s"-]\S*)?')
 
 
 def remove_items(items: list[Any], gone: Collection[Any]) -> None:
@@ -81,6 +84,14 @@ def file_type_for(path: str, current: str) -> str:
 def data_type_names(requires: str) -> list[str]:
     """The plugin data types a `requires` text names with `-dataType`."""
     return _DATA_TYPE.findall(requires)
+
+
+def merged_requires(first: str, second: str) -> str:
+    """The flags of two `requires` of one plugin, each type named once."""
+    for flag in _REQUIRES_FLAG.findall(second):
+        if flag not in first:
+            first += flag
+    return first
 
 
 class Plugin(NamedTuple):
@@ -170,6 +181,9 @@ class AttributeRecord(ABC):
 class NodeRecord(ABC):
     """A node the file creates, or a default node whose attributes it edits."""
 
+    internal_units: bool
+    """`SceneStorage.internal_units` of the file that holds the node."""
+
     @property
     @abstractmethod
     def is_default(self) -> bool: ...
@@ -230,6 +244,10 @@ class NodeRecord(ABC):
         """The `STR`/`STR#` attributes only, found without decoding the others."""
 
     @abstractmethod
+    def edit_attributes(self) -> list[AttributeRecord]:
+        """The reference edits only, found without decoding the others."""
+
+    @abstractmethod
     def added_attributes(self) -> list[AddedAttribute]:
         """The attributes the file adds to the node with `addAttr`, in file order."""
 
@@ -254,7 +272,7 @@ class NodeRecord(ABC):
         """Add a copy of one of the node's records for attribute `name`."""
 
     @abstractmethod
-    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+    def add_typed(self, name: str, value_type: str, value: Any) -> AttributeRecord:
         """Add a record of a typed value: a `matrix` (16 numbers or an
         `xform`, in centimetres and radians in both formats), an
         `Int32Array` or a `componentList`."""
@@ -349,9 +367,12 @@ class UnstoredNodeRecord(NodeRecord):
     `store` gives the node a record in the file, which takes the place of
     this one, when an edit has something to keep."""
 
-    def __init__(self, name: str, store: Callable[[str], NodeRecord]) -> None:
+    def __init__(
+        self, name: str, store: Callable[[str], NodeRecord], internal_units: bool
+    ) -> None:
         self._name = name
         self._store = store
+        self.internal_units = internal_units
 
     @property
     def is_default(self) -> bool:
@@ -408,6 +429,9 @@ class UnstoredNodeRecord(NodeRecord):
     def string_attributes(self) -> list[AttributeRecord]:
         return []
 
+    def edit_attributes(self) -> list[AttributeRecord]:
+        return []
+
     def added_attributes(self) -> list[AddedAttribute]:
         return []
 
@@ -435,8 +459,8 @@ class UnstoredNodeRecord(NodeRecord):
     def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
         self._store(self._name).add_sparse(name, elements)
 
-    def add_typed(self, name: str, value_type: str, value: Any) -> None:
-        self._store(self._name).add_typed(name, value_type, value)
+    def add_typed(self, name: str, value_type: str, value: Any) -> AttributeRecord:
+        return self._store(self._name).add_typed(name, value_type, value)
 
     def drop_mesh(self) -> None:
         raise NotImplementedError(f"the file does not name {self._name}")
@@ -484,6 +508,15 @@ class UnstoredNodeRecord(NodeRecord):
 
 class ReferenceRecord(ABC):
     """A reference at any depth."""
+
+    @abstractmethod
+    def value(self) -> ReferenceChunk:
+        """Every field the format keeps of the reference."""
+
+    @abstractmethod
+    def store(self, value: ReferenceChunk) -> None:
+        """Write every field but the depth again, everywhere the format keeps
+        them for this reference."""
 
     @property
     @abstractmethod
@@ -542,6 +575,9 @@ class ConnectionRecord(ABC):
     def set_plugs(self, source: str, destination: str) -> None: ...
 
     @abstractmethod
+    def set_next_available(self, value: bool) -> None: ...
+
+    @abstractmethod
     def mentions(self, text: str) -> bool: ...
 
 
@@ -587,16 +623,14 @@ class RelationshipRecord(ABC):
     def mentions(self, text: str) -> bool: ...
 
 
-# What each reference edit string holds, by edit kind: a node name ("n"), a
-# plug ("p"), MEL values ("v"), or an attribute name or flags ("-", kept).
-# Kind 5 depends on its side: both ends referenced (0), or one (3, 4)
-_EDIT_ROLES = {0: "nn-", 1: "n---", 2: "n-v", 3: "pp-", 4: "n--", 8: "n-", 9: "n-"}
-_CONNECT_ROLES_BOTH, _CONNECT_ROLES_ONE = "npppp-", "npp-"
-
-
 class Replacer:
     """What `Scene.replace_strings` does to a string, by what it holds.
     `changed` counts the strings `replace` changed."""
+
+    names_only = False
+    """True when it changes nothing but names, not those reference edits give
+    unless `in_edits`."""
+    in_edits = True
 
     def __init__(
         self, replace: Callable[[str], str], nodes: Sequence[NodeRecord]
@@ -614,6 +648,10 @@ class Replacer:
             self.changed += 1
         return new
 
+    def name(self, name: str) -> str:
+        """The name of one node, with its namespace."""
+        return self.text(name)
+
     def node(self, name: str) -> str:
         # Name by name along a DAG path, keeping Maya's default nodes
         # (`:time1`, `|persp|perspShape`) wherever they are named
@@ -621,7 +659,7 @@ class Replacer:
         for index in range(0, len(parts), 2):
             part = parts[index]
             if part and part.lstrip(":") not in self._defaults:
-                parts[index] = self.text(part)
+                parts[index] = self.name(part)
         return "".join(parts)
 
     def plug(self, plug: str) -> str:
@@ -629,21 +667,12 @@ class Replacer:
         node, dot, attribute = plug.partition(".")
         return self.node(node) + dot + attribute
 
-    def _edit(self, edit: ReferenceEdit) -> ReferenceEdit:
-        if edit.kind == 5:
-            roles = _CONNECT_ROLES_BOTH if edit.side == 0 else _CONNECT_ROLES_ONE
-        else:
-            roles = _EDIT_ROLES[edit.kind]
-        strings = []
-        for role, string in zip(roles, edit.strings):
-            if role == "n":
-                string = self.node(string)
-            elif role == "p":
-                string = self.plug(string)
-            elif role == "v":
-                string = self.text(string)
-            strings.append(string)
-        return edit._replace(strings=strings)
+    def _in_edit(self, role: str, text: str) -> str:
+        if role in "no":
+            return self.node(text)
+        if role in "phd":
+            return self.plug(text)
+        return self.text(text) if role == "v" else text
 
     def edits(self, edits: ReferenceEdits) -> ReferenceEdits:
         owner = self.node(edits.owner)
@@ -651,9 +680,42 @@ class Replacer:
         for section in edits.sections:
             groups = []
             for node, group in section:
-                groups.append((self.node(node), [self._edit(e) for e in group]))
+                changed = [edit.mapped(self._in_edit) for edit in group]
+                groups.append((self.node(node), changed))
             sections.append(groups)
         return ReferenceEdits(owner, sections)
+
+
+class NodeReplacer(Replacer):
+    """Gives other names to the nodes of a file and nothing else. The nodes
+    of `kept` keep theirs, and so do those reference edits name unless
+    `in_edits`."""
+
+    names_only = True
+
+    def __init__(
+        self, replace: Callable[[str], str], kept: Collection[str], in_edits: bool
+    ) -> None:
+        super().__init__(replace, ())
+        self._defaults = set(kept)
+        self.in_edits = in_edits
+        # The names given so far, connections name a node many times
+        self._given: dict[str, str] = {}
+
+    def text(self, text: str) -> str:
+        return text
+
+    def name(self, name: str) -> str:
+        return self._replace(name)
+
+    def node(self, name: str) -> str:
+        given = self._given.get(name)
+        if given is None:
+            given = self._given[name] = super().node(name)
+        return given
+
+    def edits(self, edits: ReferenceEdits) -> ReferenceEdits:
+        return super().edits(edits) if self.in_edits else edits
 
 
 class SceneStorage(ABC):
@@ -665,6 +727,20 @@ class SceneStorage(ABC):
     internal_units: bool
     """True when values are stored in centimetres, radians and ticks (`.mb`),
     False when in the scene's units (`.ma`)."""
+
+    extension: str
+    """`.mb` or `.ma`."""
+
+    parts: Sequence[SceneStorage] = ()
+    """The storages of the files its references load."""
+
+    def own(self) -> SceneStorage:
+        """The storage of the scene's own file."""
+        return self
+
+    def part_of(self, record: ConnectionRecord) -> SceneStorage | None:
+        """The part a connection is in, None for one of the scene's file."""
+        return None
 
     @property
     @abstractmethod
@@ -706,6 +782,26 @@ class SceneStorage(ABC):
         """Add a node after the last node the file creates, a DAG node when
         `parent` is a name or `transform` says so."""
 
+    def adopt_node(self, record: NodeRecord) -> NodeRecord:
+        """Add a copy of a node of another file of this format, in the same
+        units."""
+        added = self.add_node(
+            record.type_name,
+            record.name,
+            record.parent_name,
+            record.uuid or str(uuid.uuid4()).upper(),
+            record.is_transform,
+            record.shared,
+        )
+        added.copy_records(record)
+        if record.locked:
+            added.set_locked(True)
+        return added
+
+    @abstractmethod
+    def adopt_plugins(self, source: SceneStorage) -> None:
+        """Require the plugins another file of this format requires."""
+
     @abstractmethod
     def add_default(self, name: str) -> NodeRecord:
         """Name a default node of Maya, after the last one the file names."""
@@ -720,6 +816,15 @@ class SceneStorage(ABC):
     @abstractmethod
     def references(self) -> list[ReferenceRecord]:
         """References at every depth, in file order."""
+
+    @abstractmethod
+    def add_reference(
+        self, value: ReferenceChunk, after: ReferenceRecord | None
+    ) -> ReferenceRecord:
+        """Add a reference right after another one, or after the last one."""
+
+    @abstractmethod
+    def remove_references(self, records: Collection[ReferenceRecord]) -> None: ...
 
     @abstractmethod
     def connections(self) -> list[ConnectionRecord]: ...
@@ -760,6 +865,9 @@ class SceneStorage(ABC):
         instance records already after it."""
 
     @abstractmethod
+    def remove_instances(self, records: Collection[InstanceRecord]) -> None: ...
+
+    @abstractmethod
     def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
         """Put instance records after the last node the file creates, in
         the order given."""
@@ -780,9 +888,41 @@ class SceneStorage(ABC):
             path_crc(text, self.codepage)
 
     @abstractmethod
+    def swap_strings(self, replacer: Replacer) -> None:
+        """Put the names, paths and string values of the file through a
+        replacer, the metadata excepted."""
+
     def replace_strings(self, replace: Callable[[str], str]) -> int:
         """Put names, paths and string values through `replace` (see
         `Scene.replace_strings`), the metadata excepted; return how many changed."""
+        replacer = Replacer(replace, self.nodes())
+        self.swap_strings(replacer)
+        return replacer.changed
+
+    def rename_nodes(
+        self,
+        replace: Callable[[str], str],
+        kept: Collection[str] = (),
+        in_edits: bool = False,
+    ) -> None:
+        """Give every node but those of `kept` the name `replace` makes of
+        its own, wherever the file names it, in reference edits too with
+        `in_edits`."""
+        self.swap_strings(NodeReplacer(replace, kept, in_edits))
 
     @abstractmethod
     def to_bytes(self) -> bytes: ...
+
+    @abstractmethod
+    def mark(self) -> Any:
+        """What the storage of a file that was just read holds, for
+        `changes_since`. Never None."""
+
+    @abstractmethod
+    def changes_since(self, mark: Any) -> Any:
+        """What changed since `mark`, for `bytes_without`."""
+
+    @abstractmethod
+    def bytes_without(self, changes: Any) -> bytes | None:
+        """The bytes of the file with the changes made after `changes` and
+        not these, None when they do not come apart."""

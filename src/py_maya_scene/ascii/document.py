@@ -18,6 +18,7 @@ import re
 import sys
 from array import array
 from collections import OrderedDict
+from copy import copy
 from typing import Collection, Iterator, NamedTuple
 
 from ..mel import unquote
@@ -39,6 +40,8 @@ _TOKEN = re.compile(rf'{_STRING}|//[^\n]*|[^\s;"]+', re.S)
 _CODESET = re.compile(r"//Codeset: (\S+)")
 # Tokens kept, of the statements read last. A mesh statement holds millions
 _TOKENS_CACHED = 65536
+# What stands for a statement before the first one, to add statements after
+_FIRST = -1
 
 
 class Token(NamedTuple):
@@ -108,6 +111,9 @@ class Document:
         # Statements added after a parsed one, numbered after the parsed ones
         self._inserted: dict[int, list[int]] = {}
         self._anchors: dict[int, int] = {}
+        # The comments the document opens with, once a statement was added
+        # between them and the first one
+        self._header: str | None = None
         self.newline = "\r\n" if "\r\n" in self.text[:4096] else "\n"
         """Line end the file uses, for statements added to it."""
 
@@ -157,8 +163,12 @@ class Document:
         text = self.statement(index)
         found = []
         for match in _TOKEN.finditer(text):
-            if not match.group().startswith("//"):
-                found.append((match.group(), match.start(), match.end()))
+            word = match.group()
+            if not word.startswith("//"):
+                found.append(Token(word, match.start(), match.end()))
+        if "+" not in text and "(" not in text:
+            # No string literals to join
+            return found
 
         def is_string(position: int) -> bool:
             return position < len(found) and found[position][0].startswith('"')
@@ -226,6 +236,22 @@ class Document:
         self._anchors[added] = anchor
         return added
 
+    def insert_first(self, text: str) -> int:
+        """Add the statement `text`, with the whitespace before it, before
+        the first statement, after the comments the document opens with and
+        what was added there before. Returns the new statement's index."""
+        self._split_header()
+        return self.append_after(_FIRST, text)
+
+    def _split_header(self) -> None:
+        """Hold the comments the document opens with apart from the first
+        statement."""
+        if self._header is None:
+            first = self.statement(0)
+            start = self.tokens(0)[0].start
+            self._header = first[:start].rstrip()
+            self.replace(0, self.newline + first[start:])
+
     def append_after(self, index: int, text: str) -> int:
         """Add the statement `text` after everything added after the parsed
         statement `index`, and return the new statement's index."""
@@ -260,6 +286,8 @@ class Document:
     def remove(self, index: int) -> None:
         """Drop statement `index`. Indices of other statements do not change,
         and its own names no command."""
+        if index == 0:
+            self._split_header()
         self._edited[index] = ""
         if "" not in self._command_names:
             self._command_names.append("")
@@ -268,10 +296,14 @@ class Document:
 
     def decode(self, raw: str) -> str:
         """A string value as read from the document, in the file's code page."""
+        if raw.isascii():
+            return raw
         return raw.encode("latin-1").decode(self.encoding, "surrogateescape")
 
     def encode(self, text: str) -> str:
         """Text to write into the document, through the file's code page."""
+        if text.isascii():
+            return text
         return text.encode(self.encoding, "surrogateescape").decode("latin-1")
 
     def read(self, word: str) -> str:
@@ -282,7 +314,11 @@ class Document:
         # Unedited runs of statements as single slices
         start = 0
         edited = {i for i in self._edited if i < self.parsed}
-        for index in sorted(edited | set(self._inserted)):
+        if self._header is not None:
+            yield self._header
+            for added in self._inserted.get(_FIRST, []):
+                yield self._edited[added]
+        for index in sorted(edited | set(self._inserted) - {_FIRST}):
             yield self.text[start : self._ends[index - 1] if index else 0]
             yield self.statement(index)
             for added in self._inserted.get(index, []):
@@ -292,3 +328,37 @@ class Document:
 
     def to_bytes(self) -> bytes:
         return "".join(self._pieces()).encode("latin-1")
+
+    def edits(self) -> dict[int, str]:
+        """The texts of the statements edited and added so far."""
+        return dict(self._edited)
+
+    def bytes_without(self, edits: dict[int, str]) -> bytes | None:
+        """The bytes of the document with the edits made after `edits` and
+        not these. None when one of these statements was edited again, or
+        when one added since belongs to a node they add."""
+        kept = copy(self)
+        kept._edited = dict(self._edited)
+        kept._inserted = {}
+        for index, text in edits.items():
+            if index == 0 or kept._edited.pop(index) != text:
+                return None
+        for anchor, followers in self._inserted.items():
+            stay = []
+            in_theirs = False
+            for index in followers:
+                starts_node = self.command(index) in ("createNode", "select")
+                if index in edits:
+                    in_theirs = in_theirs or starts_node
+                    continue
+                if not self._edited[index]:
+                    # Added then removed
+                    continue
+                if starts_node:
+                    in_theirs = False
+                elif in_theirs:
+                    return None
+                stay.append(index)
+            if stay:
+                kept._inserted[anchor] = stay
+        return kept.to_bytes()

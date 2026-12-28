@@ -13,6 +13,7 @@ import struct
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Iterator,
     List,
     NamedTuple,
@@ -877,15 +878,19 @@ def added_attribute(attr: Attr) -> AddedAttribute:
     )
 
 
-# `ReferenceChunk.flag`, what the name before it is
+# `ReferenceChunk.flag`, what the name before it is. A prefix the nodes are
+# renamed with, the namespace they go in, or the prefix of those whose name
+# is taken once they are loaded in the default namespace
+RENAMING_PREFIX = 0
 NAMESPACE = 1
-RENAMING_PREFIX = 2
+DEFAULT_NAMESPACE = 2
 
 
 class ReferenceChunk(NamedTuple):
-    """Every field of a `FRDI` or `FREF` payload. `namespace` is the renaming
-    prefix when `flag` says so (`-dns -rpr`), `options` the `-op` string,
-    empty on deferred references."""
+    """Every field of a `FRDI` or `FREF` payload. `flag` says whether
+    `namespace` is one (`-ns`) or a renaming prefix (`-rpr`, `-dns -rpr`),
+    `options` is the `-op` string, `shared` the kinds of nodes it shares with
+    the scene, by their place in `SHARED_NODES`."""
 
     depth: int
     path: str
@@ -895,15 +900,25 @@ class ReferenceChunk(NamedTuple):
     node: str
     options: str
     file_type: str
+    shared: tuple[int, ...] = ()
+    shared_file: bool = False
 
 
-# NUL bytes after the reference node and after the file type
-_REFERENCE_PADDING = {True: (3, 2), False: (8, 11)}
+# What `file -sharedNodes` names, in the order of their numbers
+SHARED_NODES = (
+    "displayLayers",
+    "shadingNetworks",
+    "renderLayersByName",
+    "renderLayersById",
+)
+# NUL bytes after the reference node and at the end
+_REFERENCE_PADDING = {True: (3, 0), False: (8, 9)}
 
 
 def decode_reference_chunk(data: bytes, with_depth: bool) -> ReferenceChunk:
     """`[u32 depth] path\\0 namespace\\0 flag deferred node\\0`, NUL bytes (3 in
-    `FRDI`, 8 in `FREF`), `options\\0 file type\\0`, NUL bytes (2, 11).
+    `FRDI`, 8 in `FREF`), `options\\0 file type\\0`, the count of shared kinds
+    then each, whether the file is shared, NUL bytes (none, 9).
 
     `FREF` has no depth, its references are all depth 1.
     """
@@ -916,8 +931,19 @@ def decode_reference_chunk(data: bytes, with_depth: bool) -> ReferenceChunk:
     cursor.take(_REFERENCE_PADDING[with_depth][0])
     options = cursor.string()
     file_type = cursor.string()
+    shared = tuple(cursor.take(cursor.take(1)[0]))
+    shared_file = cursor.take(1) == b"\x01"
     reference = ReferenceChunk(
-        depth, path, namespace, flag, deferred == 1, node, options, file_type
+        depth,
+        path,
+        namespace,
+        flag,
+        deferred == 1,
+        node,
+        options,
+        file_type,
+        shared,
+        shared_file,
     )
     if encode_reference_chunk(reference, with_depth) != data:
         raise ValueError(f"unexpected reference layout {data!r}")
@@ -925,7 +951,8 @@ def decode_reference_chunk(data: bytes, with_depth: bool) -> ReferenceChunk:
 
 
 def encode_reference_chunk(reference: ReferenceChunk, with_depth: bool) -> bytes:
-    after_node, after_type = _REFERENCE_PADDING[with_depth]
+    after_node, end = _REFERENCE_PADDING[with_depth]
+    shared = reference.shared
     return b"".join(
         (
             encode_u32(reference.depth) if with_depth else b"",
@@ -936,7 +963,8 @@ def encode_reference_chunk(reference: ReferenceChunk, with_depth: bool) -> bytes
             b"\x00" * after_node,
             encode_string(reference.options),
             encode_string(reference.file_type),
-            b"\x00" * after_type,
+            bytes((len(shared), *shared, reference.shared_file)),
+            b"\x00" * end,
         )
     )
 
@@ -1062,20 +1090,32 @@ def encode_metadata(text: str) -> bytes:
     return _METADATA_HEAD + encode_string(text)
 
 
-# Edit kind > number of strings after it
-REFERENCE_EDIT_STRINGS = {
-    0: 3,  # parent: node, new parent, flags
-    1: 4,  # addAttr: node, long name, short name, arguments
-    2: 3,  # setAttr: node, attribute, arguments
-    3: 3,  # disconnectAttr: source plug, destination plug, flags
-    4: 3,  # deleteAttr: node, attribute, flags
-    8: 2,  # lock attribute: node, attribute
-    9: 2,  # unlock attribute: node, attribute
+# Edit kind > what each string after it holds: a node ("n"), a plug ("p"), MEL
+# values ("v"), an attribute name or flags ("-")
+_EDIT_ROLES = {
+    0: "nn-",  # parent: node, new parent, flags
+    1: "n---",  # addAttr: node, long name, short name, arguments
+    2: "n-v",  # setAttr: node, attribute, arguments
+    3: "pp-",  # disconnectAttr: source, destination, flags
+    4: "n--",  # deleteAttr: node, attribute, flags
+    8: "n-",  # lock attribute: node, attribute
+    9: "n-",  # unlock attribute: node, attribute
 }
-# Kind 5, connectAttr through placeholders, starts with a u32 side: 3 or 4 when
-# one end is referenced (reference node, plug, placeholder, extra), 0 when both
-# are (reference node, source, destination, two placeholders, extra)
+# Kind 5, connectAttr through placeholders ("h") of the reference node ("o"),
+# starts with a u32 side: 3 or 4 when one end is referenced, 0 when both are.
+# It ends with the plug of `-referenceDest` ("d")
 _CONNECTION_EDIT = 5
+_CONNECTION_ROLES, _CONNECTION_ROLES_BOTH = "ophd", "opphhd"
+
+
+def edit_roles(kind: int, side: int | None) -> str:
+    """What each string of an edit holds, one letter for each. `ValueError`
+    for a kind not yet known."""
+    if kind == _CONNECTION_EDIT:
+        return _CONNECTION_ROLES_BOTH if side == 0 else _CONNECTION_ROLES
+    if kind not in _EDIT_ROLES:
+        raise ValueError(f"unknown reference edit kind {kind}")
+    return _EDIT_ROLES[kind]
 
 
 class ReferenceEdit(NamedTuple):
@@ -1087,14 +1127,36 @@ class ReferenceEdit(NamedTuple):
     side: int | None
     strings: list[str]
 
+    @property
+    def plugs(self) -> list[str]:
+        """The referenced ends of a connection made or broken."""
+        return self._of_role("p")
+
+    @property
+    def placeholders(self) -> list[str]:
+        """The placeholders a connection goes through, one for each of
+        `plugs`."""
+        return self._of_role("h")
+
+    def _of_role(self, role: str) -> list[str]:
+        roles = edit_roles(self.kind, self.side)
+        return [text for one, text in zip(roles, self.strings) if one == role]
+
+    def mapped(self, change: Callable[[str, str], str]) -> ReferenceEdit:
+        """The edit with what `change` gives for the role and the text of each
+        string."""
+        roles = edit_roles(self.kind, self.side)
+        strings = [change(role, text) for role, text in zip(roles, self.strings)]
+        return self._replace(strings=strings)
+
 
 EditGroup = Tuple[str, List[ReferenceEdit]]
 
 
 class ReferenceEdits(NamedTuple):
     """`REFE` value: the owning reference node, then two sections of edits
-    grouped by the reference node they apply to. Both sections share one
-    layout; what sends an edit to one or the other is not known yet."""
+    grouped by the reference node they apply to. The first holds the edits
+    Maya has not made, the second those it made."""
 
     owner: str
     sections: list[list[EditGroup]]
@@ -1104,6 +1166,14 @@ class ReferenceEdits(NamedTuple):
             for node, edits in section:
                 for edit in edits:
                     yield node, edit
+
+    def groups(self) -> dict[str, list[ReferenceEdit]]:
+        """The edits of both sections by the reference node they apply to."""
+        groups: dict[str, list[ReferenceEdit]] = {}
+        for section in self.sections:
+            for node, edits in section:
+                groups.setdefault(node, []).extend(edits)
+        return groups
 
     def strings(self) -> list[str]:
         """Every string in file order, the owner then per group its node and
@@ -1160,26 +1230,17 @@ class Cursor:
         return list(values)
 
 
-def _decode_edit(cursor: Cursor, owner: str) -> ReferenceEdit:
+def _decode_edit(cursor: Cursor) -> ReferenceEdit:
     kind = cursor.u32()
-    side = None
-    if kind == _CONNECTION_EDIT:
-        side = cursor.u32()
-        count = 6 if side == 0 else 4
-    elif kind in REFERENCE_EDIT_STRINGS:
-        count = REFERENCE_EDIT_STRINGS[kind]
-    else:
-        raise ValueError(f"unknown reference edit kind {kind} in {owner}")
-    return ReferenceEdit(kind, side, [cursor.string() for _ in range(count)])
+    side = cursor.u32() if kind == _CONNECTION_EDIT else None
+    return ReferenceEdit(kind, side, [cursor.string() for _ in edit_roles(kind, side)])
 
 
-def _decode_section(cursor: Cursor, owner: str) -> list[EditGroup]:
+def _decode_section(cursor: Cursor) -> list[EditGroup]:
     groups = []
     for _ in range(cursor.u32()):
         node = cursor.string()
-        groups.append(
-            (node, [_decode_edit(cursor, owner) for _ in range(cursor.u32())])
-        )
+        groups.append((node, [_decode_edit(cursor) for _ in range(cursor.u32())]))
     return groups
 
 
@@ -1187,7 +1248,7 @@ def decode_reference_edits(value: bytes) -> ReferenceEdits:
     """Decode a `REFE` value; raises `ValueError` on an edit kind not yet known."""
     cursor = Cursor(value)
     owner = cursor.string()
-    sections = [_decode_section(cursor, owner) for _ in range(2)]
+    sections = [_decode_section(cursor) for _ in range(2)]
     if cursor.pos != len(value):
         raise ValueError(
             f"{len(value) - cursor.pos} unexpected bytes after the edits of {owner}"

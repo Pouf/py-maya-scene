@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import io
-from typing import Any, Callable, Collection, List, Sequence, cast
+from typing import Any, Collection, Dict, List, Sequence, Tuple, Union, cast
 
 from ..attribute_paths import root_name
-from ..binary import AnyChunk, Chunk, GroupChunk, read_mb, write_mb
+from ..binary import AnyChunk, Chunk, GroupChunk, read_mb, walk, write_mb
 from ..binary import geometry as geo
 from ..binary.scene_chunks import (
     ARRAY_SIZES,
@@ -20,12 +20,13 @@ from ..binary.scene_chunks import (
     DATA_TAGS,
     KEYABLE_BIT,
     LOCKED_BIT,
-    RENAMING_PREFIX,
+    NAMESPACE,
     SIZE_FLAG,
     AddedAttribute,
     Attr,
     Crea,
     DataValue,
+    ReferenceChunk,
     ReferenceEdits,
     decode_added_attribute,
     decode_attr,
@@ -58,6 +59,7 @@ from ..binary.scene_chunks import (
     encode_metadata,
     encode_number,
     encode_numbers,
+    encode_plugin,
     encode_reference_chunk,
     encode_reference_edits,
     encode_relationship,
@@ -98,6 +100,7 @@ from .base import (
     SceneStorage,
     data_type_names,
     file_type_for,
+    merged_requires,
     remove_items,
 )
 
@@ -105,6 +108,12 @@ from .base import (
 _NOT_NODES = (b"HEAD", b"FRDI", b"FREF", b"PING")
 # Chunks in a node group that are not attribute values: addAttr and aliasAttr
 _NOT_VALUES = (b"ATTR", b"ATAL")
+
+# By the id of a chunk, its data or the chunks it holds
+_Held = Union[bytes, List[AnyChunk]]
+_Mark = Dict[int, _Held]
+# What they were, then what they became, None for a chunk that left the file
+_Changes = Dict[int, Tuple[_Held, Union[_Held, None]]]
 _STRING_TAGS = (b"STR ", b"STR#")
 _REPLACED_TAGS = _STRING_TAGS + (b"REFE",)
 
@@ -233,6 +242,8 @@ _GEOMETRY = {
 
 
 class MbNode(NodeRecord):
+    internal_units = True
+
     def __init__(self, group: GroupChunk, storage: MbScene) -> None:
         self._group = group
         self._storage = storage
@@ -332,6 +343,13 @@ class MbNode(NodeRecord):
             if isinstance(chunk, Chunk) and chunk.tag in _STRING_TAGS
         ]
 
+    def edit_attributes(self) -> list[AttributeRecord]:
+        return [
+            MbAttribute(chunk)
+            for chunk in self._group.chunks[1:]
+            if isinstance(chunk, Chunk) and chunk.tag == b"REFE"
+        ]
+
     def added_attributes(self) -> list[AddedAttribute]:
         return [
             decode_added_attribute(chunk.data)
@@ -359,16 +377,24 @@ class MbNode(NodeRecord):
                 return chunk
         return None
 
-    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+    def add_typed(self, name: str, value_type: str, value: Any) -> AttributeRecord:
         tag = DATA_TAGS.get(value_type, b"")
         if value_type == "matrix" or value_type in ARRAY_SIZES:
             raw = encode_data(tag, value)
         elif value_type == "componentList":
             raw = encode_components(value)
+        elif value_type == "stringArray":
+            tag = b"STR#"
+            raw = encode_string_array(value)
+        elif value_type == "dataReferenceEdits":
+            tag = b"REFE"
+            raw = encode_reference_edits(value)
         else:
             raise NotImplementedError(f"storing {value_type} values")
         byte = flag_byte(False, False, False)
-        self._group.chunks.append(Chunk(tag, join_attribute(name, byte, raw)))
+        chunk = Chunk(tag, join_attribute(name, byte, raw))
+        self._group.chunks.append(chunk)
+        return MbAttribute(chunk)
 
     def aliases(self) -> list[str]:
         for chunk in self._group.chunks[1:]:
@@ -471,7 +497,7 @@ class MbNode(NodeRecord):
         )
 
     def copy_records(self, source: NodeRecord) -> None:
-        assert isinstance(source, MbNode)  # a record of this storage
+        assert isinstance(source, MbNode)  # a record of a `.mb` storage
         for chunk in source._group.chunks[1:]:
             if isinstance(chunk, Chunk):
                 self._group.chunks.append(Chunk(chunk.tag, chunk.data))
@@ -548,6 +574,10 @@ class MbNode(NodeRecord):
         return MbAttribute(chunk)
 
 
+# What `INCL` holds in a file with no reference
+_NO_INCLUDE = ["undef"]
+
+
 class MbReference(ReferenceRecord):
     """Backed by `FRDI` (every depth); depth 1 also has a `FREF` and an `INCL` entry."""
 
@@ -555,50 +585,48 @@ class MbReference(ReferenceRecord):
         self._chunk = chunk
         self._storage = storage
 
+    def value(self) -> ReferenceChunk:
+        return decode_reference_chunk(self._chunk.data, True)
+
+    def store(self, value: ReferenceChunk) -> None:
+        old = self.value()
+        value = value._replace(depth=old.depth)
+        if old.depth == 1:
+            self._storage._store_top(old, value)
+        self._chunk.data = encode_reference_chunk(value, True)
+
     @property
     def path(self) -> str:
-        return decode_reference_chunk(self._chunk.data, True).path
+        return self.value().path
 
     def set_path(self, value: str) -> None:
-        old = self.path
-        _store_reference_path(self._chunk, True, value)
-        if self.depth != 1:
-            return
-        frefs = self._storage._frefs
-        nodes = [decode_reference_chunk(c.data, False).node for c in frefs]
-        index = nodes.index(self.node)
-        _store_reference_path(frefs[index], False, value)
-        include = self._storage._trailer_chunk(b"INCL")
-        paths = decode_includes(include.data)
-        # The trailer lists the top-level references in FREF order; leave it
-        # alone if a file ever breaks that rule rather than guess.
-        if index < len(paths) and paths[index] == old:
-            paths[index] = value
-            include.data = encode_includes(paths)
+        old = self.value()
+        file_type = file_type_for(value, old.file_type)
+        self.store(old._replace(path=value, file_type=file_type))
 
     @property
     def namespace(self) -> str:
-        return decode_reference_chunk(self._chunk.data, True).namespace
+        return self.value().namespace
 
     @property
     def prefixed(self) -> bool:
-        return decode_reference_chunk(self._chunk.data, True).flag == RENAMING_PREFIX
+        return self.value().flag != NAMESPACE
 
     @property
     def node(self) -> str:
-        return decode_reference_chunk(self._chunk.data, True).node
+        return self.value().node
 
     @property
     def depth(self) -> int:
-        return decode_reference_chunk(self._chunk.data, True).depth
+        return self.value().depth
 
     @property
     def deferred(self) -> bool:
-        return decode_reference_chunk(self._chunk.data, True).deferred
+        return self.value().deferred
 
     @property
     def file_type(self) -> str:
-        return decode_reference_chunk(self._chunk.data, True).file_type
+        return self.value().file_type
 
 
 class MbConnection(ConnectionRecord):
@@ -619,6 +647,10 @@ class MbConnection(ConnectionRecord):
 
     def set_plugs(self, source: str, destination: str) -> None:
         self._chunk.data = encode_connection(self._chunk.data[0], source, destination)
+
+    def set_next_available(self, value: bool) -> None:
+        flags = self._chunk.data[0] & ~1 | value
+        self._chunk.data = encode_connection(flags, self.source, self.destination)
 
     def mentions(self, text: str) -> bool:
         return encode_text(text) in self._chunk.data
@@ -680,6 +712,7 @@ class MbScene(SceneStorage):
     """A `.mb` file: header, references, node groups, connections, trailer."""
 
     codepage = CODEPAGE
+    extension = ".mb"
     internal_units = True
 
     def __init__(self, data: bytes) -> None:
@@ -698,6 +731,7 @@ class MbScene(SceneStorage):
         for group in references:
             decode_reference_chunk(_only_chunk(group).data, group.form_type == b"FRDI")
         self._header, self._trailer = heads[0], heads[-1]
+        self._plugins: list[Plugin] | None = None
         self._frefs = [_only_chunk(g) for g in groups if g.form_type == b"FREF"]
         self._references: list[ReferenceRecord] = [
             MbReference(_only_chunk(g), self) for g in groups if g.form_type == b"FRDI"
@@ -775,6 +809,8 @@ class MbScene(SceneStorage):
 
     @property
     def plugins(self) -> list[Plugin]:
+        if self._plugins is not None:
+            return list(self._plugins)
         plugins = []
         for chunk in self._header_chunks(b"PLUG"):
             plugin = decode_plugin(chunk.data)
@@ -787,7 +823,29 @@ class MbScene(SceneStorage):
             plugins.append(
                 Plugin(plugin.name, plugin.version, node_types, plugin.requires)
             )
-        return plugins
+        self._plugins = plugins
+        return list(plugins)
+
+    def adopt_plugins(self, source: SceneStorage) -> None:
+        assert isinstance(source, MbScene)  # a file of this format
+        held = {}
+        for chunk in self._header_chunks(b"PLUG"):
+            held[decode_plugin(chunk.data).name] = chunk
+        for chunk in source._header_chunks(b"PLUG"):
+            plugin = decode_plugin(chunk.data)
+            self._plugin_types.update(plugin.node_types)
+            own = held.get(plugin.name)
+            if own is None:
+                self._header.chunks.append(Chunk(b"PLUG", chunk.data))
+                continue
+            first = decode_plugin(own.data)
+            merged = first._replace(
+                requires=merged_requires(first.requires, plugin.requires),
+                node_types={**first.node_types, **plugin.node_types},
+            )
+            if merged != first:
+                own.data = encode_plugin(merged)
+        self._plugins = None
 
     def nodes(self) -> list[NodeRecord]:
         return self._nodes
@@ -879,6 +937,78 @@ class MbScene(SceneStorage):
 
     def references(self) -> list[ReferenceRecord]:
         return self._references
+
+    def _top_position(self, node: str) -> int:
+        nodes = [decode_reference_chunk(c.data, False).node for c in self._frefs]
+        return nodes.index(node)
+
+    def _store_top(self, old: ReferenceChunk, value: ReferenceChunk) -> None:
+        """Write the `FREF` and the `INCL` entry of a reference again."""
+        index = self._top_position(old.node)
+        fref = self._frefs[index]
+        fref.data = encode_reference_chunk(value._replace(deferred=True), False)
+        include = self._trailer_chunk(b"INCL")
+        paths = decode_includes(include.data)
+        # The trailer lists the top-level references in FREF order; leave it
+        # alone if a file ever breaks that rule rather than guess.
+        if index < len(paths) and paths[index] == old.path != value.path:
+            paths[index] = value.path
+            include.data = encode_includes(paths)
+
+    def _add_group(self, chunk: Chunk, after: Chunk | None) -> None:
+        """Add a reference group after that of another chunk, or after the
+        header."""
+        chunks = self._root.chunks
+        last: AnyChunk = self._header
+        for group in chunks:
+            if isinstance(group, GroupChunk) and after in group.chunks:
+                last = group
+        added = GroupChunk(b"FOR8", chunk.tag, [chunk])
+        chunks.insert(chunks.index(last) + 1, added)
+
+    def add_reference(
+        self, value: ReferenceChunk, after: ReferenceRecord | None
+    ) -> ReferenceRecord:
+        references = self._references
+        position = len(references)
+        if after is not None:
+            position = references.index(after) + 1
+        last = cast(MbReference, references[position - 1])._chunk if position else None
+        chunk = Chunk(b"FRDI", encode_reference_chunk(value, True))
+        self._add_group(chunk, last)
+        record = MbReference(chunk, self)
+        references.insert(position, record)
+        if value.depth == 1:
+            top = value._replace(deferred=True)
+            fref = Chunk(b"FREF", encode_reference_chunk(top, False))
+            self._add_group(fref, self._frefs[-1] if self._frefs else chunk)
+            self._frefs.append(fref)
+            include = self._trailer_chunk(b"INCL")
+            paths = decode_includes(include.data)
+            if paths == _NO_INCLUDE:
+                paths = []
+            include.data = encode_includes([*paths, value.path])
+        return record
+
+    def remove_references(self, records: Collection[ReferenceRecord]) -> None:
+        gone = []
+        for record in records:
+            assert isinstance(record, MbReference)  # a record of this storage
+            gone.append(record._chunk)
+            if record.depth == 1:
+                index = self._top_position(record.node)
+                gone.append(self._frefs.pop(index))
+                include = self._trailer_chunk(b"INCL")
+                paths = decode_includes(include.data)
+                if index < len(paths) and paths[index] == record.path:
+                    del paths[index]
+                include.data = encode_includes(paths or _NO_INCLUDE)
+        groups = []
+        for group in self._root.chunks:
+            if isinstance(group, GroupChunk) and any(c in group.chunks for c in gone):
+                groups.append(group)
+        remove_items(self._root.chunks, groups)
+        remove_items(self._references, records)
 
     def connections(self) -> list[ConnectionRecord]:
         if self._connection_records is None:
@@ -988,7 +1118,12 @@ class MbScene(SceneStorage):
         chunks.insert(position, GroupChunk(b"FOR8", b"PING", [Chunk(b"PRNT", data)]))
         self._scan_instances()
 
-    def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
+    def remove_instances(self, records: Collection[InstanceRecord]) -> None:
+        self._drop_instances(records)
+        self._scan_instances()
+
+    def _drop_instances(self, records: Collection[InstanceRecord]) -> list[Chunk]:
+        """Take instance records out of the file and give their chunks."""
         moving = []
         for record in records:
             assert isinstance(record, MbInstance)  # a record of this storage
@@ -1003,6 +1138,10 @@ class MbScene(SceneStorage):
                     continue
             kept.append(chunk)
         self._root.chunks[:] = kept
+        return moving
+
+    def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
+        moving = self._drop_instances(records)
         position, _ = self._after_nodes()
         groups: list[AnyChunk] = []
         for chunk in moving:
@@ -1019,8 +1158,7 @@ class MbScene(SceneStorage):
     def set_metadata(self, text: str) -> None:
         self._trailer_chunk(b"SMTD").data = encode_metadata(text)
 
-    def replace_strings(self, replace: Callable[[str], str]) -> int:
-        replacer = Replacer(replace, self._nodes)
+    def swap_strings(self, replacer: Replacer) -> None:
         swap, swap_node, swap_plug = replacer.text, replacer.node, replacer.plug
 
         for chunk in self._header_chunks(b"FINF"):
@@ -1082,28 +1220,120 @@ class MbScene(SceneStorage):
                 chunk.data = encode_relationship(
                     kind, swap_node(node_name), [swap_plug(p) for p in plugs]
                 )
-        return replacer.changed
+
+    def mark(self) -> _Mark:
+        held: _Mark = {id(self._root): list(self._root.chunks)}
+        for _, chunk in walk(self._root):
+            if isinstance(chunk, GroupChunk):
+                held[id(chunk)] = list(chunk.chunks)
+            else:
+                held[id(chunk)] = chunk.data
+        return held
+
+    def changes_since(self, mark: _Mark) -> _Changes:
+        found: _Changes = {}
+        gone = set(mark)
+        chunks = [chunk for _, chunk in walk(self._root)]
+        for chunk in [self._root, *chunks]:
+            held = mark.get(id(chunk))
+            if held is None:
+                continue
+            gone.remove(id(chunk))
+            if isinstance(chunk, Chunk):
+                if chunk.data != held:
+                    found[id(chunk)] = (held, chunk.data)
+            elif chunk.chunks != held:
+                found[id(chunk)] = (held, list(chunk.chunks))
+        for key in gone:
+            found[key] = (mark[key], None)
+        return found
+
+    def bytes_without(self, changes: _Changes) -> bytes | None:
+        root = _without(self._root, changes)
+        if root is None:
+            return None
+        assert isinstance(root, GroupChunk)  # as the root it is made from
+        return _written(root)
 
     def to_bytes(self) -> bytes:
-        chunks = self._trailer.chunks
-        for index, chunk in enumerate(chunks):
-            if isinstance(chunk, Chunk) and chunk.tag == b"BCSZ":
-                chunk.data = encode_u32(trailer_offset(chunks[:index]))
-                break
-        buffer = io.BytesIO()
-        write_mb(buffer, self._root)
-        return buffer.getvalue()
+        return _written(self._root)
+
+
+def _written(root: GroupChunk) -> bytes:
+    """The bytes of a scene, with the size its trailer holds up to date."""
+    trailer = root.chunks[-1]
+    assert isinstance(trailer, GroupChunk)  # checked when the file was read
+    chunks = trailer.chunks
+    for index, chunk in enumerate(chunks):
+        if isinstance(chunk, Chunk) and chunk.tag == b"BCSZ":
+            chunk.data = encode_u32(trailer_offset(chunks[:index]))
+            break
+    buffer = io.BytesIO()
+    write_mb(buffer, root)
+    return buffer.getvalue()
+
+
+def _without(chunk: AnyChunk, changes: _Changes) -> AnyChunk | None:
+    """A chunk with what was changed after `changes` and not these, None when
+    the same data was changed twice."""
+    before, after = changes.get(id(chunk), (None, None))
+    if isinstance(chunk, Chunk):
+        data = chunk.data
+        if before is not None:
+            assert isinstance(before, bytes)  # as the chunk it is from
+            if after is None or data == after:
+                data = before
+            elif chunk.tag == b"OBJN":
+                # The count of nodes
+                assert isinstance(after, bytes)
+                added = int(decode_text(data)) - int(decode_text(after))
+                data = encode_text(str(int(decode_text(before)) + added))
+            else:
+                return None
+        return Chunk(chunk.tag, data, chunk.reserved)
+    chunks = chunk.chunks
+    if before is not None:
+        assert not isinstance(before, bytes) and not isinstance(after, bytes)
+        chunks = before if after is None else _merged(before, after, chunks)
+    made = []
+    for one in chunks:
+        child = _without(one, changes)
+        if child is None:
+            return None
+        made.append(child)
+    return GroupChunk(chunk.tag, chunk.form_type, made, chunk.reserved)
+
+
+def _merged(
+    before: list[AnyChunk], after: list[AnyChunk], now: list[AnyChunk]
+) -> list[AnyChunk]:
+    """The chunks of `before` with those added, removed and moved from
+    `after` to `now`. One added goes after all that came before it."""
+    places = {id(chunk): place for place, chunk in enumerate(after)}
+    stay = set()
+    last = -1
+    for chunk in now:
+        place = places.get(id(chunk), -1)
+        if place > last:
+            stay.add(id(chunk))
+            last = place
+    found = [c for c in before if id(c) in stay or id(c) not in places]
+    held = {id(chunk): place for place, chunk in enumerate(found)}
+    added: dict[int, list[AnyChunk]] = {}
+    last = -1
+    for chunk in now:
+        if id(chunk) in stay:
+            last = max(last, held.get(id(chunk), -1))
+        else:
+            added.setdefault(last, []).append(chunk)
+    merged = list(added.get(-1, ()))
+    for place, chunk in enumerate(found):
+        merged.append(chunk)
+        merged += added.get(place, ())
+    return merged
 
 
 def _only_chunk(group: GroupChunk) -> Chunk:
     chunk = group.chunks[0]
     assert isinstance(chunk, Chunk)  # FREF and FRDI groups hold one data chunk
     return chunk
-
-
-def _store_reference_path(chunk: Chunk, with_depth: bool, value: str) -> None:
-    reference = decode_reference_chunk(chunk.data, with_depth)
-    file_type = file_type_for(value, reference.file_type)
-    chunk.data = encode_reference_chunk(
-        reference._replace(path=value, file_type=file_type), with_depth
-    )

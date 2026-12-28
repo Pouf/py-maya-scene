@@ -260,15 +260,8 @@ def read_edits(
         edits = []
         for _ in range(words.count()):
             kind = words.integer()
-            side = None
-            if kind == 5:
-                side = words.integer()
-                strings_count = 6 if side == 0 else 4
-            elif kind in sc.REFERENCE_EDIT_STRINGS:
-                strings_count = sc.REFERENCE_EDIT_STRINGS[kind]
-            else:
-                raise ValueError(f"unknown reference edit kind {kind} in {owner}")
-            strings = [string() for _ in range(strings_count)]
+            side = words.integer() if kind == 5 else None
+            strings = [string() for _ in sc.edit_roles(kind, side)]
             edits.append(sc.ReferenceEdit(kind, side, strings))
         groups.append((node, edits))
     split = next((i + 1 for i, (node, _) in enumerate(groups) if node == owner), 0)

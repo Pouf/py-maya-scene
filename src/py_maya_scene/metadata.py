@@ -107,6 +107,32 @@ class ContentTable:
     def text(self) -> str:
         return "\n".join(self._lines)
 
+    def add_reference(
+        self, node: str, path: str, resolved_path: str, codepage: str
+    ) -> ContentRow | None:
+        """Add the row of a reference after the others, None for a file with
+        no table."""
+        start = None
+        for index, line in enumerate(self._lines):
+            if line == f"structure {_TABLE}":
+                start = index + 1
+        if start is None:
+            return None
+        if self.rows:
+            start = self.rows[-1]._line + 1
+        tokens = [
+            quote(node),
+            '""',
+            quote(path),
+            str(path_crc(path, codepage)),
+            quote(resolved_path),
+            '"FileRef"',
+        ]
+        self._lines[start:start] = [str(len(self.rows)), " ".join(tokens)]
+        row = ContentRow(self, start + 1, tokens)
+        self.rows.append(row)
+        return row
+
     def remove(self, rows: Collection[ContentRow]) -> None:
         """Drop rows, each with the line of its number, and number the rows
         left again."""

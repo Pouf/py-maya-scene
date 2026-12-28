@@ -470,7 +470,9 @@ class Scene:
                 if node is None:
                     node = self._unstored.get(name)
                 if node is None:
-                    record = UnstoredNodeRecord(name, self._store_default)
+                    record = UnstoredNodeRecord(
+                        name, self._store_default, self._storage.internal_units
+                    )
                     node = self._unstored[name] = Node(record, self)
                 nodes.append(node)
             first = {id(node) for node in nodes}

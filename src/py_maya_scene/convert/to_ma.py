@@ -39,7 +39,7 @@ from ..mel import (
     raw_literal,
 )
 from ..resolvers.schema import DATA_TYPE_IDS
-from ..storage.ma import DT_NAMES, addattr_words
+from ..storage.ma import DT_NAMES, addattr_words, reference_words
 from ..storage.mb import MbAttribute
 from ..units import ANGLE_NAMES, LINEAR_NAMES, scene_value
 from .common import (
@@ -57,19 +57,28 @@ from .common import (
 )
 
 if TYPE_CHECKING:
-    from ..storage.mb import MbScene
+    from ..storage.mb import MbNode, MbScene
+    from ..units import Units
 
 
-def to_ma(mb: MbScene, name: str) -> bytes:
-    """A `.ma` file holding the scene of `mb`, `name` its file name."""
-    return _Writer(mb, name).write()
+def to_ma(mb: MbScene, name: str, units: Units | None = None) -> bytes:
+    """A `.ma` file holding the scene of `mb`, `name` its file name, in the
+    units of the scene or in others."""
+    return _Writer(mb, name, units or mb.units).write()
+
+
+def node_statements(node: MbNode, units: Units) -> list[str]:
+    """The statements of one node, in some units."""
+    writer = _Writer(node._storage, "", units)
+    writer.node(node._group)
+    return writer.lines
 
 
 class _Writer:
-    def __init__(self, mb: MbScene, name: str) -> None:
+    def __init__(self, mb: MbScene, name: str, units: Units) -> None:
         self.mb = mb
         self.name = name
-        self.units = mb.units
+        self.units = units
         self.version = mb.version
         self.lines: list[str] = []
 
@@ -143,18 +152,7 @@ class _Writer:
         chunk = group.chunks[0]
         assert isinstance(chunk, Chunk)
         ref = sc.decode_reference_chunk(chunk.data, with_depth)
-        words = ["file", f"-rdi {ref.depth}" if with_depth else "-r"]
-        if ref.flag == sc.RENAMING_PREFIX:
-            words.append(f"-dns -rpr {quote(ref.namespace)}")
-        else:
-            words.append(f"-ns {quote(ref.namespace)}")
-        if ref.deferred:
-            words.append("-dr 1")
-        words.append(f"-rfn {quote(ref.node)}")
-        if ref.options:
-            words.append(f"-op {quote(ref.options)}")
-        words += [f"-typ {quote(ref.file_type)}", quote(ref.path)]
-        self.add(" ".join(words))
+        self.add(reference_words(ref, with_depth))
 
     def instances(self, group: GroupChunk) -> None:
         for chunk in group.chunks:

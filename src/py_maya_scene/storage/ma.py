@@ -40,9 +40,14 @@ from ..binary.scene_chunks import (
     ADDED_TYPES,
     COMPOUND_TAGS,
     DATA_KINDS,
+    DEFAULT_NAMESPACE,
+    NAMESPACE,
+    RENAMING_PREFIX,
+    SHARED_NODES,
     AddedAttribute,
     Attr,
     DataValue,
+    ReferenceChunk,
     ReferenceEdits,
     float32_or_infinity,
     group_numbers,
@@ -67,6 +72,7 @@ from .base import (
     Replacer,
     SceneStorage,
     file_type_for,
+    merged_requires,
     remove_items,
 )
 
@@ -109,6 +115,8 @@ _LONG_FLAGS = {
     "-fmt": ("-format",),
     "-as": ("-asString",),
     "-scn": ("-scene",),
+    "-shd": ("-sharedNodes",),
+    "-srf": ("-sharedReferenceFile",),
 }
 # `setAttr` flags before the attribute, short spelling > long one. `-av` has no value
 _SETATTR_FLAGS = {
@@ -607,12 +615,13 @@ class MaAttribute(AttributeRecord):
             edit_texts = [tokens[p].text for p in positions]
             current, slots = read_edits(self._document, edit_texts)
             before, after = current.strings(), value.strings()
-            if len(before) != len(after):
-                # Edits came or went, the whole value is written again, with
-                # bare words where the file has some, as Maya wrote them
+            if _edits_layout(current) != _edits_layout(value):
+                # Edits came, went or moved, the whole value is written again,
+                # with bare words where the file has some, as Maya wrote them
                 # before 2024
                 bare = any(not quoted for _, quoted in slots)
                 words = edits_words(value, "2022" if bare else "2024")
+                words = self._document.encode(words)
                 text = self._document.statement(self._index)
                 first, last = tokens[positions[0]], tokens[positions[-1]]
                 rewritten = text[: first.start] + words + text[last.end :]
@@ -730,6 +739,8 @@ _GEOMETRY_READERS = {
 
 class MaNode(NodeRecord):
     """A `createNode` (or `select -ne`) statement and the statements after it."""
+
+    internal_units = False
 
     def __init__(
         self, document: Document, index: int, body: Sequence[int], storage: MaScene
@@ -910,7 +921,7 @@ class MaNode(NodeRecord):
                 return index, arguments
         return None
 
-    def add_typed(self, name: str, value_type: str, value: Any) -> None:
+    def add_typed(self, name: str, value_type: str, value: Any) -> AttributeRecord:
         document = self._document
         if value_type == "matrix":
             words = matrix_words(value)
@@ -918,11 +929,17 @@ class MaNode(NodeRecord):
             words = array_words(value_type, value)
         elif value_type == "componentList":
             words = strings_words(value)
+        elif value_type == "stringArray":
+            words = document.encode(strings_words(value))
+        elif value_type == "dataReferenceEdits":
+            words = document.encode(edits_words(value, self._storage.version))
         else:
             raise NotImplementedError(f"storing {value_type} values")
         target = _literal(document, "." + name)
         text = document.newline + f'\tsetAttr {target} -type "{value_type}" {words};'
-        self._added.append(document.insert_after(self._last(False), text))
+        index = document.insert_after(self._last(False), text)
+        self._added.append(index)
+        return MaAttribute(document, index)
 
     def _alias_statement(self) -> int | None:
         document = self._document
@@ -1077,12 +1094,15 @@ class MaNode(NodeRecord):
         self._added.append(added)
 
     def copy_records(self, source: NodeRecord) -> None:
-        assert isinstance(source, MaNode)  # a record of this storage
+        assert isinstance(source, MaNode)  # a record of a `.ma` storage
         document = self._document
+        held = source._document
         for index in source._statements():
-            if document.command(index) not in ("addAttr", "setAttr"):
+            if held.command(index) not in ("addAttr", "setAttr"):
                 continue
-            text = document.statement(index)
+            text = held.statement(index)
+            if held.encoding != document.encoding:
+                text = document.encode(held.decode(text))
             added = document.insert_after(self._last(False), text)
             self._added.append(added)
 
@@ -1199,6 +1219,15 @@ class MaNode(NodeRecord):
             )
         ]
 
+    def edit_attributes(self) -> list[AttributeRecord]:
+        document = self._document
+        return [
+            MaAttribute(document, index)
+            for index in self._statements()
+            if document.command(index) == "setAttr"
+            and document.contains(index, '-type "dataReferenceEdits"')
+        ]
+
     def add_record(
         self,
         name: str,
@@ -1283,6 +1312,31 @@ class MaNode(NodeRecord):
         return found
 
 
+# What a `file` statement calls the name the nodes of a reference take
+_REFERENCE_FLAGS = {
+    RENAMING_PREFIX: "-rpr",
+    NAMESPACE: "-ns",
+    DEFAULT_NAMESPACE: "-dns -rpr",
+}
+
+
+def reference_words(reference: ReferenceChunk, with_depth: bool) -> str:
+    """The `file -rdi` statement of a reference, or its `file -r` one."""
+    words = ["file", f"-rdi {reference.depth}" if with_depth else "-r"]
+    words.append(f"{_REFERENCE_FLAGS[reference.flag]} {quote(reference.namespace)}")
+    if reference.deferred or not with_depth:
+        words.append("-dr 1")
+    words.append(f"-rfn {quote(reference.node)}")
+    if reference.options:
+        words.append(f"-op {quote(reference.options)}")
+    for kind in reference.shared:
+        words.append(f"-shd {quote(SHARED_NODES[kind])}")
+    if reference.shared_file:
+        words.append("-srf")
+    words += [f"-typ {quote(reference.file_type)}", quote(reference.path)]
+    return " ".join(words)
+
+
 class MaReference(ReferenceRecord):
     """A `file -rdi` statement; depth 1 also has a `file -r` statement."""
 
@@ -1294,18 +1348,54 @@ class MaReference(ReferenceRecord):
     def _value(self, flag: str) -> str | None:
         return _flag_text(self._document, self._document.tokens(self._index), flag)
 
+    def value(self) -> ReferenceChunk:
+        flag = RENAMING_PREFIX
+        if self._value("-ns") is not None:
+            flag = NAMESPACE
+        elif _has_flag(self._document, self._index, "-dns"):
+            flag = DEFAULT_NAMESPACE
+        shared = []
+        tokens = self._document.tokens(self._index)
+        for token, value in zip(tokens, tokens[1:]):
+            if _is_flag(token, "-shd"):
+                shared.append(SHARED_NODES.index(self._document.read(value.text)))
+        return ReferenceChunk(
+            self.depth,
+            self.path,
+            self.namespace,
+            flag,
+            self.deferred,
+            self.node,
+            self.options,
+            self.file_type,
+            tuple(shared),
+            _has_flag(self._document, self._index, "-srf"),
+        )
+
+    def _top_statements(self) -> list[int]:
+        """The `file -r` statements of the reference."""
+        if self.depth != 1:
+            return []
+        node = self.node
+        top = self._storage._top_references
+        return [i for i in top if _rfn(self._document, i) == node]
+
+    def store(self, value: ReferenceChunk) -> None:
+        document = self._document
+        value = value._replace(depth=self.depth)
+        for text in (value.path, value.namespace, value.node, value.options):
+            self._storage.check_text(text, False)
+        for index in [self._index, *self._top_statements()]:
+            start = document.tokens(index)[0].start
+            words = document.encode(reference_words(value, index == self._index))
+            document.replace(index, f"{document.statement(index)[:start]}{words};")
+
     @property
     def path(self) -> str:
         return self._document.read(self._document.tokens(self._index)[-1].text)
 
     def set_path(self, value: str) -> None:
-        indices = [self._index]
-        if self.depth == 1:
-            indices += [
-                i
-                for i in self._storage._top_references
-                if _rfn(self._document, i) == self.node
-            ]
+        indices = [self._index, *self._top_statements()]
         file_type = file_type_for(value, self.file_type)
         for index in indices:
             tokens = self._document.tokens(index)
@@ -1392,6 +1482,14 @@ class MaConnection(ConnectionRecord):
             },
         )
 
+    def set_next_available(self, value: bool) -> None:
+        document = self._document
+        words = [token.text for token in document.tokens(self._index)]
+        words = [word for word in words if word not in ("-na", "-nextAvailable")]
+        if value:
+            words.append("-na")
+        document.replace(self._index, f"{document.newline}{' '.join(words)};")
+
     def mentions(self, text: str) -> bool:
         return self._document.contains(self._index, self._document.encode(text))
 
@@ -1470,6 +1568,7 @@ class MaRelationship(RelationshipRecord):
 class MaScene(SceneStorage):
     """A `.ma` file."""
 
+    extension = ".ma"
     internal_units = False
 
     def __init__(self, data: bytes) -> None:
@@ -1485,6 +1584,7 @@ class MaScene(SceneStorage):
         self._instance_anchors: list[NodeRecord | None] = []
         self._file_info: list[int] = []
         self._requires: list[int] = []
+        self._plugins: list[Plugin] | None = None
         self._current_unit: int | None = None
         self._metadata: int | None = None
         # How many nodes name each name as their parent
@@ -1599,6 +1699,8 @@ class MaScene(SceneStorage):
 
     @property
     def plugins(self) -> list[Plugin]:
+        if self._plugins is not None:
+            return list(self._plugins)
         plugins = []
         for index in self._requires:
             tokens = self._document.tokens(index)
@@ -1619,7 +1721,31 @@ class MaScene(SceneStorage):
                     "".join(" " + t.text for t in tokens[1:-2]),
                 )
             )
-        return plugins
+        self._plugins = plugins
+        return list(plugins)
+
+    def adopt_plugins(self, source: SceneStorage) -> None:
+        document = self._document
+        held = {plugin.name: plugin for plugin in self.plugins}
+        for plugin in source.plugins:
+            requires = plugin.requires
+            own = held.get(plugin.name)
+            if own is not None:
+                requires = merged_requires(own.requires, requires)
+                if requires == own.requires:
+                    continue
+            version = plugin.version if own is None else own.version
+            words = [_literal(document, plugin.name), _literal(document, version)]
+            text = f"{document.newline}requires{requires} {' '.join(words)};"
+            if own is None:
+                index = document.insert_after(self._requires[-1], text)
+                self._requires.append(index)
+                continue
+            for index in self._requires:
+                tokens = document.tokens(index)
+                if document.read(tokens[-2].text) == plugin.name:
+                    document.replace(index, text)
+        self._plugins = None
 
     def nodes(self) -> list[NodeRecord]:
         return self._nodes
@@ -1709,6 +1835,42 @@ class MaScene(SceneStorage):
     def references(self) -> list[ReferenceRecord]:
         return self._references
 
+    def add_reference(
+        self, value: ReferenceChunk, after: ReferenceRecord | None
+    ) -> ReferenceRecord:
+        document = self._document
+        for text in (value.path, value.namespace, value.node, value.options):
+            self.check_text(text, False)
+        references = self._references
+        position = len(references)
+        if after is not None:
+            position = references.index(after) + 1
+        top = value.depth == 1
+
+        def add(last: int | None, with_depth: bool) -> int:
+            words = document.encode(reference_words(value, with_depth))
+            text = f"{document.newline}{words};"
+            if last is None:
+                return document.insert_first(text)
+            return document.insert_after(last, text)
+
+        last = cast(MaReference, references[position - 1])._index if position else None
+        record = MaReference(document, add(last, True), self)
+        references.insert(position, record)
+        if top:
+            last = self._top_references[-1] if self._top_references else record._index
+            self._top_references.append(add(last, False))
+        return record
+
+    def remove_references(self, records: Collection[ReferenceRecord]) -> None:
+        for record in records:
+            assert isinstance(record, MaReference)  # a record of this storage
+            for index in record._top_statements():
+                self._document.remove(index)
+                self._top_references.remove(index)
+            self._document.remove(record._index)
+        remove_items(self._references, records)
+
     def connections(self) -> list[ConnectionRecord]:
         if self._connection_records is None:
             self._connection_records = [
@@ -1794,6 +1956,14 @@ class MaScene(SceneStorage):
         self._instances.insert(place, added)
         self._instance_anchors.insert(place, after)
 
+    def remove_instances(self, records: Collection[InstanceRecord]) -> None:
+        for record in records:
+            assert isinstance(record, MaInstance)  # a record of this storage
+            self._document.remove(record._index)
+            spot = self._instances.index(record._index)
+            del self._instances[spot]
+            del self._instance_anchors[spot]
+
     def move_instances_last(self, records: Sequence[InstanceRecord]) -> None:
         document = self._document
         anchor, position = self._after_nodes()
@@ -1801,10 +1971,7 @@ class MaScene(SceneStorage):
         for record in records:
             assert isinstance(record, MaInstance)  # a record of this storage
             text = document.statement(record._index)
-            document.remove(record._index)
-            spot = self._instances.index(record._index)
-            del self._instances[spot]
-            del self._instance_anchors[spot]
+            self.remove_instances([record])
             index = document.append_after(anchor, text)
             place = self._instance_place(last)
             self._instances.insert(place, index)
@@ -1835,9 +2002,8 @@ class MaScene(SceneStorage):
                 f"{text!r} has characters code page {self.codepage} cannot hold"
             ) from None
 
-    def replace_strings(self, replace: Callable[[str], str]) -> int:
+    def swap_strings(self, replacer: Replacer) -> None:
         document = self._document
-        replacer = Replacer(replace, self._nodes)
         # New token texts by statement, written once every one is checked
         pending: dict[int, dict[int, str]] = {}
 
@@ -1878,16 +2044,19 @@ class MaScene(SceneStorage):
                 file_type = document.read(tokens[position].text)
                 store(index, position, file_type_for(path, file_type))
         nodes = cast(List[MaNode], self._nodes)
+        value_types: Collection[str] = _VALUE_TYPES
+        if replacer.names_only:
+            value_types = ("dataReferenceEdits",) if replacer.in_edits else ()
         for node in nodes:
             if not node.is_default:
                 for flag in ("-n", "-p"):
                     position = _flag_value(node._tokens(), flag)
                     if position is not None:
                         swap(node._index, position, replacer.node)
-            for index in node._statements():
+            for index in node._statements() if value_types else ():
                 if document.command(index) != "setAttr":
                     continue
-                if not any(document.contains(index, f'"{t}"') for t in _VALUE_TYPES):
+                if not any(document.contains(index, f'"{t}"') for t in value_types):
                     continue
                 parts = SetAttr(document, document.tokens(index))
                 value_type, positions = parts.value()
@@ -1923,15 +2092,35 @@ class MaScene(SceneStorage):
         for node in nodes:
             node._tokens_cache = None
         self._parents = None
-        return replacer.changed
 
     def to_bytes(self) -> bytes:
         return self._document.to_bytes()
+
+    def mark(self) -> tuple[()]:
+        # The document keeps what was edited apart
+        return ()
+
+    def changes_since(self, mark: tuple[()]) -> dict[int, str]:
+        return self._document.edits()
+
+    def bytes_without(self, changes: dict[int, str]) -> bytes | None:
+        return self._document.bytes_without(changes)
 
 
 # The statements of a mesh's geometry, which `.mb` keeps in one `MESH` chunk
 MESH_ATTRIBUTES = frozenset(("vt", "ed", "n", "fc", "cd", "cvd", "pd", "hfd"))
 _MESH_READS = MESH_ATTRIBUTES | {"uvst", "clst", "cuvs", "ccls", "gtag"}
+
+
+def _edits_layout(edits: ReferenceEdits) -> list[Any]:
+    """What reference edits are but for their texts."""
+    layout: list[Any] = []
+    for section in edits.sections:
+        groups = []
+        for _, group in section:
+            groups.append([(e.kind, e.side, len(e.strings)) for e in group])
+        layout.append(groups)
+    return layout
 
 
 class SetAttrStatement:
