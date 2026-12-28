@@ -66,7 +66,7 @@ def test_every_scene_has_answers() -> None:
     scenes = []
     for version in ("maya2022", "maya2025"):
         scenes += sorted(p.with_suffix("") for p in (SAMPLES / version).glob("*.mb"))
-    assert len(scenes) == 58
+    assert len(scenes) == 60
     answered = [
         p.with_name(p.name.replace(".commands.json", "")) for p in COMMAND_FILES
     ]

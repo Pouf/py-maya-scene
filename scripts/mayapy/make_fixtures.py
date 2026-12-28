@@ -1148,6 +1148,37 @@ for index in range(48):
     cmds.getAttr(driven + ".rotate")
 save("constraints")
 
+# prop: a file made to be referenced, with a hierarchy, added attributes, a
+# curve, a shader, a set and a reference of its own
+cmds.file(new=True, force=True)
+root = cmds.createNode("transform", name="root")
+ctl = cmds.createNode("transform", name="ctl", parent=root)
+tip = cmds.createNode("transform", name="tip", parent=ctl)
+cmds.setAttr(ctl + ".translate", 0, 2, 0)
+cmds.setAttr(tip + ".translate", 1, 0, 0)
+cmds.addAttr(ctl, longName="size", attributeType="double", keyable=True)
+cmds.addAttr(
+    ctl, longName="mode", attributeType="enum", enumName="off:on", keyable=True
+)
+cmds.addAttr(ctl, longName="label", dataType="string")
+cmds.setAttr(ctl + ".size", 1.5)
+cmds.setAttr(ctl + ".label", "low", type="string")
+cmds.connectAttr(ctl + ".size", tip + ".scaleX")
+crate = cmds.polyCube(name="crate", constructionHistory=False)[0]
+crate = cmds.parent(crate, ctl)[0]
+cmds.setKeyframe(crate + ".rotateZ", time=1, value=0)
+cmds.setKeyframe(crate + ".rotateZ", time=10, value=90)
+paint = cmds.shadingNode("lambert", asShader=True, name="paint")
+cmds.setAttr(paint + ".color", 0.25, 0.5, 0.75, type="double3")
+group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="paintSG")
+cmds.connectAttr(paint + ".outColor", group + ".surfaceShader")
+cmds.sets(crate, edit=True, forceElement=group)
+cmds.sets(ctl, tip, name="picks")
+cmds.file("$PY_MAYA_SAMPLES/ref_child.mb", reference=True, namespace="in")
+cmds.setAttr("in:refCube.translateX", 4)
+cmds.connectAttr(ctl + ".size", "in:refCube.scaleY")
+save("prop")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):
