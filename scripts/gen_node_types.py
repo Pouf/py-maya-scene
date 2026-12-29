@@ -95,7 +95,8 @@ def main(paths: list[str]) -> None:
     # Maya version > type name > parent type name
     parents_by_version: dict[str, dict[str, str]] = {}
     file_attributes: dict[str, set[tuple[str, str]]] = {}
-    short_names: dict[str, set[tuple[str, str]]] = {}
+    # Type name > (short name, long name) > the Maya versions with both
+    short_names: dict[str, dict[tuple[str, str], list[str]]] = {}
     default_nodes: dict[str, str] = {}
     # Maya version > type name > short name > spec entry
     specs_by_version: dict[str, dict[str, dict[str, list[Any]]]] = {}
@@ -112,7 +113,9 @@ def main(paths: list[str]) -> None:
         for name, pairs in found.file_attributes.items():
             file_attributes.setdefault(name, set()).update(pairs)
         for name, pairs in found.names.items():
-            short_names.setdefault(name, set()).update(pairs)
+            for long, short in pairs:
+                known = short_names.setdefault(name, {})
+                known.setdefault((short, long), []).append(version)
         specs = found.specs
         if specs:
             add_creation_values(specs, parents, Path(path))
@@ -146,13 +149,30 @@ def main(paths: list[str]) -> None:
                 parent_changes.setdefault(version, {})[name] = parent
 
     attribute_names = []
+    # Older version > type name > the names of the attributes a newer Maya renamed
+    renamed: dict[str, dict[str, list[str]]] = {}
     for name, pairs in sorted(short_names.items()):
-        # A short name two versions give to different attributes would be a guess
-        shorts = Counter(short for _, short in pairs)
+        # A short name a version gives to two attributes would be a guess
+        counts = Counter(
+            (short, version)
+            for (short, _), found_in in pairs.items()
+            for version in set(found_in)
+        )
+        doubled = {short for (short, _), count in counts.items() if count > 1}
+        # The newest long name last, the one the others are changes from
+        ordered = sorted(
+            pairs.items(), key=lambda pair: (versions.index(pair[1][-1]), pair[0][1])
+        )
+        longs = {short: long for (short, long), _ in ordered}
         kept = []
-        for long, short in sorted(pairs):
-            if long != short and shorts[short] == 1:
+        for (short, long), found_in in sorted(ordered, key=lambda pair: pair[0][::-1]):
+            if long == short or short in doubled:
+                continue
+            if longs[short] == long:
                 kept.append(f"{short} {long}")
+            else:
+                older = renamed.setdefault(found_in[-1], {})
+                older.setdefault(name, []).append(f"{short} {long}")
         if kept:
             text = " ".join(kept)
             attribute_names.append(f"    {name!r}: {text!r},")
@@ -196,10 +216,19 @@ def main(paths: list[str]) -> None:
         "",
         "# Type name > `short long` name pairs of the attributes it declares whose two",
         "# names differ, one string per type because strings import faster than tuples.",
-        "# Short names that Maya versions give to different attributes are left out.",
+        "# Short names a version gives to two attributes are left out.",
         "# A plugin may give an attribute the long name of another one of the type",
         "ATTRIBUTE_NAMES: dict[str, str] = {",
         *attribute_names,
+        "}",
+        "",
+        "# Older Maya version > type name > the same for the attributes a newer Maya",
+        "# gave another long name",
+        "ATTRIBUTE_NAME_CHANGES: dict[str, dict[str, str]] = {",
+        *(
+            f"    {version!r}: { {n: ' '.join(p) for n, p in sorted(types.items())}!r},"
+            for version, types in sorted(renamed.items())
+        ),
         "}",
         "",
         "# Name > type of the nodes every new scene starts with",

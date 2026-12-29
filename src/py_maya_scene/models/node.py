@@ -374,6 +374,12 @@ class Node:
         added = self._added(short_name)
         return None if added is None else self._record.added_attr(added.long_name)
 
+    def _short_name(self, name: str) -> str:
+        """`name` with each long name the file's Maya version gives an
+        attribute of the node made short."""
+        version = self.scene.version
+        return short_attribute_name(self.type, name, self._added_names, version)
+
     def attr(self, name: str) -> Attribute:
         """The attribute named `name`, by short or long names with indices
         (`tx`, `translate`, `pnts[3]`, `uvSet[0].uvSetName`), with the value
@@ -383,7 +389,7 @@ class Node:
         records. Attributes of node types the schema misses go by their
         stored name only.
         """
-        short = short_attribute_name(self.type, name, self._added_names)
+        short = self._short_name(name)
         head = root_name(short)
         if head not in self._specs() and "aal" in self._added_names.values():
             # An alias a blend shape or a constraint gives one of its plugs

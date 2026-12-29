@@ -225,6 +225,10 @@ def main(paths: list[str]) -> None:
     order, order_changes = versioned(order_by_version, versions)
     details, details_changes = versioned(details_by_version, versions)
     created, created_changes = versioned(created_by_version, versions)
+    for version in versions[:-1]:
+        # Types the older version lacks
+        for name in set(created) - set(created_by_version[version]):
+            created_changes.setdefault(version, {})[name] = ""
     wires, wires_changes = versioned(wires_by_version, versions)
     lines = [
         '"""What Maya node types hold that their schema dumps do not.',
@@ -267,7 +271,7 @@ def main(paths: list[str]) -> None:
         "# was not measured",
         *table("CREATED_NODES", created),
         "# Older Maya version > type name > the same there, where it differs from",
-        f"# Maya {versions[-1]}'s",
+        f"# Maya {versions[-1]}'s, empty for a type it lacks",
         *nested_table("CREATED_NODES_CHANGES", created_changes),
         "# Type name > the connections Maya makes to a new node of the type, as",
         "# the plug of a default node then the attribute of the new node, space",

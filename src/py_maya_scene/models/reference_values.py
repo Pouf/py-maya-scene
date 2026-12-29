@@ -68,7 +68,7 @@ def edit_name(attribute: Attribute) -> str:
     node = attribute.node
     added = {short: long for long, short in node._added_names.items()}
     path = _from_element(attribute._path)
-    return long_attribute_name(node.type, path_name(path), added)
+    return long_attribute_name(node.type, path_name(path), added, node.scene.version)
 
 
 def _from_element(path: list[Component]) -> list[Component]:

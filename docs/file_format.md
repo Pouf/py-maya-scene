@@ -1202,6 +1202,9 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
 - Two attributes of one type may share a long name. With Arnold loaded a
   mesh has `colors.colorR` (`clrr`) and Arnold's `color.colorR` (`scr`).
   Short names stay unique.
+- Some long names changed between versions. The target of a `blendMatrix`
+  has `useRotate` in Maya 2022 and `rotateWeight` in Maya 2025, both `rot`.
+  Each version finds its own names only, and files store the short ones.
 - `attributeQuery -keyable` and `-channelBox` give the state the attribute
   is declared with, `getAttr -keyable` and `listAttr -keyable` the state of
   the plug. The hard limits of an enum are its first and last fields.

@@ -156,8 +156,13 @@ def test_added_attributes(ext: str) -> None:
 def test_short_attribute_names() -> None:
     assert short_attribute_name("transform", "visibility") == "v"
     # `rot` is useRotate in Maya 2022 and rotateWeight in Maya 2024
-    assert short_attribute_name("blendMatrix", "useRotate") == "useRotate"
-    assert short_attribute_name("blendMatrix", "rotateWeight") == "rotateWeight"
+    for version, name, other in (
+        ("2022", "useRotate", "rotateWeight"),
+        ("2024", "rotateWeight", "useRotate"),
+    ):
+        short = short_attribute_name("blendMatrix", name, version=version)
+        assert short == "rot"
+        assert short_attribute_name("blendMatrix", other, version=version) == other
 
 
 def _sequences(scene: Scene) -> dict[str, bool]:

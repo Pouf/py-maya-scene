@@ -154,7 +154,8 @@ def attribute_details(node_type: str, version: str = "") -> dict[str, AttributeD
 @lru_cache(maxsize=None)
 def creation(node_type: str, version: str = "") -> Creation | None:
     """What `createNode` makes of `node_type` in the Maya `version` that
-    saved a file, None for a type that was not measured."""
+    saved a file, None for a type that version lacks or that was not
+    measured."""
     text = _changes(CREATED_NODES_CHANGES, version).get(node_type)
     if text is None:
         text = CREATED_NODES.get(node_type)
