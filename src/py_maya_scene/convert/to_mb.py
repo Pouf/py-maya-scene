@@ -456,10 +456,10 @@ class _Builder:
             edits, _ = read_edits(self.document, texts)
             return b"REFE", sc.encode_reference_edits(edits)
         if value_type == "nurbsCurve":
-            curve = read_curve(texts, self.units.centimetres)
+            curve = read_curve(self.document, texts, self.units.centimetres)
             return b"NRBC", geo.encode_nurbs_curve(curve)
         if value_type == "nurbsSurface":
-            surface = read_surface(texts, self.units.centimetres)
+            surface = read_surface(self.document, texts, self.units.centimetres)
             return b"NRBS", geo.encode_nurbs_surface(surface)
         if value_type == "lattice":
             return b"LATT", geo.encode_lattice(read_lattice(texts))

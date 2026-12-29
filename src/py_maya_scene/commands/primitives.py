@@ -139,7 +139,7 @@ def plane(
     rim_edges = sorted(index for _, found in named for index in found)
     named.append(("rim", rim_edges))
     listed = [(name, ranges("e", found)) for name, found in sorted(named)]
-    sections = geo.encode_mesh_tags(
+    sections = geo.encode_tags(
         [(name, sc.encode_components(texts, True)) for name, texts in listed]
     )
     return _mesh(points, edges, faces, spread, ids, sections), listed
@@ -303,7 +303,7 @@ def cube(
             spread += [single(column), 0.0, single(column), 0.25]
         ids = list(_CUBE_IDS)
     listed = [(name, [f"f[{face}]"]) for name, face in _CUBE_TAGS]
-    sections = geo.encode_mesh_tags(
+    sections = geo.encode_tags(
         [(name, sc.encode_components(texts, True)) for name, texts in listed]
     )
     return _mesh(points, edges, faces, spread, ids, sections), listed

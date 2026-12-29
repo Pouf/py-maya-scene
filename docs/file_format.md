@@ -541,6 +541,9 @@ in a hole, a rational trim curve and a reversed surface, in metres. Maya's
 The values match the `.ma` twins for all 1623 curves and 67 untrimmed
 surfaces of the fixture, probe and production twins.
 
+A curve or a surface with component tags has them after these values, in the
+same named `gtag` section as a mesh.
+
 ### Lattices (`LATT`)
 
 `-type "lattice"`: three u16 division counts (s, t, u), then x, y, z and a

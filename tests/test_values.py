@@ -34,7 +34,7 @@ from py_maya_scene.ascii.values import (
     trim_face_words,
 )
 from py_maya_scene.binary import geometry as geo
-from py_maya_scene.binary.scene_chunks import float32_or_infinity
+from py_maya_scene.binary.scene_chunks import encode_components, float32_or_infinity
 from py_maya_scene.mel import float_literal, number
 from py_maya_scene.storage.ma import MaScene, SetAttr
 
@@ -61,9 +61,9 @@ def _written(
     if value_type == "dataReferenceEdits":
         return edits_words(read_edits(document, texts)[0], version)
     if value_type == "nurbsCurve":
-        return curve_words(read_curve(texts, linear), linear)
+        return curve_words(read_curve(document, texts, linear), linear)
     if value_type == "nurbsSurface":
-        return surface_words(read_surface(texts, linear), linear)
+        return surface_words(read_surface(document, texts, linear), linear)
     if value_type == "nurbsTrimface":
         return trim_face_words(read_trim_face(texts, linear), linear)
     if value_type == "lattice":
@@ -133,6 +133,18 @@ def test_values_write_back_maya_words(path: Path) -> None:
         assert _same(ours, texts), f"{statement.name} {value_type}"
 
 
+def test_curve_keeps_its_component_tags() -> None:
+    words = '1 1 0 no 3 2 0 1 2 0 0 0 1 0 0 "gtag" 1 "tip" 1 "cv[1]"'
+    curve = read_curve(_DOCUMENT, words.split(), 1.0)
+    assert geo.decode_tags(curve.sections) == [
+        ("tip", encode_components(["cv[1]"], True))
+    ]
+    assert geo.decode_nurbs_curve(geo.encode_nurbs_curve(curve)) == curve
+    assert curve_words(curve, 1.0).split() == words.split()
+    with pytest.raises(ValueError):
+        geo.decode_nurbs_curve(geo.encode_nurbs_curve(curve)[:-1])
+
+
 @pytest.mark.parametrize("texts", [["0", "-1"], ["2", "0", "1"]])
 def test_sparse_list_with_bad_count_is_refused(texts: list[str]) -> None:
     with pytest.raises(ValueError):
@@ -142,12 +154,12 @@ def test_sparse_list_with_bad_count_is_refused(texts: list[str]) -> None:
 _DOCUMENT = Document(b'requires maya "2025";')
 # Values cut short, with counts that disagree with their words, or with words left over
 _DAMAGED: list[tuple[str, Callable[[], object]]] = [
-    ("curve cut", lambda: read_curve(["3", "1", "0", "no", "3"], 1.0)),
-    ("curve points", lambda: read_curve(["1", "1", "0", "no", "3", "2", "0", "1", "2", "0", "0", "0"], 1.0)),
-    ("curve dimension", lambda: read_curve(["1", "1", "0", "no", "0", "2", "0", "1", "0"], 1.0)),
-    ("curve rational word", lambda: read_curve(["1", "1", "0", "true", "1", "2", "0", "1", "2", "0", "1"], 1.0)),
+    ("curve cut", lambda: read_curve(_DOCUMENT, ["3", "1", "0", "no", "3"], 1.0)),
+    ("curve points", lambda: read_curve(_DOCUMENT, ["1", "1", "0", "no", "3", "2", "0", "1", "2", "0", "0", "0"], 1.0)),
+    ("curve dimension", lambda: read_curve(_DOCUMENT, ["1", "1", "0", "no", "0", "2", "0", "1", "0"], 1.0)),
+    ("curve rational word", lambda: read_curve(_DOCUMENT, ["1", "1", "0", "true", "1", "2", "0", "1", "2", "0", "1"], 1.0)),
     ("trim face flipped word", lambda: read_trim_face(["true", "0"], 1.0)),
-    ("surface cut", lambda: read_surface(["3", "3", "0", "0", "no", "2"], 1.0)),
+    ("surface cut", lambda: read_surface(_DOCUMENT, ["3", "3", "0", "0", "no", "2"], 1.0)),
     ("lattice cut", lambda: read_lattice(["2", "2"])),
     ("lattice points", lambda: read_lattice(["2", "2", "2", "8", "0", "0", "0"])),
     ("lattice left over", lambda: read_lattice(["2", "2", "2", "1", "0", "0", "0", "5"])),

@@ -981,12 +981,12 @@ def test_convert_reads_and_writes_mesh_values(text: bytes, tmp_path: Path) -> No
     assert mesh.vertex_creases == geo.ComponentData(3, [3], [0.5])
     assert mesh.invisible_faces == geo.ComponentData(1, [0], None)
     assert mesh.pins == [geo.ComponentData(2, [0, 1], [1.0, 0.5])]
-    tags = geo.decode_mesh_tags(mesh.sections)
+    tags = geo.decode_tags(mesh.sections)
     assert [(n, sc.decode_components(c)) for n, c in tags] == [
         ("corner", ["vtx[0:1]", "vtx[3]"])
     ]
     with pytest.raises(ValueError, match="cut short"):
-        geo.decode_mesh_tags(mesh.sections[:-4])
+        geo.decode_tags(mesh.sections[:-4])
     assert b'"verts" 4 0 0 0 10 0 0 10 10 0 0 10 0' in written
 
 

@@ -724,7 +724,7 @@ class MaAttribute(AttributeRecord):
         return self._document.contains(self._index, self._document.encode(text))
 
 
-def _read_lattice(texts: list[str], linear: float) -> geo.Lattice:
+def _read_lattice(document: Document, texts: list[str], linear: float) -> geo.Lattice:
     # Lattice points are in the lattice's own normalised space, with no unit
     return read_lattice(texts)
 
@@ -1117,7 +1117,7 @@ class MaNode(NodeRecord):
             statement = SetAttrStatement(document, document.tokens(index))
             if statement.name == "cc" and statement.value_type in _GEOMETRY_READERS:
                 texts = [token.text for token in statement.values]
-                return _GEOMETRY_READERS[statement.value_type](texts, linear)
+                return _GEOMETRY_READERS[statement.value_type](document, texts, linear)
             found = mesh.add(statement) or found
         return mesh.mesh(document, linear) if found else None
 
@@ -2302,6 +2302,6 @@ class MeshStatements:
             self.block("cvd", 3),
             self.block("hfd", 1),
             pins,
-            geo.encode_mesh_tags(tags),
+            geo.encode_tags(tags),
         )
         return mesh

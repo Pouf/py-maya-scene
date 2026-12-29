@@ -331,11 +331,44 @@ def _read_curve(words: Words, linear: float) -> geo.NurbsCurve:
     return geo.NurbsCurve(degree, spans, form, rational, dimension, knots, points)
 
 
-def read_curve(texts: list[str], linear: float) -> geo.NurbsCurve:
+def read_curve(document: Document, texts: list[str], linear: float) -> geo.NurbsCurve:
     words = Words(texts, "nurbsCurve value")
     curve = _read_curve(words, linear)
+    return curve._replace(sections=_read_tags(document, words))
+
+
+def _read_tags(document: Document, words: Words) -> bytes:
+    """The component tags a curve or a surface value ends with, if any."""
+    if words.at_end():
+        return b""
+    words.expect('"gtag"')
+    tags = _tags(document, words)
     words.end()
-    return curve
+    return tags
+
+
+def _tags(document: Document, words: Words) -> bytes:
+    """What follows `"gtag"`, a count, then per tag its name, a count and
+    its components."""
+    tags = []
+    for _ in range(words.count()):
+        name = document.read(words.word())
+        components = [document.read(words.word()) for _ in range(words.count())]
+        tags.append((name, sc.encode_components(components, True)))
+    return geo.encode_tags(tags)
+
+
+def _tag_lines(sections: bytes) -> list[str]:
+    """The `"gtag"` line of a geometry, then a line per tag."""
+    tags = geo.decode_tags(sections)
+    if not tags:
+        return []
+    lines = [f'"gtag" {len(tags)}']
+    for name, raw in tags:
+        components = sc.decode_components(raw)
+        words = [quote(name), str(len(components))] + [quote(c) for c in components]
+        lines.append(" ".join(words))
+    return lines
 
 
 def curve_words(curve: geo.NurbsCurve, linear: float) -> str:
@@ -345,10 +378,12 @@ def curve_words(curve: geo.NurbsCurve, linear: float) -> str:
     words += [str(len(curve.knots))] + [number_literal(k) for k in curve.knots]
     words.append(str(len(curve.points) // size))
     words += _point_words(curve.points, size, curve.dimension, linear)
-    return " ".join(words)
+    return " ".join(words + _tag_lines(curve.sections))
 
 
-def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
+def read_surface(
+    document: Document, texts: list[str], linear: float
+) -> geo.NurbsSurface:
     """A surface with no trim face, `.ma` gives them as `tf[n]` statements."""
     words = Words(texts, "nurbsSurface value")
     degree_u, degree_v, form_u, form_v = words.integers(4)
@@ -356,7 +391,7 @@ def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
     knots_u = words.counted()
     knots_v = words.counted()
     points = _points(words.counted(3 + rational), 3 + rational, 3, linear)
-    words.end()
+    sections = _read_tags(document, words)
     return geo.NurbsSurface(
         degree_u,
         degree_v,
@@ -370,6 +405,7 @@ def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
         knots_v,
         points,
         b"N",
+        sections,
     )
 
 
@@ -383,7 +419,7 @@ def surface_words(surface: geo.NurbsSurface, linear: float) -> str:
         words += [str(len(knots))] + [number_literal(k) for k in knots]
     words.append(str(len(surface.points) // size))
     words += _point_words(surface.points, size, surface.dimension, linear)
-    return " ".join(words)
+    return " ".join(words + _tag_lines(surface.sections))
 
 
 def read_trim_face(texts: list[str], linear: float) -> geo.TrimFace:
@@ -735,12 +771,7 @@ class _MeshValue(Words):
                     self.expect('"pin"')
                     pins.append(geo.ComponentData(2, indices, self.counted()))
             elif keyword == '"gtag"':
-                tags = []
-                for _ in range(self.count()):
-                    name = self.string()
-                    components = [self.string() for _ in range(self.count())]
-                    tags.append((name, sc.encode_components(components, True)))
-                sections = geo.encode_mesh_tags(tags)
+                sections = _tags(self.document, self)
             else:
                 raise NotImplementedError(f"mesh value word {keyword} in {self.where}")
         return geo.Mesh(
@@ -892,13 +923,9 @@ def _mesh_words(mesh: geo.Mesh, linear: float, where: str) -> str:
             lines += _wrapped(['"uv"', str(len(indices))], indices)
             literals = [float_literal(v) for v in block.values]
             lines += _wrapped(['"pin"', str(len(literals))], literals)
-    tags = geo.decode_mesh_tags(mesh.sections)
+    tags = _tag_lines(mesh.sections)
     if tags:
-        lines += ["", f'"gtag" {len(tags)}']
-        for name, raw in tags:
-            components = sc.decode_components(raw)
-            words = [quote(name), str(len(components))] + [quote(c) for c in components]
-            lines.append(" ".join(words))
+        lines += ["", *tags]
     return " \n" + "\n".join("\t\t" + line if line else line for line in lines)
 
 
