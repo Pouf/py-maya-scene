@@ -512,7 +512,10 @@ class Attribute:
 
     def _in_internal_multi(self) -> bool:
         """Whether the attribute is, or is in, a multi whose elements the node keeps:
-        the file leaves those out (mesh vertices, animation key tangents)."""
+        the file leaves those out (mesh vertices, animation key tangents).
+        It has the weights of a deformer, a missing one is the default."""
+        if self._path[0][0] == "wl":
+            return False
         specs = self.node._specs()
         for name, _ in self._path:
             spec = specs.get(name)

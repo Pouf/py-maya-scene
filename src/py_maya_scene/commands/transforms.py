@@ -169,9 +169,6 @@ def decompose(matrix: Sequence[float]) -> tuple[list[float], list[float], Matrix
     2022 and 2025."""
     rows = [list(matrix[row * 4 : row * 4 + 3]) for row in range(3)]
 
-    def dot(a: list[float], b: list[float]) -> float:
-        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
     def length(a: list[float]) -> float:
         return math.sqrt(dot(a, a))
 
@@ -239,6 +236,28 @@ def slerp(start: Quaternion, end: Quaternion, share: float, spin: int) -> Quater
         to_start * start[2] + to_end * end[2],
         to_start * start[3] + to_end * end[3],
     )
+
+
+def dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def between(start: Sequence[float], end: Sequence[float]) -> list[float]:
+    return [b - a for a, b in zip(start, end)]
+
+
+def distance(start: Sequence[float], end: Sequence[float]) -> float:
+    return math.sqrt(sum((a - b) ** 2 for a, b in zip(start, end)))
+
+
+def toward(start: Sequence[float], end: Sequence[float], part: float) -> list[float]:
+    return [a + part * (b - a) for a, b in zip(start, end)]
+
+
+def unit(vector: list[float]) -> list[float]:
+    """The vector with a length of 1, unless it has none."""
+    size = math.sqrt(dot(vector, vector))
+    return [number / size for number in vector] if size else vector
 
 
 def cross(a: list[float], b: list[float]) -> list[float]:

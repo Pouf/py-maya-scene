@@ -41,6 +41,7 @@ from .geometry import (
     stored,
     tweaks,
 )
+from .names import in_namespace
 from .node_edits import create_named
 from .nodes import _intermediate, is_a
 from .transforms import (
@@ -352,7 +353,7 @@ def deformed(
     scene = names.scene
     node, index = into or (create_named(names, wiring, kind, name), 0)
     stem = f"{shape.name.rpartition('|')[2]}Orig"
-    orig_name = scene._names().free(stem)
+    orig_name = in_namespace(names, scene._names().free(stem))
     orig = create_named(names, wiring, shape.type, orig_name, names.name(holder))
     if between is not None:
         between(node)
@@ -584,9 +585,10 @@ def cluster(
     made: dict[str, Node] = {}
 
     def handle(node: Node) -> None:
-        transform = create_named(
-            names, wiring, "transform", f"{names.name(node)}Handle"
-        )
+        above = names.name(node)
+        if names.namespace:
+            above = in_namespace(names, above.rpartition(":")[2])
+        transform = create_named(names, wiring, "transform", f"{above}Handle")
         made["transform"] = transform
         transform_name = names.name(transform)
         set_attr(wiring(), (f"{transform_name}.rotatePivot", *shown), {})
@@ -965,7 +967,7 @@ def lattice(
     made: dict[str, Node] = {}
 
     def frames(node: Node) -> None:
-        stem = names.name(node)
+        stem = in_namespace(names, names.name(node))
         for kind, part, matrix in (
             ("lattice", "Lattice", shaping),
             ("baseLattice", "Base", frame),

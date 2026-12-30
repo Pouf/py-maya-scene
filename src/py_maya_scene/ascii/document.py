@@ -310,6 +310,19 @@ class Document:
         """The text of a string literal or bare word, in the file's code page."""
         return self.decode(unquote(word) if word.startswith('"') else word)
 
+    def check_adoption(self, other: Document) -> None:
+        """Refuse a file with text the code page of this one cannot hold."""
+        if other.encoding == self.encoding:
+            return
+        for piece in other._pieces():
+            try:
+                self.encode(other.decode(piece))
+            except UnicodeEncodeError as problem:
+                text = problem.object[problem.start : problem.end]
+                raise NotImplementedError(
+                    f"text code page {self.encoding} cannot hold, {text!r}"
+                ) from None
+
     def _pieces(self) -> Iterator[str]:
         # Unedited runs of statements as single slices
         start = 0

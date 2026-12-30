@@ -35,7 +35,6 @@ from .geometry import (
     _sides,
     _uv_set,
     edit_points,
-    faces_of,
     has_history,
     point_at,
     points_of,
@@ -99,13 +98,25 @@ class Components(NamedTuple):
 def _corners(mesh: geo.Mesh) -> list[tuple[int, int]]:
     """The vertex and the face of each corner, face after face."""
     found = []
-    for face, loops in enumerate(faces_of(mesh)):
+    for face, loops in enumerate(geo.faces_of(mesh)):
         for loop in loops:
             found += [(vertex, face) for vertex in loop]
     return found
 
 
-def _sizes(found: Geometry, kind: str) -> tuple[int, ...]:
+def _faces_at(wiring: Wiring, node: Node) -> dict[int, list[tuple[int, int]]]:
+    """The corners of each vertex of a mesh with their faces."""
+
+    def work() -> dict[int, list[tuple[int, int]]]:
+        found: dict[int, list[tuple[int, int]]] = {}
+        for corner, (vertex, face) in enumerate(_corners(topology(wiring, node))):
+            found.setdefault(vertex, []).append((corner, face))
+        return found
+
+    return wiring.once(node, "faces at", work)
+
+
+def sizes(found: Geometry, kind: str) -> tuple[int, ...]:
     """How many components of a kind a geometry has, along each direction.
     A periodic curve or direction names its first points only by `cv`, and
     all those it stores by `cp`. Empty for a kind that is not worked out."""
@@ -119,7 +130,7 @@ def _sizes(found: Geometry, kind: str) -> tuple[int, ...]:
         if kind == "map":
             return (len(_uv_set(found, None)[0]) // 2,)
         if kind == "vtxFace":
-            return (*_sizes(found, "vtx"), *_sizes(found, "f"))
+            return (*sizes(found, "vtx"), *sizes(found, "f"))
     elif kind == ("pt" if isinstance(found, geo.Lattice) else "cp"):
         return tuple(count for count, _ in _sides(found))
     if isinstance(found, geo.NurbsCurve):
@@ -137,9 +148,9 @@ def _sizes(found: Geometry, kind: str) -> tuple[int, ...]:
 
 
 def counts_of(wiring: Wiring, shape: Node, kind: str) -> tuple[int, ...]:
-    """`_sizes` of the geometry a shape has."""
+    """`sizes` of the geometry a shape has."""
     meshed = _shape_type(shape) == "mesh"
-    return _sizes(topology(wiring, shape) if meshed else stored(wiring, shape), kind)
+    return sizes(topology(wiring, shape) if meshed else stored(wiring, shape), kind)
 
 
 def is_component(names: Names, text: str) -> bool:
@@ -196,10 +207,15 @@ def components(
             sides = bracket_sides(brackets[0])
             if sides and sides[0].isdigit() and int(sides[0]) >= counts[0]:
                 raise ValueError(f"No object matches name: {text}")
-            picked = []
-            for vertex, face in _corners(topology(wiring, node)):
-                if vertex in asked[0] and face in asked[1]:
-                    picked.append(vertex * counts[1] + face)
+            faces = _faces_at(wiring, node)
+            wanted = set(asked[1])
+            # In the order of the faces
+            corners = []
+            for vertex in set(asked[0]):
+                for corner, face in faces.get(vertex, ()):
+                    if face in wanted:
+                        corners.append((corner, vertex * counts[1] + face))
+            picked = [number for _, number in sorted(corners)]
         elif kind == "ep" and len(brackets) < len(counts):
             raise ValueError(f"No object matches name: {text}")
         elif len(brackets) == 1 and counts:

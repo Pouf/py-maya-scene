@@ -6,8 +6,9 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any, Callable
 
-from .edits import connect_attr, named, next_name, set_attr
+from .edits import connect_attr, default_name, named, set_attr
 from .flags import check_flags, strings
+from .names import in_namespace
 from .node_edits import create_named
 from .transforms import point, world_matrix
 
@@ -57,7 +58,7 @@ def ik_handle(
     set_attr(wiring(), (f"{name}.rootOnCurve", True), {})
     holder = chain[-2]
     effector = create_named(
-        names, wiring, "ikEffector", next_name(scene, "effector"), names.name(holder)
+        names, wiring, "ikEffector", default_name(names, "effector"), names.name(holder)
     )
     effector_name = names.name(effector)
     set_attr(wiring(), (f"{effector_name}.visibility", False), {})
@@ -79,7 +80,7 @@ def ik_handle(
         connect_attr(scene, wiring(), (source, destination), {})
     found = names.find(solver)
     if not found:
-        made = create_named(names, wiring, solver, solver)
+        made = create_named(names, wiring, solver, in_namespace(names, solver))
         connect_attr(
             scene,
             wiring(),

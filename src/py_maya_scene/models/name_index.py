@@ -1,10 +1,11 @@
-"""The nodes of a scene by name, its namespaces, and the numbers the names of
-both end with, since Maya gives no node the name of a namespace."""
+"""The nodes of a scene by name, its namespaces, and the numbers in the names
+of both, since Maya gives no node the name of a namespace."""
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left, insort
-from typing import TYPE_CHECKING, Collection, Dict, List
+from typing import TYPE_CHECKING, Collection, Dict, Iterable, List, Match, Tuple
 
 from ..data.node_types import DEFAULT_NODES
 
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
     from .node import Node
 
 _DIGITS = "0123456789"
+_RUNS = re.compile("[0-9]+")
 # Every scene has these two namespaces
 MAYA_SPACES = ("UI", "shared")
 
@@ -27,25 +29,49 @@ def joined(*spaces: str) -> str:
     return ":".join(space for space in spaces if space)
 
 
-class _Numbers:
-    """The numbers in use after one stem, those written with zeros in front
-    apart, each with its width."""
+# How a number in a name ranks for the next one, and its value and digits.
+# One written with fewer zeros in front comes before a higher one, and zeros
+# alone at the end of a name come last, the most zeros first.
+_Rank = Tuple[bool, int, int, int]
 
-    def __init__(self) -> None:
-        self.plain: list[int] = []
-        self.padded: list[tuple[int, int]] = []
 
-    def add(self, digits: str) -> None:
-        if _is_padded(digits):
-            insort(self.padded, (int(digits), len(digits)))
-        else:
-            insort(self.plain, int(digits))
+def _rank_of(run: Match[str]) -> _Rank:
+    digits = run.group()
+    number = int(digits)
+    zeros = len(digits) - len(str(number))
+    if not number and run.end() == len(run.string):
+        return False, zeros, number, len(digits)
+    return True, -zeros, number, len(digits)
 
-    def discard(self, digits: str) -> None:
-        if _is_padded(digits):
-            del self.padded[bisect_left(self.padded, (int(digits), len(digits)))]
-        else:
-            del self.plain[bisect_left(self.plain, int(digits))]
+
+class Numbers:
+    """The numbers in names, by what comes before them."""
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self._ranks: dict[str, list[_Rank]] = {}
+        for name in names:
+            for run in _RUNS.finditer(name):
+                self._ranks.setdefault(name[: run.start()], []).append(_rank_of(run))
+        for ranks in self._ranks.values():
+            ranks.sort()
+
+    def add(self, name: str) -> None:
+        for run in _RUNS.finditer(name):
+            insort(self._ranks.setdefault(name[: run.start()], []), _rank_of(run))
+
+    def discard(self, name: str) -> None:
+        for run in _RUNS.finditer(name):
+            ranks = self._ranks[name[: run.start()]]
+            del ranks[bisect_left(ranks, _rank_of(run))]
+
+    def highest(self, stem: str, without: str | None = None) -> _Rank | None:
+        """The last rank after a stem, that of the name `without` left out."""
+        ranks = self._ranks.get(stem, [])[-2:]
+        if without is not None and without.startswith(stem):
+            run = _RUNS.match(without, len(stem))
+            if run is not None and _rank_of(run) in ranks:
+                ranks.remove(_rank_of(run))
+        return ranks[-1] if ranks else None
 
 
 class NameIndex(Dict[str, List["Node"]]):
@@ -56,7 +82,7 @@ class NameIndex(Dict[str, List["Node"]]):
     def __init__(self, nodes: Collection[Node], kept: set[str]) -> None:
         super().__init__()
         self.kept = kept
-        self._numbers: dict[str, _Numbers] | None = None
+        self._numbers: Numbers | None = None
         # How many names are in each namespace and those under it
         self._spaces: dict[str, int] | None = None
         for node in nodes:
@@ -132,50 +158,37 @@ class NameIndex(Dict[str, List["Node"]]):
                 self._count(space, False)
 
     def numbered(
-        self, name: str, without: Node | None = None, besides: Collection[str] = ()
+        self,
+        name: str,
+        without: Node | None = None,
+        besides: Iterable[str] | Numbers = (),
     ) -> str:
         """The name Maya makes of one that is taken, with the number after
-        the highest one that ends such a name, whatever numbers are free
-        below. Names with zeros in front of their number count when there
-        are no others. Namespaces count as nodes do. `without` leaves out
-        the name of a node, `besides` counts more names."""
+        the highest one that follows it in a name, whatever comes after that
+        one and whatever numbers are free below. Names with zeros in front of
+        their number count when there are no others. Namespaces count as nodes
+        do. `without` leaves out the name of a node, `besides` counts more
+        names."""
         if self._numbers is None:
             held = self._held()
-            self._numbers = {}
-            for used in [*{*self, *DEFAULT_NODES}, *held, *self.kept]:
-                self._count(used, True)
+            self._numbers = Numbers([*{*self, *DEFAULT_NODES}, *held, *self.kept])
+        if not isinstance(besides, Numbers):
+            besides = Numbers(besides)
         stem = name.rstrip(_DIGITS)
-        numbers = self._numbers.get(stem) or _Numbers()
-        plain, padded = numbers.plain, numbers.padded
-        extra = _Numbers()
-        for other in besides:
-            if other.rstrip(_DIGITS) == stem != other:
-                extra.add(other[len(stem) :])
-        own = None if without is None else without.name
-        if own is not None and own.rstrip(_DIGITS) == stem != own:
-            if len(self.get(own, ())) == 1:
-                kept = _Numbers()
-                kept.plain, kept.padded = list(plain), list(padded)
-                kept.discard(own[len(stem) :])
-                plain, padded = kept.plain, kept.padded
-        highest = max(plain[-1:] + extra.plain[-1:], default=None)
-        if highest is not None:
-            return f"{stem}{highest + 1}"
-        widest = max(padded[-1:] + extra.padded[-1:], default=None)
-        if widest is not None:
-            return f"{stem}{widest[0] + 1:0{widest[1]}d}"
-        return f"{stem}1"
+        own = None
+        if without is not None and len(self.get(without.name, ())) == 1:
+            own = without.name
+        ranks = [self._numbers.highest(stem, own), besides.highest(stem)]
+        found = [rank for rank in ranks if rank is not None]
+        if not found:
+            return f"{stem}1"
+        _, _, highest, width = max(found)
+        return f"{stem}{highest + 1:0{width}d}"
 
     def _count(self, name: str, used: bool) -> None:
-        stem = name.rstrip(_DIGITS)
-        if self._numbers is None or stem == name:
+        if self._numbers is None:
             return
-        numbers = self._numbers.setdefault(stem, _Numbers())
         if used:
-            numbers.add(name[len(stem) :])
+            self._numbers.add(name)
         else:
-            numbers.discard(name[len(stem) :])
-
-
-def _is_padded(digits: str) -> bool:
-    return len(digits) > 1 and digits.startswith("0")
+            self._numbers.discard(name)

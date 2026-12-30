@@ -1208,6 +1208,80 @@ cmds.parent("b:root", shelf)
 cmds.sets("a:crate", floor, name="mine")
 save("stage")
 
+# modelling: meshes for the polygon commands, with what a change of their
+# faces has to keep
+cmds.file(new=True, force=True)
+cmds.shadingNode("lambert", asShader=True, name="paint")
+cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="paintSG")
+cmds.connectAttr("paint.outColor", "paintSG.surfaceShader")
+once = {"constructionHistory": False}
+# Quads with a border, two materials and a transform that is moved
+cmds.polyPlane(name="grid", width=4, height=3, sx=4, sy=3, **once)
+cmds.setAttr("grid.translate", 1, 2, 3)
+cmds.setAttr("grid.rotate", 0, 30, 0)
+cmds.sets("grid.f[4:7]", edit=True, forceElement="paintSG")
+# Two UV sets, two colour sets, creases, locked normals, soft and hard edges
+cmds.polyCube(name="box", sx=2, **once)
+cmds.polyUVSet("box", create=True, uvSet="second")
+cmds.polyUVSet("box", copy=True, uvSet="map1", newUVSet="second")
+cmds.polyUVSet("box", currentUVSet=True, uvSet="second")
+cmds.polyEditUV("box.map[0:5]", uValue=0.25, vValue=0.5)
+cmds.polyUVSet("box", currentUVSet=True, uvSet="map1")
+cmds.polyColorSet("box", create=True, colorSet="tint", representation="RGBA")
+cmds.polyColorPerVertex("box.vtx[0:4]", rgb=(1, 0.5, 0), alpha=0.5)
+cmds.polyColorSet("box", create=True, colorSet="mask", representation="RGB")
+cmds.polyColorPerVertex("box.vtxFace[2][0]", "box.vtxFace[7][2]", rgb=(0, 0.25, 1))
+cmds.polySoftEdge("box.e[0:7]", angle=180, **once)
+cmds.polyCrease("box.e[3]", value=2.5)
+cmds.polyCrease("box.vtx[7]", vertexValue=1.5)
+cmds.polyNormalPerVertex("box.vtx[0:1]", xyz=(0, 1, 0))
+cmds.setAttr("box.translateX", -4)
+cmds.delete("box", constructionHistory=True)
+# The same names of sets on a mesh a parent mirrors
+holder = cmds.createNode("transform", name="holder")
+cmds.setAttr("holder.scale", -1, 2, 1)
+cmds.setAttr("holder.translateZ", 5)
+cmds.polyPlane(name="mirrored", width=2, height=1, sx=2, sy=1, **once)
+cmds.parent("mirrored", "holder", relative=True)
+cmds.polyUVSet("mirrored", create=True, uvSet="third")
+cmds.polyUVSet("mirrored", copy=True, uvSet="map1", newUVSet="third")
+cmds.polyColorSet("mirrored", create=True, colorSet="tint", representation="RGB")
+cmds.polyColorPerVertex("mirrored.vtx[1:2]", rgb=(0.5, 0.5, 0))
+cmds.delete("mirrored", constructionHistory=True)
+# Three shells, a hidden face and materials per shell
+cmds.polyCube(name="partA", **once)
+cmds.polyPlane(name="partB", sx=2, sy=1, **once)
+cmds.move(3, 0, 0, "partB")
+cmds.polyPlane(name="partC", sx=1, sy=2, **once)
+cmds.move(0, 0, 4, "partC")
+cmds.polyUnite("partA", "partB", "partC", name="pieces", **once)
+cmds.move(1, 1, 1, "pieces")
+cmds.rotate(0, 45, 0, "pieces")
+cmds.sets("pieces.f[2]", "pieces.f[6:7]", edit=True, forceElement="paintSG")
+cmds.polyHole("pieces.f[1]", assignHole=True)
+cmds.delete("pieces", constructionHistory=True)
+# A concave face, triangles and a face with a hole in it
+corners = [(0, 0, 0), (3, 0, 0), (3, 0, 3), (1.5, 0, 1), (0, 0, 3)]
+cmds.polyCreateFacet(name="odd", point=corners, texture=1, **once)
+cmds.polyAppend("odd", append=[1, (5, 0.5, 1.5)], texture=1, **once)
+cmds.polyAppend("odd", append=[5, (5, 0.5, -2), (3.5, 0, -2)], texture=1, **once)
+corners = [(6, 0, 0), (10, 0, 0), (10, 0, 4), (6, 0, 4), ()]
+corners += [(7, 0, 1), (7, 0, 2), (8, 0, 2), (8, 0, 1)]
+cmds.polyCreateFacet(name="holed", point=corners, texture=1, **once)
+# Two faces side by side that share no vertex
+cmds.polyPlane(name="left", sx=1, sy=1, **once)
+cmds.polyPlane(name="right", sx=1, sy=1, **once)
+cmds.move(1, 0, 0, "right")
+cmds.polyUnite("left", "right", name="seam", **once)
+# Loops that close, poles, and a mesh with nothing but its faces
+cmds.polyCylinder(name="tube", sx=6, sy=3, sz=0, radius=1, height=3, **once)
+cmds.polyDelFacet("tube.f[18:19]", **once)
+cmds.polySphere(name="ball", sx=6, sy=4, **once)
+cmds.polyCube(name="crate", **once)
+cmds.sets("crate", edit=True, forceElement="paintSG")
+cmds.select(clear=True)
+save("modelling")
+
 
 # Maya's own renames of the scenes above: what py_maya_scene's renames must match
 def save_renamed(source, renames, name):

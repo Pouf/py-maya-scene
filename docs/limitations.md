@@ -156,8 +156,10 @@ everything Maya knows is in a file:
 - `listHistory` follows connections through what Maya says affects what
   for common node types, measured with `cmds.affects`, and through any
   connection of no message for the others. It lists the nodes past the first
-  in an order that may differ from Maya's. `-allConnections` with `-levels`
-  is refused.
+  in an order that may differ from Maya's. That order follows the session for
+  what one plug drives, so `-levels` with `-future` or `-allConnections` may
+  stop at another of those nodes. It refuses `-levels` with
+  `-allConnections` through animation layers.
 - `duplicate` and `delete -constructionHistory` keep what a history gives
   when it is made of a creator node this library computes (a `polyCube`,
   `polyPlane`, `polySphere` or `makeNurbCircle` with nothing connected into
@@ -167,9 +169,12 @@ everything Maya knows is in a file:
   their envelope, a state other than normal or passing the shape through, a
   skin cluster with a relative space, components or a scaled dual quaternion,
   a blend shape after the deformers or in tangent space, and part of a
-  large rotation of a cluster by the closest way. What a `deltaMush` gives is
-  refused, and so is a cluster made on it, whose pivot needs those points.
+  large rotation of a cluster by the closest way. A `deltaMush` is refused
+  with a `scale` that is not even, on a part of a mesh, on faces with holes,
+  and with a `distanceWeight` on edges of no length or so far from 0 that the
+  weights of a vertex cancel out.
   `duplicate` also refuses `-upstreamNodes`, instances, a deformed lattice,
+  the handle of a cluster that deforms a shape,
   and in Maya 2023 and 2024 a mesh whose creator gives it component tags,
   which Maya 2022 leaves out of the copy and Maya 2025 keeps. The copy of a
   driven node gets the values its connections give, as Maya with a viewport,
@@ -253,11 +258,53 @@ everything Maya knows is in a file:
   the length and writes nothing. `convertUnit` takes one value.
 - `reverseCurve`, `closeCurve` and `reverseSurface` refuse shapes with a
   history, tweaks or component tags and trimmed surfaces, and `closeCurve`
-  keeping the shape of the curve. `arclen` agrees with Maya to about seven
-  digits, to four in the worst case measured.
+  keeping the shape of the curve.
+- `polyUnite`, `polySeparate`, `polyDelFacet`, `polyMergeVertex`,
+  `polyMergeUV`, `polyNormal`, `polySoftEdge`, `polyNormalPerVertex`,
+  `polyTriangulate` and `polyCreateFacet` take `constructionHistory=False` only
+  and refuse a mesh with a history and an instanced one. They are measured in
+  Maya 2022 and 2025. Files of the versions between are refused where the two
+  differ, for `polyUnite` and for meshes with components in sets or tags.
+- `polyMergeVertex` refuses faces with holes and faces of more than four
+  sides that touch themselves once merged. When three vertices or more of
+  neighbouring faces merge into one, a UV or two can differ from Maya's.
+  `polyUnite` with `mergeUVSets` 2 can list the sets in another order.
+  `polyMergeUV` refuses UVs that are each near some of the others only, where
+  Maya's result depends on the one it starts from. `polyTriangulate` takes
+  triangles and quads, and refuses a quad folded on itself and one with a half
+  much smaller than the other, where Maya cuts off a corner by a rule that was
+  not found. `polyNormal` takes the mode 0 only. `polyNormalPerVertex` lets
+  normals go and reads them but sets none, and refuses vertices whose faces
+  are not one fan.
+  `polyCreateFacet` refuses `subdivision`. An empty `name` is refused.
+- `polyExtrudeFacet`, `polyExtrudeEdge` and `polySmooth` take
+  `constructionHistory=False` only. Extrusions know `localTranslateZ`,
+  `divisions`, `keepFacesTogether`, `smoothingAngle`, and `offset` for edges.
+  They refuse a twist, a taper, a thickness, a pivot or an `inputCurve`, faces
+  with holes and edges of more than two faces, `polyExtrudeEdge` also files of
+  Maya 2023 and 2024, faces that look opposite ways and a few rows that leave
+  an open border. Points are within 32 bit float rounding of Maya's. After an
+  `offset` along several edges in a row, one border edge can stay hard where
+  Maya leaves it smooth, by a rule that was not found.
+- `polySmooth` divides a whole mesh as Catmull and Clark do. It refuses some
+  of the faces only, creases, faces with holes or that look opposite ways, the
+  OpenSubdiv ways and `smoothUVs` with another `keepMapBorders` than 1.
+- The polygon commands refuse a mesh with pinned UVs whose UVs they change,
+  and a mesh of a referenced file.
+- `polySoftEdge` leaves an edge of three faces or more, and one its two faces
+  walk the same way, hard. In Maya the answer depends on what the session did
+  before.
+- A polygon command selects what it leaves in place of every other component
+  of the mesh. Maya keeps those of other kinds when they were selected after
+  points of the mesh had moved, or before `delete` took some of its faces.
+- Adding components to a set whose object group on that mesh was left empty is
+  refused. `sets -clear` drops such a group, where Maya keeps it.
+- `polyChipOff` is not handled.
+- `polyInfo` takes one mesh or component with `faceToVertex` or
+  `edgeToVertex`.
 - `polyEditUV` and `polyMoveVertex` refuse a mesh with a history.
   `polyMoveVertex` moves along the normals only, with
-  `constructionHistory=False`.
+  `constructionHistory=False`, and refuses faces that look opposite ways.
 - `colorManagementPrefs` reads `defaultColorMgtGlobals`. It turns colour
   management and the output transform on or off, and refuses a name of a
   space, a view or a configuration that is not the one in place, which
@@ -465,6 +512,8 @@ to them is saved as reference edits.
   file are refused.
   Animation layers, proxy attributes and sets of components on referenced
   shapes were not measured and are refused too.
+- The group `file -groupReference` makes keeps its pivots at the origin, with
+  a warning, when the box of what it holds cannot be worked out.
 - `file -reference -groupReference` needs a `-groupName`. `file -edit
   -namespace` refuses a namespace two references share and a reference in
   another namespace than the current one.
@@ -475,6 +524,16 @@ to them is saved as reference edits.
   names there and drops the parent edit once the node has another name.
 - After `file -importReference`, the file keeps the light links of the
   imported nodes, which Maya loses on saving.
+- `file -import` takes `.ma` and `.mb` files. It refuses the flags of edit
+  files (`-applyTo`), `-importFrameRate`, `-importTimeRange`, references in a
+  namespace the scene has, animation layers when the scene has some or with
+  `-renamingPrefix`, `-groupReference` of a file with references, nodes under
+  the default cameras, and a `-namespace` of several levels with a current
+  namespace.
+  When the scene has no `sceneConfigurationScriptNode`, the one of the file
+  brings its playback range.
+- `ls` of `-materials` or `-textures` with other types, and of
+  `-dependencyNodes` with a type, is refused.
 - Time values of placeholders are written in seconds as Maya does. Maya reads
   them back as frames.
 - Maya lists the edits of a connection made again in the order of the
@@ -536,7 +595,7 @@ nodes Maya would write.
   of the DAG gives the node's paths in the wrong order. Maya lists them in
   the order of the DAG, the model the stored parent first.
 
-- Reference nodes, referenced nodes and default nodes cannot be renamed.
+- Referenced nodes and default nodes cannot be renamed.
 - Node names inside the MEL of expressions and script nodes are only
   rewritten on request (`in_strings=True`), and a string that only looks like
   a node name is rewritten too.

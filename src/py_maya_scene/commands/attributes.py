@@ -32,6 +32,7 @@ from .nodes import (
     is_pattern,
     long_name,
     owner,
+    per_instance,
     spread,
     unaliased,
 )
@@ -794,6 +795,7 @@ _SEVERAL = (
     "mesh",
 )
 _ELEMENTS = re.compile(r"\[(?:\*|(\d+):(\d+))\]")
+_NOT_RETRIEVED = "The value for the attribute could not be retrieved."
 _ONE_ASKED = "Cannot evaluate more than one attribute."
 
 
@@ -814,9 +816,13 @@ def _get_several(
         if plug.node.type != first.node.type:
             if not (plug.node.is_transform and first.node.is_transform):
                 raise NotImplementedError(f"getAttr of {words[0]} and {words[1]}")
-    if _type_name(first) not in _SEVERAL:
-        raise NotImplementedError(f"getAttr of several {_type_name(first)}")
-    if _type_name(first) == "mesh" and not flags:
+    kind = _type_name(first)
+    if kind == "TdataCompound" and flags:
+        if flags.get("type"):
+            raise RuntimeError(_NOT_RETRIEVED)
+    elif kind not in _SEVERAL:
+        raise NotImplementedError(f"getAttr of several {kind}")
+    if kind == "mesh" and not flags:
         return None
     return _get_each(wiring, words, flags)
 
@@ -842,12 +848,18 @@ def elements_named(wiring: Wiring, name: str) -> list[str] | None:
     before, after = rest[: asked.start()], rest[asked.end() :]
     if _ELEMENTS.search(after) is not None:
         raise NotImplementedError(f"getAttr of {name}, elements of elements")
-    multi = _plug(wiring.names, f"{node_name}.{before}")
+    try:
+        multi = _plug(wiring.names, f"{node_name}.{before}")
+    except ValueError:
+        raise ValueError(f"No object matches name: {name}") from None
     indices = []
-    if multi._is_array():
+    each = per_instance(multi.node, multi._path[-1][0])
+    if multi._is_array() or each:
         first, last = asked.groups()
         if first is None:
-            indices = _indices(wiring, multi)
+            indices = _indices(wiring, multi) if multi._is_array() else []
+            if each and not indices:
+                indices = list(range(len(multi.node.paths)))
         else:
             indices = list(range(int(first), int(last) + 1))
     if not indices:

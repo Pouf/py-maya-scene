@@ -38,7 +38,7 @@ def _spaced(size: float, count: int, index: int) -> float:
     return single(-single(whole / 2) + single(index * single(whole / count)))
 
 
-def _mesh(
+def plain_mesh(
     points: list[float],
     edges: list[int],
     faces: list[int],
@@ -146,7 +146,7 @@ def plane(
     sections = geo.encode_tags(
         [(name, sc.encode_components(texts, True)) for name, texts in listed]
     )
-    return _mesh(points, edges, faces, spread, ids, sections), listed
+    return plain_mesh(points, edges, faces, spread, ids, sections), listed
 
 
 def direction(vector: tuple[float, ...]) -> tuple[float, float, float]:
@@ -401,7 +401,7 @@ def cube(
     sections = geo.encode_tags(
         [(name, sc.encode_components(texts, True)) for name, texts in listed]
     )
-    return _mesh(points, edges, faces, spread, ids, sections), listed
+    return plain_mesh(points, edges, faces, spread, ids, sections), listed
 
 
 def _cube_uvs(counts: tuple[int, int, int], uvs: int) -> tuple[list[float], list[int]]:
@@ -510,36 +510,41 @@ def circle(
     """The curve of `circle`, sizes in centimetres. Of degree 3 it is
     periodic, its control points out of the circle so the curve runs near
     it, of degree 1 an open polygon on it with knots at its corners'
-    distances along it."""
+    distances along one of radius 1."""
     side, up = _plane_sides(normal)
     if degree not in (1, 3) or sections < 3:
         raise NotImplementedError(f"circle of degree {degree} with {sections} sections")
     step = 2 * math.pi / sections
     corners = []
     if degree == 3:
-        reach = radius * 3 / (2 + math.cos(step))
+        radius *= 3 / (2 + math.cos(step))
         for index in range(sections + 3):
-            corners.append((reach, math.pi / 2 + (index - 1) * step))
+            angle = math.pi / 2 + (index - 1) * step
+            corners.append((math.cos(angle), math.sin(angle)))
     else:
-        for index in range(sections + 1):
-            corners.append((radius, math.pi / 2 + index * step))
+        # Turned step by step, a fit goes by the last digits of the sides
+        first, second = math.cos(math.pi / 2), math.sin(math.pi / 2)
+        across, along = 1.0, 0.0
+        for _ in range(sections + 1):
+            corners.append(
+                (first * across - second * along, first * along + second * across)
+            )
+            across, along = (
+                across * math.cos(step) - along * math.sin(step),
+                along * math.cos(step) + across * math.sin(step),
+            )
     points: list[float] = []
-    for reach, angle in corners:
-        x, y = reach * math.cos(angle), reach * math.sin(angle)
+    for x, y in corners:
+        x, y = radius * x, radius * y
         for axis in range(3):
             points.append(center[axis] + x * side[axis] + y * up[axis])
     if degree == 3:
         knots = [float(index) for index in range(-2, sections + 3)]
         return geo.NurbsCurve(3, sections, 2, False, 3, knots, points)
     knots = [0.0]
-    for index in range(sections):
-        here, there = (
-            points[index * 3 : index * 3 + 3],
-            points[index * 3 + 3 : index * 3 + 6],
-        )
-        knots.append(
-            knots[-1] + math.sqrt(sum((a - b) ** 2 for a, b in zip(here, there)))
-        )
+    for start, end in zip(corners, corners[1:]):
+        across, along = end[0] - start[0], end[1] - start[1]
+        knots.append(knots[-1] + math.sqrt(across * across + along * along))
     return geo.NurbsCurve(1, sections, 0, False, 3, knots, points)
 
 
@@ -640,4 +645,4 @@ def sphere(
             spread += [0.5, 0.0, 0.5, 1.0]
     else:
         ids = [-1] * len(ids)
-    return _mesh(points, edges, faces, spread, ids)
+    return plain_mesh(points, edges, faces, spread, ids)

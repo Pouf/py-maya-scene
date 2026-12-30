@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ..binary import geometry as geo
 from ..binary.scene_chunks import float32_or_infinity
 from ..binary.scene_chunks import float32_or_infinity as rounded
+from .component_sets import check_groups, groups_of, renew
 from .components import (
     components,
     holder_name,
@@ -18,23 +19,32 @@ from .components import (
     points_named,
 )
 from .edits import set_attr
-from .flags import check_flags, single, strings
+from .flags import check_flags, check_no_history, single, strings
 from .geometry import (
     _shape_named,
-    faces_of,
+    keep_colours,
     points_of,
     set_indices,
     sets_by_name,
     stored,
 )
-from .mesh_queries import _converted, _meshes_of
-from .transforms import cross, inverse, parent_matrix, point
+from .mesh_queries import converted, meshes_of
+from .polygons import Draft, hard_borders, looks, vertex_normals
+from .transforms import dot, inverse, parent_matrix, point, unit
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection
 
     from ..models.node import Node
+    from .components import Components, Counts
     from .connections import Wiring
+
+# What Maya answers an edit of a mesh whose shape is locked
+LOCKED_MESH = (
+    "Cannot change topology, poly mesh has allowTopologyModification attribute "
+    "set to false"
+)
+_WRONG_TYPE = "Current selection doesn't match required selection type."
 
 
 def uvs_named(
@@ -59,7 +69,7 @@ def uvs_named(
             continue
         numbers = list(picked)
         if kind != "map":
-            numbers = _converted(mesh, {kind: set(picked)}, "map", False, False)
+            numbers = converted(mesh, {kind: set(picked)}, "map", False, False)
         found.append((path, numbers))
     return found
 
@@ -151,6 +161,39 @@ def _moved(uv: list[float], flags: dict[str, Any]) -> list[float]:
 _NUMBERS = ("uValue", "vValue", "pivotU", "pivotV", "scaleU", "scaleV")
 
 
+def one_mesh(
+    wiring: Wiring, args: tuple[Any, ...]
+) -> tuple[Node, str, list[Components] | None]:
+    """The one mesh shape a polygon command is for, with its path and its
+    components named, None once the mesh itself is."""
+    names = wiring.names
+    words = strings(args)
+    if not words:
+        raise TypeError("Error retrieving default arguments")
+    chosen: dict[str, tuple[Node, list[Components] | None]] = {}
+    known: Counts = {}
+    for word in words:
+        if is_component(names, word):
+            (asked,) = components(wiring, [word], known)
+            if asked.node.type != "mesh":
+                raise RuntimeError(_WRONG_TYPE)
+            _, parts = chosen.setdefault(asked.path, (asked.node, []))
+            if parts is not None:
+                parts.append(asked)
+            continue
+        if "[" in word.partition(".")[2]:
+            raise ValueError(f"No object matches name: {word}")
+        meshes = meshes_of(names, word)
+        if not meshes:
+            raise RuntimeError(_WRONG_TYPE)
+        node, path = meshes[0]
+        chosen[path] = node, None
+    if len(chosen) > 1:
+        raise RuntimeError("Doesn't work with multiple objects selected.")
+    ((path, (node, parts)),) = chosen.items()
+    return node, path, parts
+
+
 def move_vertex(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> tuple[Node, list[str]]:
@@ -158,44 +201,23 @@ def move_vertex(
     world, the tweaks of the mesh put into its points. Returns the mesh and
     the names of the vertices, which Maya selects in place of its other
     components."""
-    check_flags("polyMoveVertex", flags, ("constructionHistory", "localTranslateZ"))
-    if flags.get("constructionHistory", True):
-        raise NotImplementedError("polyMoveVertex with history")
+    check_no_history("polyMoveVertex", flags, ("localTranslateZ",))
     names = wiring.names
-    words = strings(args)
-    if not words:
-        raise TypeError("Error retrieving default arguments")
-    chosen: dict[str, set[int] | None] = {}
-    for word in words:
-        if is_component(names, word):
-            (asked,) = components(wiring, [word])
-            if asked.node.type != "mesh":
-                raise RuntimeError(
-                    "Current selection doesn't match required selection type."
-                )
-            mesh = stored(wiring, asked.node)
-            had = chosen.setdefault(asked.path, set())
-            if had is not None:
-                had.update(point_numbers(mesh, asked))
-            continue
-        meshes = _meshes_of(names, word)
-        if not meshes:
-            raise RuntimeError(
-                "Current selection doesn't match required selection type."
-            )
-        chosen[meshes[0][1]] = None
-    if len(chosen) > 1:
-        raise RuntimeError("Doesn't work with multiple objects selected.")
-    ((path, vertices),) = chosen.items()
+    _, path, parts = one_mesh(wiring, args)
     node = _mesh_with_sets(wiring, path, "polyMoveVertex")
+    if node.locked:
+        raise RuntimeError(LOCKED_MESH)
     mesh = stored(wiring, node)
     assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
+    vertices: set[int] = set()
+    for part in parts or ():
+        vertices.update(point_numbers(mesh, part))
     if node.attr("pt").locked:
         raise NotImplementedError(
             f"polyMoveVertex of {node.name}, whose tweaks are locked"
         )
     found = [list(place) for place in points_of(node, mesh, True)]
-    picked = range(len(found)) if vertices is None else sorted(vertices)
+    picked = range(len(found)) if parts is None else sorted(vertices)
     distance = float(flags.get("localTranslateZ") or 0.0)
     if distance:
         distance *= node.scene.units.size("linear")
@@ -204,7 +226,9 @@ def move_vertex(
         world = []
         for place in found:
             world.append([rounded(number) for number in point(place, matrix)])
-        normals = _normals(world, faces_of(mesh), picked)
+        draft = Draft(mesh)
+        draft.points = world
+        normals = _normals(draft, picked)
         for index in picked:
             moved = []
             for number, slope in zip(world[index], normals[index]):
@@ -213,57 +237,40 @@ def move_vertex(
     numbers = []
     for place in found:
         numbers += place
+    groups = sorted(groups_of(wiring, node), key=lambda group: group.index)
+    check_groups(wiring, node, groups)
     uv, colour = _Sets(wiring, node, True), _Sets(wiring, node, False)
     plug = node.attr("pt")
     records = [record for record, _ in plug._records()]
     node.scene._remove_records(node, records)
     node.scene._set_mesh(
         node,
-        mesh._replace(points=numbers),
+        hard_borders(mesh)._replace(points=numbers),
         [uv.indices[kept[0]] for kept in mesh.uv_sets],
         [colour.indices[kept[0]] for kept in mesh.colour_sets],
     )
+    renew(wiring, node, groups, [group.picked or None for group in groups])
     holder = holder_name(names, node, path)
-    if vertices is None:
+    if parts is None:
         return node, [f"{holder}.vtx[*]"]
     return node, [f"{holder}.vtx[{index}]" for index in picked]
 
 
-def _normals(
-    places: list[list[float]], faces: list[list[list[int]]], picked: Iterable[int]
-) -> dict[int, list[float]]:
+def _normals(draft: Draft, picked: Collection[int]) -> dict[int, list[float]]:
     """The normals of vertices, those of the faces around weighted by their
-    angles."""
-    sums = {index: [0.0, 0.0, 0.0] for index in picked}
-    for loops in faces:
-        if not any(vertex in sums for loop in loops for vertex in loop):
-            continue
-        across = [0.0, 0.0, 0.0]
-        for loop in loops:
-            for before, after in zip(loop, loop[1:] + loop[:1]):
-                turn = cross(places[before], places[after])
-                across = [a + b for a, b in zip(across, turn)]
-        normal = _unit(across)
-        for loop in loops:
-            for position, vertex in enumerate(loop):
-                if vertex not in sums:
-                    continue
-                here = places[vertex]
-                sides = []
-                for other in (loop[position - 1], loop[(position + 1) % len(loop)]):
-                    side = [a - b for a, b in zip(places[other], here)]
-                    sides.append(_unit(side))
-                along = sum(a * b for a, b in zip(*sides))
-                angle = math.acos(max(-1.0, min(1.0, along)))
-                sums[vertex] = [a + angle * b for a, b in zip(sums[vertex], normal)]
-    return {index: _unit(total) for index, total in sums.items()}
-
-
-def _unit(vector: list[float]) -> list[float]:
-    size = math.sqrt(sum(number * number for number in vector))
-    if not size:
-        return [0.0, 0.0, 0.0]
-    return [number / size for number in vector]
+    angles, up the z axis for a vertex with no angle."""
+    found = {}
+    angles = vertex_normals(draft, [[1.0, 0.0, 0.0]] * len(draft.faces), picked)
+    for index, total in vertex_normals(draft, looks(draft), picked).items():
+        if not any(angles[index]):
+            found[index] = [0.0, 0.0, 1.0]
+        elif dot(total, total) < 1e-10:
+            raise NotImplementedError(
+                f"the normal of vertex {index}, whose faces look opposite ways"
+            )
+        else:
+            found[index] = unit(total)
+    return found
 
 
 # Colour set representations by name, as `polyColorSet` takes them
@@ -337,22 +344,8 @@ class _Sets:
         if not self.uv:
             for kept, index in zip(mesh.colour_sets, colour):
                 if kept[2] and kept[2] != self._colours(kept[0]):
-                    self._store_colours(index, kept)
+                    keep_colours(self.node, kept, index)
         self.node.scene._set_mesh(self.node, mesh, uv, colour)
-
-    def _store_colours(self, index: int, kept: geo.ColourSet) -> None:
-        """The colours of a set as the file holds them besides the mesh,
-        with as many numbers per colour as the set's representation."""
-        _, representation, colours, _ = kept
-        elements = []
-        for start in range(0, len(colours), 4):
-            colour = colours[start : start + 4]
-            if representation == 3:
-                colour = colour[:3]
-            elif representation == 1:
-                colour = colour[3:]
-            elements.append(tuple(colour))
-        self.node.attr(f"clst[{index}].clsp")._replace_elements(elements)
 
     def _colours(self, name: str) -> list[float]:
         for kept in self.mesh.colour_sets:
@@ -556,7 +549,7 @@ def uv_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
 def _corners(mesh: geo.Mesh, word: str) -> list[int]:
     """The vertex of each face corner, in the order colours are given."""
     corners = []
-    for face in faces_of(mesh):
+    for face in geo.faces_of(mesh):
         if len(face) != 1:
             raise NotImplementedError(
                 f"polyColorPerVertex of {word}, a mesh with holes"
@@ -664,5 +657,6 @@ def color_per_vertex(
         kept = colours[start + 3] if alpha is None else alpha
         colours[start : start + 4] = [*given, kept]
     listed[current] = (name, representation, colours, ids)
+    sets.mesh = hard_borders(mesh)
     sets.write(listed, current)
     return None

@@ -20,7 +20,7 @@ from ..storage import read_storage
 from ..storage.base import MAYA_FILE_TYPES
 from ..storage.ma import AddAttr, attr_from_addattr
 from .loaded import Loaded, Origin, Told, inward, outward
-from .name_index import joined
+from .name_index import Numbers, joined
 from .reference_values import apply_value, edit_name
 from .rename import spell_out
 
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from ..storage.base import ConnectionRecord, NodeRecord, SceneStorage
     from ..units import Units
     from .loaded import Changes, Cut
+    from .name_index import NameIndex
     from .node import Node
     from .reference import Reference
     from .scene import Scene
@@ -121,16 +122,37 @@ def _converted(storage: SceneStorage, units: Collection[Units]) -> SceneStorage:
     return in_format(storage, ".mb")
 
 
-def _kept_names(storages: list[SceneStorage]) -> set[str]:
-    """The nodes a referenced file shares with the scene, which keep their
+def put_under(scene: Scene, nodes: Iterable[Node], group: Node) -> None:
+    """Put the nodes under the world, among these, in a group."""
+    for node in nodes:
+        if node.is_dag and node.parent_name is None:
+            scene._reparent(node, group)
+
+
+def shared_names(scene: Scene) -> set[str]:
+    """The nodes a file shares with a scene it joins, which keep their
     names. Maya's default nodes, and the ones every scene has one of."""
     kept = set()
     created = set()
-    for storage in storages:
+    for storage in scene._storages():
         for record in storage.nodes():
             shared = record.is_default or record.shared
             (kept if shared else created).add(record.name)
     return kept | (set(DEFAULT_NODES) - created)
+
+
+def clashing(names: NameIndex, node: Node, name: str) -> list[Node]:
+    """The nodes that keep a node of a file from taking a name. DAG nodes of
+    one name live under different parents."""
+    others = names.get(name, [])
+    if not node.is_dag:
+        return others
+    top = node.parent_name is None
+    taken = []
+    for other in others:
+        if not other.is_dag or (top and other.parent_name is None):
+            taken.append(other)
+    return taken
 
 
 def _number_clashes(
@@ -141,25 +163,19 @@ def _number_clashes(
     go by their paths."""
     names = scene._names()
     within = inner._names()
-    own: set[str] = set()
+    own: Numbers | None = None
     shared = set()
     for node in inner.nodes:
         if node.name in kept:
             continue
         name = named(node.name)
-        others = names.get(name, [])
-        if node.is_dag:
-            top = node.parent_name is None
-            taken = []
-            for other in others:
-                if not other.is_dag or (top and other.parent_name is None):
-                    taken.append(other)
-            if len(taken) < len(others):
-                shared.add(node.name)
-            others = taken
-        if not others:
+        taken = clashing(names, node, name)
+        if len(taken) < len(names.get(name, [])):
+            shared.add(node.name)
+        if not taken:
             continue
-        own = own or {named(other) for other in within}
+        if own is None:
+            own = Numbers(named(other) for other in within)
         new = names.numbered(name, besides=own)
         start = len(name) - len(node.name)
         if start < 0 or name[start:] != node.name:
@@ -215,10 +231,12 @@ def load(
     above: tuple[Scene, ...] = (),
     place: tuple[str, ...] = (),
     strict: bool = True,
+    prepare: Callable[[Scene], None] | None = None,
 ) -> Loaded:
     """Load the reference of a reference node of the scene's own file, with
     those of its file that `choose` takes. `above` are the scenes that lead
-    to this one, see `load_all` for `strict`."""
+    to this one, see `load_all` for `strict`. `prepare` changes the scene of
+    the file before its nodes join this one."""
     reference = scene._reference_of(node)
     if reference.file_type not in ("", *MAYA_FILE_TYPES.values()):
         raise NotImplementedError(f"references of type {reference.file_type}")
@@ -230,7 +248,8 @@ def load(
     unedited = scene._unedited() if alone else None
     above = (*above, scene)
     file = referenced_file(scene, reference.path)
-    if any(_same_file(file, one.path) for one in above):
+    # An imported file can be the scene's own
+    if prepare is None and any(_same_file(file, one.path) for one in above):
         raise NotImplementedError(f"{file} references itself")
     try:
         data = file.read_bytes()
@@ -241,11 +260,13 @@ def load(
         inner = type(scene)(_converted(read_storage(data), units), file)
     except ValueError as problem:
         raise Unreadable(f"{file} cannot be read. {problem}") from None
-    if inner.references and reference.prefixed:
+    if inner.references and reference.prefixed and prepare is None:
         raise NotImplementedError("references of a file with a renaming prefix")
     left: set[str] = set()
     while not load_all(inner, left, choose, above, place, strict):
         inner = type(scene)(_converted(read_storage(data), units), file)
+    if prepare is not None:
+        prepare(inner)
     if opening:
         scene._note_file()
     loaded = _joined(scene, inner, node)
@@ -257,9 +278,7 @@ def load(
             loaded.late.add(value.node)
     group = scene._group_of(node)
     if group is not None:
-        for one in loaded.nodes:
-            if one.is_dag and one.parent_name is None:
-                scene._reparent(one, group)
+        put_under(scene, loaded.nodes, group)
     if _store_lines(scene, loaded.node, loaded):
         unedited = None
     _Edits(scene, loaded, len(above) > 1).apply()
@@ -367,7 +386,7 @@ def _joined(scene: Scene, inner: Scene, node: Node) -> Loaded:
     reference = scene._reference_of(node)
     value = reference._record.value()
     storages = inner._storages()
-    kept = _kept_names(storages)
+    kept = shared_names(inner)
     prefix = _prefix(reference, node.name.rpartition(":")[0])
     prefixed = reference.prefixed
 
@@ -387,7 +406,12 @@ def _joined(scene: Scene, inner: Scene, node: Node) -> Loaded:
     if prefix:
         for storage in storages:
             storage.rename_nodes(named, kept)
+    # The names of those that go, by record
+    shared = {}
     for storage in storages:
+        for record in storage.nodes():
+            if record.name in kept:
+                shared[id(record)] = record.name
         _drop_shared(storage, kept)
     scene._set_parts([], storages)
     by_record = {id(one._record): one for one in scene._nodes}
@@ -398,7 +422,8 @@ def _joined(scene: Scene, inner: Scene, node: Node) -> Loaded:
     def joined_node(held: Node) -> Node:
         """The node of the scene for one of the file, a node it shares with
         the scene too."""
-        found = by_record.get(id(held._record)) or scene._known(held.name)
+        key = id(held._record)
+        found = by_record.get(key) or scene._known(shared.get(key, held.name))
         if found is None:
             raise KeyError(held.name)
         return found

@@ -11,6 +11,7 @@ from ..resolvers.type_details import creation
 from .edits import (
     asked_name,
     connect_attr,
+    default_name,
     disconnect_attr,
     next_name,
 )
@@ -111,8 +112,11 @@ def create_named(
     name: str,
     parent: str | None = None,
 ) -> Node:
-    """The node `createNode` makes with a name, under the path of a parent."""
-    flags = {"name": name} if parent is None else {"name": name, "parent": parent}
+    """The node `createNode` makes with a name, given with its namespace,
+    under the path of a parent."""
+    flags = {"name": f":{name}"}
+    if parent is not None:
+        flags["parent"] = parent
     node = create_node(names.scene, names, wiring, (node_type,), flags)
     assert node is not None  # not a shared node
     return node
@@ -399,7 +403,7 @@ def parent(
             # A transform between the joint and its parent holds the scale
             # and shear the joint cannot
             path = None if target is None else target.path
-            name = next_name(scene, "transform")
+            name = default_name(names, "transform")
             above = create_named(names, wiring, "transform", name, path)
             write(wiring(), above, holder)
         was = node.parent

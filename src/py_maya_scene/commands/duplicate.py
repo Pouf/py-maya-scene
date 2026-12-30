@@ -13,7 +13,14 @@ from ..storage.base import RecordFlags
 from .attributes import resolved
 from .component_sets import copy_groups
 from .connections import instanced
-from .edits import _new_name, _used, connect_attr, given_by, next_name
+from .edits import (
+    _new_name,
+    _used,
+    connect_attr,
+    given_by,
+    next_name,
+    resolved_name,
+)
 from .flags import check_flags, strings
 from .geometry import history, keep_made, keep_tags, own_tags
 from .names import in_namespace
@@ -28,6 +35,8 @@ if TYPE_CHECKING:
     from .primitives import Created
 
 _FLAGS = ("name", "returnRootsOnly", "renameChildren", "parentOnly", "inputConnections")
+# Shapes whose copy brings a copy of their deformer
+_COPIED_ALONG = (("lattice", "ffd"), ("clusterHandle", "cluster"))
 
 
 def _copy_name(scene: Scene, names: Any, name: str) -> str:
@@ -219,7 +228,7 @@ def duplicate(
         # Nothing is copied when a node of what was asked cannot be
         for original in [root] if flags.get("parentOnly") else _below(root):
             for _, _, taker in wiring.entries(original):
-                if original.type == "lattice" and taker.node.type == "ffd":
+                if (original.type, taker.node.type) in _COPIED_ALONG:
                     # Maya copies the deformer too, for no shape
                     raise NotImplementedError(f"duplicate of {original.name}, in use")
             forms[id(original)] = scene._own_form(original)
@@ -374,7 +383,8 @@ def instance(
         # those of an unloaded reference alone
         driven = _driven(wiring, root, waiting=True)
         if given:
-            name = _free_name(scene, _new_name(names, str(given)), True, root.parent)
+            name = resolved_name(names, str(given), True, root.parent)
+            name = _free_name(scene, name, True, root.parent)
         holder = scene._create_node(root.type, name, root.parent)
         scene._copy_records(holder, form)
         for record in holder._record.attributes():

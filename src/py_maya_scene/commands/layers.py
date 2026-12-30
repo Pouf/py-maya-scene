@@ -58,7 +58,7 @@ class Blend(NamedTuple):
 
 
 def layers_of(wiring: Wiring) -> list[Node]:
-    return [node for node, _ in wiring.names.pick("*") if node.type == "animLayer"]
+    return [node for node in wiring.names.nodes if node.type == "animLayer"]
 
 
 def parent_layer(wiring: Wiring, layer: Node) -> Node | None:

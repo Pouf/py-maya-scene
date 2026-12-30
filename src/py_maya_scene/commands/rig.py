@@ -8,12 +8,15 @@ from __future__ import annotations
 import logging
 import math
 import re
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..models.name_index import joined
+from ..models.rename import taken_elsewhere
 from .attributes import get_attr, internal
 from .components import points_named
 from .connections import instanced
-from .edits import connect_attr, legal_name, named, next_name, set_attr
+from .edits import connect_attr, legal_name, named, next_name, resolved_name, set_attr
 from .flags import check_flags, one_string, single, strings
 from .geometry import deformed_shapes
 from .history import list_history
@@ -307,7 +310,8 @@ def make_joint(
         # Under the transform of a shape
         parent = parent.parent
     scene = names.scene
-    name = named(names, flags, in_namespace(names, "joint"))
+    resolve = partial(resolved_name, dag=True, parent=parent)
+    name = named(names, flags, in_namespace(names, "joint"), resolve)
     made = create_named(
         names, wiring, "joint", name, names.name(parent) if parent else None
     )
@@ -572,7 +576,7 @@ def list_cameras(
     check_flags("listCameras", flags, ("perspective", "orthographic"))
     names = wiring.names
     found = []
-    for node, _ in names.pick("*"):
+    for node in names.nodes:
         if not is_a(node, "camera") or node.parent is None:
             continue
         flat = bool(_value(wiring, node, "orthographic"))
@@ -596,23 +600,31 @@ def make_camera(
     base = str(flags.get("name") or "camera")
     stem = legal_name(base[:-1] if base.endswith("#") else base)
     scene = names.scene
-    # The transform takes the name without its digits and the next
-    # number, the shape the whole name, `Shape` and that number
-    transform = next_name(scene, in_namespace(names, stem.rstrip("0123456789")))
-    number = transform[len(transform.rstrip("0123456789")) :]
-    text = f"{base}Shape{number}"
-    shape = in_namespace(names, legal_name(text))
-    followed = f"{stem.rstrip('0123456789')}Shape{number}"
-    if legal_name(text) != text and legal_name(text) == followed:
-        # The shape has that name from its transform when Maya names it
-        after = int(next_name(scene, shape)[len(shape) - len(number) :])
-        shape = f"{shape[: -len(number)]}{max(after, int(number) + 1)}"
+    # The transform takes the name without its digits and a number, the shape
+    # the whole name, `Shape` and a number of its own
+    short = stem.rstrip("0123456789")
+    if base.startswith(":"):
+        transform = scene._names().free(f"{short}1")
+        shape = legal_name(f"{base}Shape1")
+    else:
+        transform = next_name(scene, joined(names.namespace, short))
+        number = int(transform[len(transform.rstrip("0123456789")) :])
+        followed = joined(names.namespace, f"{short}Shape{number}")
+        shape = joined(names.namespace, legal_name(f"{base}Shape"))
+        free = not taken_elsewhere(scene._names(), followed)
+        if free and base == joined(names.namespace, short):
+            shape = followed
+        else:
+            # Next to the name the shape had from its transform
+            besides = [followed if free else scene._names().free(followed)]
+            shape = scene._names().numbered(shape, besides=besides)
     holder = create_named(names, wiring, "transform", transform)
     made = create_named(names, wiring, "camera", shape, names.name(holder))
     _check_film_fit(flags)
     values = {k: v for k, v in flags.items() if k != "name"}
     _edit_camera(wiring(), made, values)
-    return [names.name(holder), names.name(made)]
+    # Maya gives the shape with no path, even when others share its name
+    return [names.name(holder), names.name(made).rpartition("|")[2]]
 
 
 def _locks(wiring: Wiring, node: Node) -> list[str]:
@@ -772,6 +784,9 @@ def transform_limits(
     if len(asked) != 1:
         raise NotImplementedError(f"transformLimits query of {asked}")
     (flag,) = asked
+    if flag.startswith("translation"):
+        # Maya answers in centimetres whatever the unit of the scene
+        return [internal(wiring, node.attr(name)) for name in _LIMITS[flag]]
     values = [_value(wiring, node, name) for name in _LIMITS[flag]]
     if flag.startswith("enable"):
         return [bool(value) for value in values]

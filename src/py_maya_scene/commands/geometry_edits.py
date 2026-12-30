@@ -11,7 +11,7 @@ from .attributes import _drivers, resolved
 from .components import components, point_numbers
 from .edits import (
     connect_attr,
-    next_name,
+    default_name,
     set_attr,
 )
 from .flags import check_flags, strings
@@ -385,7 +385,7 @@ def _mirrors(matrix: list[float]) -> bool:
 def _tweaks_out(wiring: Wiring, shape: Node, moved: dict[int, Point]) -> str:
     """Put the tweaks of a mesh in a new `polyTweak`. Returns its name."""
     names = wiring.names
-    name = next_name(names.scene, "polyTweak")
+    name = default_name(names, "polyTweak")
     made = create_named(names, lambda: wiring, "polyTweak", name)
     made.attr("uopa")._write(True)
     linear = shape.scene.units.size("linear")
@@ -404,7 +404,7 @@ def _history_frozen(wiring: Wiring, shape: Node, through: list[float]) -> None:
         return
     names = wiring.names
     kind = "transformGeometry"
-    name = next_name(names.scene, kind)
+    name = default_name(names, kind)
     made = create_named(names, lambda: wiring, kind, name)
     made.attr("transform")._store_data(through)
     _turn_over(shape, through)

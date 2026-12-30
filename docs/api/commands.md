@@ -34,7 +34,7 @@ scene.save_as("edited.ma")
 | `keyframe` | `query` with `timeChange`, `floatChange`, `valueChange`, `keyframeCount`, `indexValue`, `breakdown`, `name`, `eval`, `time`, `float`, `index`, `absolute`, `selected`, `attribute` |
 | `keyTangent` | `query` with `inTangentType`, `outTangentType`, `ix`, `iy`, `ox`, `oy`, `inAngle`, `outAngle`, `inWeight`, `outWeight`, `lock`, `weightLock`, `weightedTangents`, `time`, `float`, `index`, `absolute`, `attribute`, and `global` with `inTangentType`, `outTangentType`, `weightedTangents` |
 | `findKeyframe` | `which`, `time`, `curve`, `attribute` |
-| `listHistory` | `future`, `breadthFirst`, `pruneDagObjects`, `levels`, `leaf`, `interestLevel`, `allFuture`, `allConnections`, `historyAttr`, `fastIteration` |
+| `listHistory` | `future`, `breadthFirst`, `pruneDagObjects`, `levels`, `leaf`, `interestLevel`, `allFuture`, `allConnections`, `groupLevels`, `historyAttr`, `fastIteration` |
 | `skinCluster` | `query` with `influence`, `weightedInfluence`, `geometry`, `maximumInfluences`, `normalizeWeights`, `dropoffRate`, `skinMethod` |
 | `skinPercent` | `query` with `value`, `transform` |
 | `percent` | `query` with `value`, of a cluster or a delta mush |
@@ -65,6 +65,8 @@ scene.save_as("edited.ma")
 | `pointPosition` | `world`, `local` |
 | `polyEvaluate` | `vertex`, `edge`, `face`, `uvcoord`, `triangle`, `shell`, `uvShell`, `boundingBox`, `boundingBox2d`, `boundingBoxComponent2d`, `area`, `worldArea`, `faceComponent`, `vertexComponent`, `edgeComponent`, `uvComponent`, `uvsInShell`, `uvSetName`, `accurateEvaluation` with `boundingBox`, `area` or `worldArea` |
 | `polyListComponentConversion` | `fromVertex`, `fromEdge`, `fromFace`, `fromUV`, `fromVertexFace`, `toVertex`, `toEdge`, `toFace`, `toUV`, `toVertexFace`, `internal`, `border` |
+| `polyInfo` | `faceToVertex` or `edgeToVertex` |
+| `polyNormalPerVertex` | `query` with `normalXYZ`, `normalX`, `normalY`, `normalZ`, `freezeNormal` or `allLocked` |
 | `polyColorSet` | `query` with `allColorSets`, `currentColorSet`, `representation` |
 | `polyColorPerVertex` | `query` with `colorRGB`, `alpha` of one vertex |
 | `filterExpand` | `selectionMask` 9, 12, 28, 30, 31, 32, 34, 35 or 46, `expand`, `fullPath` |
@@ -132,7 +134,7 @@ scene.save_as("edited.ma")
 | `evaluationManager` | `mode` `off`, and `query` of `mode` and `enabled` |
 | `cycleCheck` | `evaluation` and its `query` |
 | `reference` | `isNodeReferenced` |
-| `file` | `reference` with `namespace`, `defaultNamespace`, `renamingPrefix`, `mergeNamespacesOnClash`, `deferReference`, `referenceNode`, `groupReference`, `groupName`, `returnNewNodes`, `loadReferenceDepth`, `type`, `options`; `loadReference` with `loadReferenceDepth`, `returnNewNodes`; `unloadReference`; `removeReference` and `importReference` with `referenceNode`; `cleanReference`; `edit` with `namespace`; `exportSelected`, `exportSelectedStrict` and `exportAll` with `type`, `force`, `preserveReferences`, `constructionHistory`, `channels`, `constraints`, `expressions`, `shader`, `options` |
+| `file` | `reference` with `namespace`, `defaultNamespace`, `renamingPrefix`, `mergeNamespacesOnClash`, `deferReference`, `referenceNode`, `groupReference`, `groupName`, `returnNewNodes`, `loadReferenceDepth`, `type`, `options`; `loadReference` with `loadReferenceDepth`, `returnNewNodes`; `unloadReference`; `removeReference` and `importReference` with `referenceNode`; `cleanReference`; `import` with `type`, `namespace`, `defaultNamespace`, `usingNamespaces`, `mergeNamespacesOnClash`, `renamingPrefix`, `renameAll`, `preserveReferences`, `loadNoReferences`, `loadReferenceDepth`, `groupReference`, `groupName`, `returnNewNodes`, `options`; `edit` with `namespace`; `exportSelected`, `exportSelectedStrict` and `exportAll` with `type`, `force`, `preserveReferences`, `constructionHistory`, `channels`, `constraints`, `expressions`, `shader`, `options` |
 | `referenceEdit` | `removeEdits` with `successfulEdits`, `failedEdits`, `editCommand`, `onReferenceNode` |
 | `pickWalk` | `direction` |
 | `objectCenter` | `gl`, `local`, `x`, `y`, `z` |
@@ -182,6 +184,19 @@ scene.save_as("edited.ma")
 | `ikHandle` | `startJoint`, `endEffector`, `name`, `solver` `ikRPsolver` or `ikSCsolver`, and `edit` with `enableHandles`, `disableHandles` |
 | `polyColorSet` | `create`, `delete`, `rename`, `copy`, `currentColorSet`, `colorSet`, `newColorSet`, `representation`, on a mesh with no history |
 | `polyUVSet` | `create`, `delete`, `rename`, `copy`, `currentUVSet`, `uvSet`, `newUVSet`, on a mesh with no history |
+| `polyUnite` | `name`, `mergeUVSets`, `centerPivot`, with `constructionHistory` off, as the ones below |
+| `polySeparate` | `name` |
+| `polyDelFacet` | faces, which `delete` takes too |
+| `polyMergeVertex` | `distance`, `alwaysMergeTwoVertices`, `texture`, `mergeUVs` |
+| `polyMergeUV` | `distance`, `uvSetName` |
+| `polyNormal` | `normalMode` 0 |
+| `polySoftEdge` | `angle` |
+| `polyNormalPerVertex` | `unFreezeNormal` |
+| `polyTriangulate` | triangles and quads |
+| `polyCreateFacet` | `point`, `name`, `texture` |
+| `polyExtrudeFacet` | `localTranslateZ`, `divisions`, `keepFacesTogether`, `smoothingAngle` |
+| `polyExtrudeEdge` | the same, `offset` |
+| `polySmooth` | `divisions`, `smoothUVs`, on a whole mesh |
 | `polyEditUV` | `uValue`, `vValue`, `angle`, `scaleU`, `scaleV`, `pivotU`, `pivotV`, `relative`, `uvSetName`, on a mesh with no history |
 | `polyMoveVertex` | `localTranslateZ` with `constructionHistory` off |
 | `reverseCurve`, `closeCurve` | `replaceOriginal`, `constructionHistory`, and `preserveShape` off to close a curve |

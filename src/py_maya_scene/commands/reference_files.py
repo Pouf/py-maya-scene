@@ -17,22 +17,21 @@ from ..binary.scene_chunks import (
 from ..models import referencing
 from ..models.loading import Unreadable, as_stored, expanded, load
 from ..models.name_index import joined
-from ..storage.base import MAYA_FILE_TYPES
 from .connections import instanced, plug_at
-from .display import join_layers
+from .display import group_of_file, join_layers
 from .edit_removal import free_placeholders
-from .edits import _kept, _unwire, drop_targets, given_by
+from .edits import _kept, _unwire, asked_name, drop_targets, given_by
 from .exports import EXPORT_FLAGS, export
 from .flags import check_flags, strings
+from .imports import IMPORT_FLAGS, import_file, legal
 from .names import in_namespace
-from .node_edits import (
-    create_named,
-)
 from .node_removal import delete_reference
 from .references import (
     Known,
+    absolute,
     file_names,
     find_reference,
+    maya_type,
     named_reference,
     shown_file,
 )
@@ -72,6 +71,7 @@ _ACTIONS = {
     "importReference": ("referenceNode",),
     "cleanReference": (),
     "edit": ("namespace",),
+    "import": IMPORT_FLAGS,
     "exportSelected": EXPORT_FLAGS,
     "exportSelectedStrict": EXPORT_FLAGS,
     "exportAll": EXPORT_FLAGS,
@@ -108,6 +108,10 @@ class ReferenceFiles(NamedTuple):
             if path is None:
                 raise RuntimeError("A file to reference must be named.")
             return self._create(path, flags)
+        if action == "import":
+            if path is None:
+                raise NotImplementedError("file -import of no file")
+            return import_file(self, path, flags)
         if action == "loadReference":
             return self._load(path, flags)
         if action == "unloadReference":
@@ -132,7 +136,7 @@ class ReferenceFiles(NamedTuple):
             raise RuntimeError(missing)
         return found[0]
 
-    def _new_names(self, before: set[int]) -> list[str]:
+    def new_names(self, before: set[int]) -> list[str]:
         """The nodes the scene has since, by name, those of the DAG by path."""
         found = []
         for node in self.scene._all_nodes():
@@ -140,7 +144,7 @@ class ReferenceFiles(NamedTuple):
                 found.append(node.path if node.is_dag else node.name)
         return sorted(found)
 
-    def _ids(self) -> set[int]:
+    def ids(self) -> set[int]:
         return {id(node) for node in self.scene._all_nodes()}
 
     def _free_space(self, name: str, above: str) -> str:
@@ -149,10 +153,8 @@ class ReferenceFiles(NamedTuple):
 
     def _create(self, path: str, flags: dict[str, Any]) -> Any:
         scene, names = self.scene, self.names
-        if "$" not in path and not os.path.isabs(path):
-            path = os.path.abspath(path).replace("\\", "/")
-        extension = os.path.splitext(path)[1].lower()
-        file_type = MAYA_FILE_TYPES.get(extension)
+        path = absolute(path)
+        file_type = maya_type(path)
         if file_type is None or flags.get("type") not in (None, file_type):
             raise NotImplementedError(f"a reference to {path}")
         stem = os.path.splitext(path.rpartition("/")[2])[0]
@@ -167,7 +169,7 @@ class ReferenceFiles(NamedTuple):
         if flag != NAMESPACE and flags.get("renamingPrefix"):
             # Maya names no node by it in the default namespace
             stem = str(flags["renamingPrefix"])
-        stem = _legal(stem)
+        stem = legal(stem)
         if space != ":":
             space = stem
         if flag == NAMESPACE and space != ":":
@@ -179,7 +181,7 @@ class ReferenceFiles(NamedTuple):
             name = scene._names().numbered(name)
         options = str(flags.get("options") or "")
         value = ReferenceChunk(1, path, space, flag, True, name, options, file_type)
-        before = self._ids()
+        before = self.ids()
         node = referencing.create(scene, name, value)
         if flag == NAMESPACE and space != ":":
             names.keep(f"{in_namespace(names, space).lstrip(':')}:")
@@ -204,20 +206,19 @@ class ReferenceFiles(NamedTuple):
         if flags.get("groupReference"):
             self._group(node, flags)
         if flags.get("returnNewNodes"):
-            return self._new_names(before)
+            return self.new_names(before)
         return shown_file(*find_reference(names, name))
 
     def _group(self, node: Node, flags: dict[str, Any]) -> None:
         """Put the nodes a reference has under the world in a group."""
         if not flags.get("groupName"):
             raise NotImplementedError("file -groupReference with no groupName")
-        name = str(flags["groupName"])
-        group = create_named(self.names, self.wiring, "transform", name)
+        name = asked_name(self.names, str(flags["groupName"]))
         loaded = self.scene._loaded_of(node)
+        nodes: list[Node] = []
         for reference in [] if loaded is None else loaded.family():
-            for one in reference.nodes:
-                if one.is_dag and one.parent_name is None:
-                    self.scene._reparent(one, group)
+            nodes += reference.nodes
+        group = group_of_file(self.names, self.wiring, nodes, name)
         self.scene._connect_names(f"{group.name}.msg", f"{node.name}.asn[0]")
         self.selection.take(group)
 
@@ -240,7 +241,7 @@ class ReferenceFiles(NamedTuple):
             elif another:
                 raise NotImplementedError("another file with no reference loaded")
             return None
-        before = self._ids()
+        before = self.ids()
         node = found.node
         if found.parent is not None:
             if another:
@@ -271,7 +272,7 @@ class ReferenceFiles(NamedTuple):
                 raise RuntimeError("Maya command error") from None
         self.selection.take()
         if flags.get("returnNewNodes"):
-            return self._new_names(before)
+            return self.new_names(before)
         found, _ = find_reference(self.names, node.name)
         return shown_file(found, found.value.path)
 
@@ -281,7 +282,7 @@ class ReferenceFiles(NamedTuple):
         given = None if path is None else re.sub(r"\{[0-9]+\}$", "", path)
         if given is None or given in (stored, expanded(stored)):
             return
-        if os.path.splitext(given)[1].lower() not in MAYA_FILE_TYPES:
+        if maya_type(given) is None:
             raise NotImplementedError(f"a reference to {given}")
         self.scene._reference_of(found.node).path = given
 
@@ -445,7 +446,7 @@ class ReferenceFiles(NamedTuple):
         if above != self.names.namespace:
             # Maya then puts the reference node in the current namespace too
             raise NotImplementedError(f"another namespace for {found.node.name}")
-        name = _legal(str(flags["namespace"]).rpartition(":")[2])
+        name = legal(str(flags["namespace"]).rpartition(":")[2])
         # The name it has is taken too
         free = self._free_space(name, above)
         # The empty namespaces in it stay behind
@@ -453,14 +454,6 @@ class ReferenceFiles(NamedTuple):
         for space in [one for one in index.kept if one.startswith(f"{old}:")]:
             index.forget(space)
         rename_space(self.names, old, joined(above, free))
-
-
-def _legal(name: str) -> str:
-    """The namespace Maya makes of a name."""
-    legal = re.sub(r"[^A-Za-z0-9_]", "_", name).lstrip("0123456789")
-    if not legal:
-        raise NotImplementedError(f"the namespace {name!r}")
-    return legal
 
 
 def _choice(depth: str | None, path: str, late: bool) -> Choose:

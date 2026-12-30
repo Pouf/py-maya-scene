@@ -782,14 +782,15 @@ class SceneStorage(ABC):
         """Add a node after the last node the file creates, a DAG node when
         `parent` is a name or `transform` says so."""
 
-    def adopt_node(self, record: NodeRecord) -> NodeRecord:
+    def adopt_node(self, record: NodeRecord, fresh: bool = False) -> NodeRecord:
         """Add a copy of a node of another file of this format, in the same
-        units."""
+        units, with a UUID of its own when it is `fresh`."""
+        uid = None if fresh else record.uuid
         added = self.add_node(
             record.type_name,
             record.name,
             record.parent_name,
-            record.uuid or str(uuid.uuid4()).upper(),
+            uid or str(uuid.uuid4()).upper(),
             record.is_transform,
             record.shared,
         )
@@ -797,6 +798,14 @@ class SceneStorage(ABC):
         if record.locked:
             added.set_locked(True)
         return added
+
+    def check_adoption(self, source: SceneStorage) -> None:
+        """Refuse what another file of this format has and this one cannot
+        take."""
+        if source.connections() and not self.connections():
+            raise NotImplementedError("a first connection")
+        if source.relationships() and not self.relationships():
+            raise NotImplementedError("a first relationship")
 
     @abstractmethod
     def adopt_plugins(self, source: SceneStorage) -> None:

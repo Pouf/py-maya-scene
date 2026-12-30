@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 from pathlib import Path
 from typing import Callable, Iterator
@@ -257,10 +258,24 @@ def test_round_trip_keeps_the_geometry(path: Path) -> None:
             # `.ma` to `.mb` puts them in the geometry too
             assert isinstance(again, geo.Mesh)
             again = again._replace(sections=b"")
+        if isinstance(value, geo.Mesh):
+            assert isinstance(again, geo.Mesh)
+            value = value._replace(sections=_no_kind(value.sections))
+            again = again._replace(sections=_no_kind(again.sections))
         if isinstance(value, geo.NurbsSurface) and isinstance(again, geo.NurbsSurface):
             # Trim curve points take a unit change, to the last bit
             value, again = _trims(value), _trims(again)
         assert _same(list(again), list(value)), key  # ty: ignore[invalid-argument-type]
+
+
+def _no_kind(sections: bytes) -> bytes:
+    """Component tags with those of no component as `.ma` writes them, which
+    does not say what kind they were of."""
+    tags = []
+    for name, components in geo.decode_tags(sections):
+        empty = re.fullmatch(rb"\x00{3}\x01CMD.\x00{4}", components)
+        tags.append((name, bytes(4) if empty else components))
+    return geo.encode_tags(tags)
 
 
 def _trims(surface: geo.NurbsSurface) -> tuple[geo.NurbsSurface, list[geo.TrimFace]]:

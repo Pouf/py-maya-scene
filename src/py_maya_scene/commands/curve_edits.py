@@ -3,27 +3,25 @@ and knots shapes store, measured in Maya 2022 and 2025."""
 
 from __future__ import annotations
 
-import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..binary import geometry as geo
 from .components import holder_name
-from .flags import check_flags, strings
+from .flags import FAILED, check_flags, check_no_history, strings
 from .geometry import (
     _controls,
     _shape_named,
     has_history,
     stored,
 )
-from .nurbs import bezier, homogeneous
+from .nurbs import bezier, homogeneous, segment_length
 from .transforms import parent_matrix, point
 
 if TYPE_CHECKING:
     from ..models.node import Node
     from .connections import Wiring
 
-# The steps a span is cut in to measure it
-_STEPS = 64
+_T = TypeVar("_T")
 
 
 def _one_shape(
@@ -41,7 +39,7 @@ def _one_shape(
     node, path = wiring.names.one((words or selected)[0])
     shapes = {child.type for child in node.children if child._is_shape}
     if node.type != kind and kind not in shapes:
-        raise RuntimeError(f"Command {command} failed. Open Script Editor for details.")
+        raise RuntimeError(FAILED.format(command))
     return _shape_named(wiring.names, path)
 
 
@@ -52,9 +50,14 @@ def _check(command: str, wiring: Wiring, shape: Node, flags: dict[str, Any]) -> 
         flags,
         ("constructionHistory", "replaceOriginal", "direction", "preserveShape"),
     )
-    name = f"{command} of {shape.name}"
     if flags.get("replaceOriginal") in (False, 0):
         raise NotImplementedError(f"{command} into another shape")
+    check_bare(command, wiring, shape)
+
+
+def check_bare(command: str, wiring: Wiring, shape: Node) -> None:
+    """Refuse to change the points of a shape that has history or tweaks."""
+    name = f"{command} of {shape.name}"
     if has_history(wiring, shape):
         # Maya adds a node to the history
         raise NotImplementedError(f"{name}, which has history")
@@ -67,7 +70,7 @@ def _mirrored(knots: list[float]) -> list[float]:
     return [ends - knot for knot in reversed(knots)]
 
 
-def _rows(points: list[float], size: int) -> list[list[float]]:
+def _rows(points: list[_T], size: int) -> list[list[_T]]:
     return [points[start : start + size] for start in range(0, len(points), size)]
 
 
@@ -202,11 +205,8 @@ def reverse_surface(
 def arclen(
     wiring: Wiring, args: tuple[Any, ...], selected: list[str], flags: dict[str, Any]
 ) -> float:
-    """The length of a curve in the world. Maya's own is within a ten
-    thousandth of it."""
-    check_flags("arclen", flags, ("constructionHistory",))
-    if flags.get("constructionHistory"):
-        raise NotImplementedError("arclen with history")
+    """The length of a curve in the world."""
+    check_no_history("arclen", flags, (), usual=False)
     shape, path = _one_shape("arclen", wiring, args, selected, "nurbsCurve")
     found = stored(wiring, shape)
     assert isinstance(found, geo.NurbsCurve)  # told by the type of the shape
@@ -217,38 +217,9 @@ def arclen(
         controls.append((place[0], place[1], place[2], weight))
     degree = found.degree
     points = bezier(found.knots, homogeneous(controls), degree)
+    spans = (len(points) - 1) // degree
     length = 0.0
     for start in range(0, len(points) - 1, degree):
-        length += _segment_length(points[start : start + degree + 1])
+        piece = points[start : start + degree + 1]
+        length += segment_length(piece, 1e-6 / spans)
     return length / shape.scene.units.size("linear")
-
-
-def _segment_length(points: list[list[float]]) -> float:
-    """The length of a Bezier segment, by Simpson's rule."""
-    total = 0.0
-    for step in range(_STEPS + 1):
-        weight = 1 if step in (0, _STEPS) else 4 if step % 2 else 2
-        total += weight * _speed(points, step / _STEPS)
-    return total / (3 * _STEPS)
-
-
-def _speed(points: list[list[float]], at: float) -> float:
-    """How fast a Bezier segment runs at a place from 0 to 1."""
-    degree = len(points) - 1
-    while len(points) > 2:
-        points = _halfway(points, at)
-    place = _halfway(points, at)[0]
-    squared = 0.0
-    for axis in range(3):
-        # The slope of a quotient, by the weight
-        slope = points[1][axis] - points[0][axis]
-        turn = points[1][3] - points[0][3]
-        squared += ((slope - place[axis] / place[3] * turn) / place[3]) ** 2
-    return degree * math.sqrt(squared)
-
-
-def _halfway(points: list[list[float]], at: float) -> list[list[float]]:
-    found = []
-    for before, after in zip(points, points[1:]):
-        found.append([a + (b - a) * at for a, b in zip(before, after)])
-    return found

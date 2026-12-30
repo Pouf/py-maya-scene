@@ -56,6 +56,10 @@ class Selected(NamedTuple):
     picked: Collection[int] = ()
     # The path an instanced node was selected by, empty for another one
     path: str = ""
+    # Whether they go by `[*]`, as a polygon command leaves all of a kind
+    whole: bool = False
+    # Whether each is named alone, as an edge extrusion leaves them
+    apart: bool = False
 
     def place(self) -> str:
         """The path the entry goes by, the first one of a node that lost the
@@ -63,6 +67,10 @@ class Selected(NamedTuple):
         return self.path if self.path in self.node.paths else self.node.path
 
     def texts(self) -> list[str]:
+        if self.whole:
+            return [f".{self.rest}[*]"]
+        if self.apart:
+            return [f".{self.rest}[{number}]" for number in self.picked]
         if self.counts:
             return [
                 f".{part}"
@@ -101,9 +109,16 @@ class Selection:
         self._entries = [entry for entry in self._entries if id(entry.node) in order]
         return self._entries
 
-    def texts(self, names: Names, once: bool = False) -> list[str]:
+    def texts(
+        self,
+        names: Names,
+        once: bool = False,
+        listed: bool = False,
+        full: bool = False,
+    ) -> list[str]:
         """The selection as Maya's names, with `once` a single name for the
-        components of one shape in a row."""
+        components of one shape in a row, and as `ls` gives them with
+        `listed`, whole paths with `full`."""
         found = []
         shape = None
         for entry in self.entries():
@@ -112,10 +127,12 @@ class Selection:
                 continue
             shape = held
             if held is not None:
-                name = holder_name(names, held, entry.place())
-                if _intermediate(held):
+                name = holder_name(names, held, entry.place(), full)
+                if _intermediate(held) and not listed:
                     # Its transform does not stand for it
                     name = names.name(held)
+            elif full:
+                name = entry.place()
             elif entry.path:
                 name = names.name(entry.node, entry.place())
             else:
@@ -158,6 +175,25 @@ class Selection:
             if not entry.component or entry.node is not shape:
                 kept.append(entry)
         self._entries = kept
+
+    def take_parts(
+        self,
+        shape: Node,
+        kind: str,
+        count: int,
+        picked: Collection[int] | None,
+        apart: bool = False,
+    ) -> None:
+        """Select components of a shape after the rest, of how many it had
+        when they were named, all of them for None."""
+        whole = picked is None
+        picked = range(count) if picked is None else picked
+        if not picked:
+            return
+        numbers = sorted(picked)
+        entry = Selected(shape, kind, True, (count,), numbers, whole=whole, apart=apart)
+        self._entries = [*self.entries(), entry]
+        self.keys.clear()
 
     def follow(self, copies: list[tuple[Node, Node, str]]) -> None:
         """Select the copies of the nodes that were selected, as `duplicate`
@@ -344,13 +380,15 @@ class _Gathering:
             return None if gone is None else ()
         taken: set[int] = set()
         for key in self._groups(entry):
-            numbers = self._found[key][1]
+            held, numbers = self._found[key]
             for number in entry.picked:
                 if number in numbers:
                     taken.add(number)
                     del numbers[number]
             if not numbers:
                 del self._found[key]
+            elif len(numbers) < len(held.picked):
+                self._found[key] = (held._replace(whole=False), numbers)
         return taken
 
     def add(self, entry: Selected, along: bool = False) -> None:

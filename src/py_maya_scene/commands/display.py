@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..dag_paths import parent_path
+from ..models.loading import put_under
 from .attributes import _drivers, holds, resolved
 from .boxes import center
 from .edits import (
-    _new_name,
+    asked_name,
     connect_attr,
+    default_name,
     disconnect_attr,
     named,
-    next_name,
     set_attr,
 )
 from .flags import check_flags, strings
+from .names import in_namespace
 from .node_edits import (
     create_named,
 )
@@ -25,9 +28,13 @@ from .node_removal import discard
 from .nodes import _intermediate, is_a, is_startup, plug_owners
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from ..models.node import Node
     from .connections import Wiring
     from .names import Names
+
+log = logging.getLogger(__name__)
 
 
 def _shared_parent(paths: list[str]) -> str | None:
@@ -71,11 +78,11 @@ def group(
         parent = _shared_parent([path for _, path in members])
     if not members:
         # An empty group is a null
-        name = named(names, flags, "null", True)
+        name = named(names, flags, "null", asked_name)
         return create_named(names, wiring, "transform", name, parent)
     # A box that cannot be worked out is refused before a node moves
     center(wiring(), members, parent)
-    name = named(names, flags, "group", True)
+    name = named(names, flags, "group", asked_name)
     group_node = create_named(names, wiring, "transform", name, parent)
     moved = [names.name(node) for node, _ in members]
     keep = {"relative": True} if flags.get("relative") else {}
@@ -87,10 +94,31 @@ def group(
         if not names.scene._child_nodes(group_node):
             names.scene._remove_nodes([group_node])
         raise
-    inside = [(node, node.path) for node, _ in members]
-    middle = center(wiring(), inside, group_node.path)
+    _center_pivots(names, wiring, group_node, [node for node, _ in members])
+    return group_node
+
+
+def _center_pivots(
+    names: Names, wiring: Callable[[], Wiring], group_node: Node, inside: list[Node]
+) -> None:
+    middle = center(wiring(), [(node, node.path) for node in inside], group_node.path)
     for attribute in ("rotatePivot", "scalePivot"):
         set_attr(wiring(), (f"{names.name(group_node)}.{attribute}", *middle), {})
+
+
+def group_of_file(
+    names: Names, wiring: Callable[[], Wiring], nodes: Iterable[Node], name: str
+) -> Node:
+    """The group `file -groupReference` makes of the nodes of a file that are
+    under the world, its pivots where `group` puts them."""
+    group_node = create_named(names, wiring, "transform", name)
+    put_under(names.scene, nodes, group_node)
+    inside = names.scene._child_nodes(group_node)
+    if inside:
+        try:
+            _center_pivots(names, wiring, group_node, inside)
+        except NotImplementedError as problem:
+            log.warning("The pivots of %s stay at the origin. %s", name, problem)
     return group_node
 
 
@@ -105,12 +133,16 @@ def space_locator(
     check_flags("spaceLocator", flags, ("name", "position"))
     if strings(args):
         raise NotImplementedError("spaceLocator of names")
-    scene = names.scene
     given = flags.get("name")
-    holder = create_named(
-        names, wiring, "transform", str(given) if given else next_name(scene, "locator")
-    )
-    shape_name = f"{holder.name}Shape" if given else next_name(scene, "locatorShape")
+    name = named(names, flags, "locator", asked_name)
+    holder = create_named(names, wiring, "transform", name)
+    if not given:
+        shape_name = default_name(names, "locatorShape")
+    elif names.namespace or str(given).startswith(":"):
+        # Without the number the transform got
+        shape_name = f"{name}Shape"
+    else:
+        shape_name = f"{holder.name}Shape"
     shape = create_named(names, wiring, "locator", shape_name, holder.path)
     if flags.get("position") is not None:
         plug = f"{names.name(shape)}.localPosition"
@@ -368,21 +400,15 @@ def create_display_layer(
     check_flags("createDisplayLayer", flags, ("name", "empty", "number", "noRecurse"))
     scene = names.scene
     manager, layers = _layers(names)
-    name = flags.get("name")
-    if not name:
-        # The first layer goes by the type's name, the others are numbered
-        name = (
-            "displayLayer"
-            if "displayLayer" not in scene._names()
-            else next_name(scene, "displayLayer")
-        )
-    else:
-        name = _new_name(names, str(name))
+    # The first layer goes by the type's name, the others are numbered
+    name = in_namespace(names, "displayLayer")
+    if flags.get("name") or "displayLayer" in scene._names():
+        name = named(names, flags, "displayLayer")
     members: list[Node] = []
     if not flags.get("empty"):
         # Before the layer is made, a name no node has makes none
         members = _members(names, strings(args), not flags.get("noRecurse"))
-    layer = create_named(names, wiring, "displayLayer", str(name))
+    layer = create_named(names, wiring, "displayLayer", name)
     links = wiring()
     _join_layer(links, manager, layer, flags.get("number"))
     order = 0

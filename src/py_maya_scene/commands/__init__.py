@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from . import (
     attributes,
     boxes,
+    component_sets,
     components,
     connections,
     constraint_edits,
@@ -34,6 +36,7 @@ from . import (
     nodes,
     placing,
     point_edits,
+    polygon_edits,
     reference_files,
     references,
     rig,
@@ -56,17 +59,18 @@ if TYPE_CHECKING:
     from ..models.node import Node
     from ..models.reference_values import Driven
     from ..models.scene import Scene
+    from .names import Named
 
 
 class Commands:
     """`maya.cmds` on a scene file, as in `scene.cmds.ls(type="mesh")`.
 
     Commands take the arguments and flags of `maya.cmds`, flags by long or
-    short name, and answer what Maya answers once it has opened the file
-    without loading its references. Edits change the scene as the same
-    command does in Maya, `Scene.save_as` writes them. Names come back as
-    Maya gives them, the shortest that names one node. A flag Maya has and
-    py_maya_scene does not handle yet raises `NotImplementedError`.
+    short name, and answer what Maya answers once it has opened the file.
+    Edits change the scene as the same command does in Maya, `Scene.save_as`
+    writes them. Names come back as Maya gives them, the shortest that names
+    one node. A flag Maya has and py_maya_scene does not handle yet raises
+    `NotImplementedError`.
     """
 
     def __init__(self, scene: Scene) -> None:
@@ -167,6 +171,9 @@ class Commands:
         if flags.pop("selection", False) or ordered:
             if args:
                 raise NotImplementedError("ls of names and the selection")
+            if not set(flags) - {"long"}:
+                full = bool(flags.get("long"))
+                return self._selection.texts(self._node_names(), listed=True, full=full)
             args = self._or_selected(())
             if not args:
                 return []
@@ -281,10 +288,23 @@ class Commands:
     def delete(self, *args: Any, **flags: Any) -> None:
         """Remove nodes, with what is under them, their connections and the
         nodes Maya deletes along, such as the animation curves of a deleted
-        node. The plugs they drove keep the values they gave."""
+        node. The plugs they drove keep the values they gave. Also removes
+        faces of meshes with no history."""
         flags = long_flags("delete", flags)
         args = self._or_selected(args)
         if not flags:
+            faces, args = polygon_edits.faces_named(self._node_names(), args)
+            if faces:
+                changes = []
+                for words in faces.values():
+                    changes.append(
+                        polygon_edits.without_faces(self._connections(), words)
+                    )
+                self.select(*chain(*faces.values()), deselect=True)
+                for change in changes:
+                    change()
+                if not args:
+                    return
             args = layer_edits.emptied(self._node_names(), self._connections, args)
         # The connections left keep the elements they had, as in Maya
         node_removal.delete(self._scene, self._connections(), args, flags)
@@ -416,6 +436,12 @@ class Commands:
         args = nodes.spread(names, args)
         return mesh_queries.poly_evaluate(self._connections(), selected, args, flags)
 
+    def polyInfo(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
+        """The vertices of the faces or the edges of a mesh, as text."""
+        flags = long_flags("polyInfo", flags)
+        args = self._or_selected(args)
+        return mesh_queries.poly_info(self._connections(), args, flags)
+
     def filterExpand(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
         """The objects and components given or selected of the kinds the
         `selectionMask` names, components one by one unless `expand` is off."""
@@ -462,6 +488,98 @@ class Commands:
         self._selection.drop_parts(shape)
         self.select(moved, add=True)
 
+    def _edit_mesh(
+        self,
+        command: str,
+        edit: Callable[..., polygon_edits.Left],
+        args: tuple[Any, ...],
+        flags: dict[str, Any],
+    ) -> None:
+        """Run a polygon command, and select what it leaves of the mesh in
+        place of its other components."""
+        flags = long_flags(command, flags)
+        args = self._or_selected(args)
+        left = edit(self._connections(), args, flags)
+        self._selection.drop_parts(left.node)
+        self._selection.take_parts(*left)
+
+    def _make(
+        self,
+        command: str,
+        make: Callable[..., list[str]],
+        args: tuple[Any, ...],
+        flags: dict[str, Any],
+    ) -> list[str]:
+        """Run a command that makes nodes, and select them."""
+        flags = long_flags(command, flags)
+        args = self._or_selected(args)
+        made = make(self._connections(), args, flags)
+        self.select(made)
+        return made
+
+    def polyDelFacet(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Remove faces of a mesh with no history. Needs
+        `constructionHistory` off, as the other polygon commands."""
+        self._edit_mesh("polyDelFacet", polygon_edits.delete_faces, args, flags)
+
+    def polyMergeVertex(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Merge the vertices of a mesh no further than `distance` from one
+        another."""
+        self._edit_mesh("polyMergeVertex", polygon_edits.merge_vertices, args, flags)
+
+    def polyMergeUV(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Merge the UVs of each vertex nearer than `distance`."""
+        self._edit_mesh("polyMergeUV", polygon_edits.merge_uvs, args, flags)
+
+    def polyNormal(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Turn faces over, with `normalMode` 0 or none."""
+        self._edit_mesh("polyNormal", polygon_edits.reverse, args, flags)
+
+    def polyNormalPerVertex(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """With `query`, the normals at the corners of vertices and which
+        are locked. Else unlock them with `unFreezeNormal`."""
+        flags = long_flags("polyNormalPerVertex", flags)
+        args = self._or_selected(args)
+        return polygon_edits.normal_per_vertex(self._connections(), args, flags)
+
+    def polySoftEdge(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Make edges soft where their faces turn by `angle` or less, hard
+        elsewhere."""
+        self._edit_mesh("polySoftEdge", polygon_edits.soften_edges, args, flags)
+
+    def polyExtrudeFacet(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Push faces of a mesh with no history along their normals, new faces
+        around them."""
+        self._edit_mesh("polyExtrudeFacet", polygon_edits.extrude_faces, args, flags)
+
+    def polyExtrudeEdge(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Add faces that grow from edges of a mesh with no history."""
+        self._edit_mesh("polyExtrudeEdge", polygon_edits.extrude_edges, args, flags)
+
+    def polySmooth(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Divide the faces of a mesh with no history and smooth it."""
+        self._edit_mesh("polySmooth", polygon_edits.smooth, args, flags)
+
+    def polyTriangulate(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Cut the quads of a mesh in triangles."""
+        self._edit_mesh("polyTriangulate", polygon_edits.triangulate, args, flags)
+
+    def polyUnite(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Make one mesh of several with no history, in place of them."""
+        return self._make("polyUnite", polygon_edits.unite, args, flags)
+
+    def polySeparate(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Make a mesh of each piece of a mesh with no history, in place of
+        it."""
+        return self._make("polySeparate", polygon_edits.separate, args, flags)
+
+    def polyCreateFacet(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Make a mesh of one face from its points."""
+        flags = long_flags("polyCreateFacet", flags)
+        made = [polygon_edits.create_facet(self._connections(), args, flags)]
+        self.select(made)
+        return made
+
     def xform(self, *args: Any, **flags: Any) -> Any:
         """With `query`, where a transform is in its parent, or in the world
         with `worldSpace`, its translation, rotation, scale, shear, pivots,
@@ -504,6 +622,8 @@ class Commands:
             # The new name of the node selected first
             args = (first, words[0])
         node = edits.rename(self._scene, names, args, flags, self._name_locked)
+        if node.type == "animLayer":
+            layer_edits.follow_name(self._connections(), node)
         return names.name(node, node.path if node.is_dag else node.name)
 
     def lockNode(self, *args: Any, **flags: Any) -> list[bool] | None:  # noqa: N802
@@ -526,7 +646,11 @@ class Commands:
             args = nodes.spread(names, args)
         else:
             args = tuple(self._selection.texts(names, once=True))
-        return nodes.list_relatives(names, args, flags, self._connections)
+
+        def members(holder: Node) -> tuple[list[Named], list[Named]]:
+            return component_sets.dag_members(self._connections(), holder)
+
+        return nodes.list_relatives(names, args, flags, members)
 
     def listConnections(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
         """The nodes connected to nodes or plugs, or with `plugs` the plugs.
@@ -1328,7 +1452,9 @@ class Commands:
         """Turn a curve with no history end for end."""
         flags = long_flags("reverseCurve", flags)
         selected = self._selection.texts(self._node_names())
-        return curve_edits.reverse_curve(self._connections(), args, selected, flags)
+        found = curve_edits.reverse_curve(self._connections(), args, selected, flags)
+        self.select(clear=True)
+        return found
 
     def closeCurve(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
         """Close a curve with no history, its first points repeated, or open
@@ -1336,7 +1462,9 @@ class Commands:
         off."""
         flags = long_flags("closeCurve", flags)
         selected = self._selection.texts(self._node_names())
-        return curve_edits.close_curve(self._connections(), args, selected, flags)
+        found = curve_edits.close_curve(self._connections(), args, selected, flags)
+        self.select(clear=True)
+        return found
 
     def reverseSurface(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
         """Turn a surface with no history around, or put u in place of v,

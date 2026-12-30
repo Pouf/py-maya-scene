@@ -9,7 +9,15 @@ from ..attribute_paths import leaf_name
 from .attributes import locked, resolved
 from .connections import Plug, instanced
 from .curves import _leaves
-from .edits import _new_name, _unwire, connect_attr, next_name, redrive, set_attr
+from .edits import (
+    _unwire,
+    connect_attr,
+    named,
+    next_name,
+    redrive,
+    resolved_name,
+    set_attr,
+)
 from .flags import check_flags, strings
 from .key_edits import _keyable
 from .layers import (
@@ -27,6 +35,7 @@ from .layers import (
     root_layer,
     sources,
 )
+from .names import in_namespace
 from .node_edits import (
     create_named,
 )
@@ -142,14 +151,10 @@ def _make(
     if above is None:
         if names.find(_BASE):
             raise NotImplementedError(f"animLayer next to a node named {_BASE}")
-        above = create_named(names, wiring, "animLayer", _BASE)
+        above = create_named(names, wiring, "animLayer", in_namespace(names, _BASE))
         above.attr("ovrd")._write(True)
-    if words:
-        name = _new_name(names, words[0])
-        if names.find(name):
-            name = next_name(names.scene, name)
-    else:
-        name = next_name(names.scene, "animLayer")
+    given = {"name": words[0]} if words else {}
+    name = named(names, given, "animLayer")
     layer = create_named(names, wiring, "animLayer", name)
     own, other = names.name(layer), names.name(above)
     place = wiring().free_element(above, "cdly")
@@ -182,15 +187,36 @@ def _blend_type(plug: Attribute) -> str:
     return _TYPES[kind]
 
 
-def _blend_name(plug: Attribute, layer: Node, turn: bool = False) -> str:
+def _blend_name(
+    plug: Attribute, layer: Node, turn: bool = False, spaces: bool = True
+) -> str:
+    """The name of a blend node, made with `spaces` of whole names, where the
+    namespace of the layer hides what comes before it."""
+
     def own(node: Node) -> str:
-        return node.name.rpartition("->")[2].rpartition(":")[2]
+        name = node.name.rpartition("->")[2]
+        return name if spaces else name.rpartition(":")[2]
 
     name = "rotate"
     if not turn:
         # An element goes by the name of its multi
         name = leaf_name(long_name(plug.node, plug.name))
     return f"{own(plug.node)}_{name}_{own(layer)}"
+
+
+def follow_name(wiring: Wiring, layer: Node) -> None:
+    """Name the blend nodes of a layer that was renamed as those of a new
+    layer, in the current namespace."""
+    names = wiring.names
+    for _, plug in members(wiring, layer):
+        channel = plug.node.attr(instanced(plug))
+        blend = blend_in(wiring, layer, channel)
+        if blend is None:
+            continue
+        turn = blend.node.type == _ROTATION
+        name = in_namespace(names, _blend_name(channel, layer, turn, False))
+        if blend.node.name != name:
+            blend.node.rename(names.scene._names().free(name))
 
 
 def _put_in(
@@ -237,6 +263,7 @@ def _new_blend(
 ) -> Node:
     """A blend node of a layer, with the weights the layer gives."""
     scene = names.scene
+    name = resolved_name(names, name)
     if names.find(name):
         name = next_name(scene, name)
     blend = create_named(names, wiring, node_type, name)

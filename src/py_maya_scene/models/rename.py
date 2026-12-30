@@ -110,9 +110,18 @@ def rename_node(
     """Rename `node` and rewrite every stored reference to it (see `Node.rename`)."""
     if node.is_default:
         raise ValueError(f"{node.name} is a default node, the file does not create it")
-    if node.type == "reference":
-        raise NotImplementedError("renaming reference nodes is not supported yet")
     old_name = node.name
+    if node.type == "reference":
+        check_name(new_name)
+        moved = new_name.rpartition(":")[0] != old_name.rpartition(":")[0]
+        for reference in scene.references:
+            named = reference.node.lstrip(":") == old_name
+            if moved and named and reference.prefixed:
+                raise NotImplementedError(f"{old_name} in another namespace")
+        if new_name != old_name:
+            _check_free(scene._names(), node, new_name)
+            scene._rename_reference(node, new_name)
+        return
     plan = [(node, new_name)]
     if shapes and node.is_transform and new_name != old_name:
         # Like `maya.cmds.rename`, the shape children named after the

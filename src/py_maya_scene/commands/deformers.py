@@ -13,6 +13,7 @@ from ..binary.scene_chunks import angles_quaternion, float32_or_infinity
 from .attributes import resolved
 from .component_names import numbers_in
 from .connections import instanced
+from .delta_mush import Mush, Settings
 from .nodes import has_attribute
 from .transforms import (
     IDENTITY,
@@ -30,10 +31,12 @@ from .transforms import (
     quaternion_matrix,
     scaling,
     shearing,
+    toward,
     translation,
 )
 
 if TYPE_CHECKING:
+    from ..binary import geometry as geo
     from ..models.node import Node
     from .connections import Wiring
     from .transforms import Matrix
@@ -119,10 +122,6 @@ def _numbers(node: Node, name: str) -> Weights:
     return found
 
 
-def _toward(start: list[float], end: list[float], part: float) -> list[float]:
-    return [a + part * (b - a) for a, b in zip(start, end)]
-
-
 def _place(wiring: Wiring, shape: Node) -> Matrix:
     """The world matrix of what holds a shape."""
     return parent_matrix(wiring, shape.paths[0])
@@ -137,10 +136,12 @@ def deform(
     shape: Node,
     sizes: tuple[int, ...],
     take: Take,
+    mesh: geo.Mesh | None,
 ) -> Points:
     """The points a deformer gives in its output `index`. `inside` tells the
     points it moves, None for all, `shape` is the one `points` started from,
-    `sizes` how many they are along each side."""
+    `sizes` how many they are along each side, `mesh` what joins them when
+    they are those of a mesh."""
     state = _value(wiring, node, "nodeState")
     if state == 1:
         return points
@@ -164,6 +165,10 @@ def deform(
         return _latticed(wiring, node, index, points, inside, shape, take, envelope)
     if node.type == "tweak":
         moved = _tweaked(wiring, node, index, points)
+    elif node.type == "deltaMush":
+        if mesh is None or inside is not None:
+            raise NotImplementedError(f"{node.name} on part of a shape")
+        moved = _mushed(wiring, node, index, points, mesh, take)
     elif node.type == "skinCluster":
         moved = _skinned(wiring, node, points)
     else:
@@ -171,7 +176,7 @@ def deform(
     result = []
     for number, (start, end) in enumerate(zip(points, moved)):
         held = inside is not None and number not in inside
-        result.append(start if held else _toward(start, end, envelope))
+        result.append(start if held else toward(start, end, envelope))
     return result
 
 
@@ -187,6 +192,40 @@ def _tweaked(wiring: Wiring, node: Node, index: int, points: Points) -> Points:
                 for axis in range(3):
                     moved[number][axis] += move[axis] * linear
     return moved
+
+
+def _mushed(
+    wiring: Wiring, node: Node, index: int, points: Points, mesh: geo.Mesh, take: Take
+) -> Points:
+    """The points a `deltaMush` smooths, by their weights."""
+    _refuse(wiring, node, {"smoothingAlgorithm": 0})
+    scale = _value(wiring, node, "scale")
+    if len(set(scale)) > 1:
+        raise NotImplementedError(f"{node.name} with an uneven scale")
+    settings = Settings(
+        int(_value(wiring, node, "smoothingIterations")),
+        float(_value(wiring, node, "smoothingStep")),
+        bool(_value(wiring, node, "pinBorderVertices")),
+        float(_value(wiring, node, "displacement")) * scale[0],
+        float(_value(wiring, node, "distanceWeight")),
+        float(_value(wiring, node, "inwardConstraint")),
+        float(_value(wiring, node, "outwardConstraint")),
+    )
+    rest = points
+    original = wiring.into(node.attr(f"orggeom[{index}]"))
+    if original is not None:
+        source = original[1]
+        if source.node.type != "mesh" or source.attribute != "o":
+            raise NotImplementedError(f"{node.name} with the rest shape {source}")
+        rest = take(source.node)
+    if len(rest) != len(points):
+        raise NotImplementedError(f"{node.name} with a rest shape of other points")
+    mush = Mush(rest, mesh, settings)
+    weights = _numbers(node, f"wl[{index}].w")
+    result = []
+    for number, (start, end) in enumerate(zip(points, mush.apply(points))):
+        result.append(toward(start, end, weights.get(number, 1.0)))
+    return result
 
 
 # Skin clusters
@@ -235,7 +274,7 @@ def _skinned(wiring: Wiring, node: Node, points: Points) -> Points:
             moved = _linear(here, weights, joints)
             part = mixed.get(number, 0.0)
             if part:
-                moved = _toward(moved, _dual(here, weights, joints), part)
+                moved = toward(moved, _dual(here, weights, joints), part)
         result.append(point(moved, back))
     return result
 
@@ -450,7 +489,7 @@ def _between(shapes: dict[float, Moves], weight: float) -> Moves:
     found = {}
     for number in sorted(set(before) | set(beyond)):
         start, end = before.get(number, nothing), beyond.get(number, nothing)
-        found[number] = _toward(start, end, part)
+        found[number] = toward(start, end, part)
     return found
 
 
@@ -645,7 +684,7 @@ def _latticed(
                     corner = corners[i + counts[0] * (j + counts[1] * k)]
                     for axis in range(3):
                         moved[axis] += first * second * third * corner[axis]
-        result.append(_single(_toward(start, point(moved, back), share)))
+        result.append(_single(toward(start, point(moved, back), share)))
     return result
 
 

@@ -26,10 +26,10 @@ from .component_sets import (
 from .component_sets import sets as set_members
 from .components import is_component
 from .connections import instanced
-from .edits import _new_name, next_name, set_attr
+from .edits import named, set_attr
 from .flags import check_flags, single, strings
 from .names import in_namespace
-from .node_edits import create_node
+from .node_edits import create_named, create_node
 from .nodes import (
     _intermediate,
     first_shape,
@@ -335,17 +335,14 @@ def _make(wiring: Wiring, words: list[str], flags: dict[str, Any]) -> str:
     scene = wiring.names.scene
     renderable = bool(flags.get("renderable"))
     members = [] if flags.get("empty") else _members(wiring, words, renderable)
-    if flags.get("name") is None:
-        name = next_name(scene, in_namespace(wiring.names, "set"))
-    else:
-        # Maya leaves out a namespace the scene lacks, as `rename` does
-        name = _new_name(wiring.names, str(flags["name"]))
+    name = named(wiring.names, flags, in_namespace(wiring.names, "set"))
     if renderable and members:
         partition, _ = wiring.names.one("renderPartition")
         shading = [plug.node for plug in wiring.ends(partition)[0]]
         _check_exclusive(wiring, partition, members, shading)
     node_type = "shadingEngine" if renderable else "objectSet"
-    holder = _create(wiring, (node_type,), {"name": name})
+    holder = create_named(wiring.names, lambda: wiring, node_type, name)
+    holder.attr("ihi")._write(0)
     name = wiring.names.name(holder)
     if renderable:
         info = _create(wiring, ("materialInfo",), {})
@@ -366,6 +363,8 @@ def _make(wiring: Wiring, words: list[str], flags: dict[str, Any]) -> str:
 
 def _holder(wiring: Wiring, name: Any) -> Node:
     """The set a flag names."""
+    if not isinstance(name, str):
+        raise TypeError(f"Invalid object name: {name}")
     if not wiring.names.find(str(name)):
         raise TypeError(f"No object matches name: {name}")
     node, _ = wiring.names.one(str(name))

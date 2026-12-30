@@ -306,6 +306,11 @@ HISTORY = [
     {"allConnections": True},
     {"leaf": False},
     {"interestLevel": 1},
+    {"groupLevels": True},
+    {"groupLevels": True, "future": True},
+    {"allConnections": True, "levels": 2},
+    {"allConnections": True, "future": True},
+    {"future": True, "levels": 2},
 ]
 
 

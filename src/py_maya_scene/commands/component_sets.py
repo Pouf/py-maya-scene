@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from .component_names import ranges
 from .components import component_of, components, counts_of, holder_name
 from .connections import instanced
-from .edits import _unwire, connect_attr
+from .edits import _unwire, connect_attr, next_name
 from .flags import (
     check_flags,
     single,
@@ -24,6 +24,7 @@ from .node_removal import delete, drop_groups
 from .nodes import (
     has_attribute,
     is_a,
+    is_member,
     makes_member,
     plug_owners,
     spread,
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from ..models.node import Node
     from .components import Counts
     from .connections import Plug, Wiring
+    from .names import Named
 
 _RANGE = re.compile(r"(\w+)\[(\d+|\*)(?::(\d+))?\]")
 # The elements of the object groups of a shape's first instance
@@ -81,7 +83,10 @@ def _listed(shape: Node, element: str) -> list[str]:
 
 
 def _numbers(wiring: Wiring, shape: Node, texts: list[str]) -> tuple[str, set[int]]:
-    """The kind and the numbers of a list of components."""
+    """The kind and the numbers of a list of components, no kind for an
+    empty list."""
+    if not texts:
+        return "", set()
     kinds = set()
     picked: set[int] = set()
     for text in texts:
@@ -112,6 +117,16 @@ def groups_of(wiring: Wiring, shape: Node, instance: str = "iog[0]") -> list[Gro
         kind, picked = _numbers(wiring, shape, _listed(shape, element))
         index = int(element.rpartition("[")[2][:-1])
         found.append(Group(element, index, position, destination.node, kind, picked))
+    return found
+
+
+def whole_sets(wiring: Wiring, shape: Node) -> list[Node]:
+    """The sets a shape is in as a whole, once for each of its instances."""
+    found = []
+    for _, source, destination in wiring.entries(shape):
+        if source.node is shape and makes_member(source, destination):
+            if ".og[" not in source.attribute:
+                found.append(destination.node)
     return found
 
 
@@ -215,6 +230,31 @@ def members_of(wiring: Wiring, holder: Node, nodes_only: bool = False) -> list[s
     return members
 
 
+def dag_members(wiring: Wiring, holder: Node) -> tuple[list[Named], list[Named]]:
+    """The DAG nodes that are members of a set, then the shapes that are
+    members by some of their components."""
+    whole, partly = [], []
+    for _, source, destination in wiring.entries(holder):
+        if destination.node is not holder or not source.node.is_dag:
+            continue
+        if destination.attribute.partition("[")[0] != "dsm":
+            continue
+        if not is_member(source):
+            continue
+        named = (source.node, source.path)
+        if "." not in source.attribute:
+            whole.append(named)
+        elif not _emptied(source.node, instanced(source)):
+            partly.append(named)
+    return whole, partly
+
+
+def _emptied(shape: Node, element: str) -> bool:
+    """Whether an object group has lost all its components."""
+    records = shape.attr(f"{element}.gcl")._exact_records()
+    return any(record.components() == [] for record in records)
+
+
 def _texts(
     wiring: Wiring,
     shape: Node,
@@ -228,16 +268,23 @@ def _texts(
     the other groups of the shape in the set with them. The instance alone
     stands for the faces of no shading group."""
     kind = "f"
+    texts: list[str] = []
+    own: set[int] = set()
     if element != instance:
         texts = _listed(shape, element)
+        if not texts:
+            return []
         if not all(_RANGE.fullmatch(text) for text in texts):
             # Points of a surface or of a lattice
             return texts
-        kind, _ = _numbers(wiring, shape, texts)
+        kind, own = _numbers(wiring, shape, texts)
     if (path, kind) in listed:
         return []
     listed.add((path, kind))
-    return ranges(kind, list(held_by(wiring, shape, kind, holder, instance)))
+    held = held_by(wiring, shape, kind, holder, instance)
+    if element != instance and own == set(held) and f"{kind}[*]" not in texts:
+        return texts
+    return ranges(kind, list(held))
 
 
 def picked_components(
@@ -335,10 +382,12 @@ def _next_group(wiring: Wiring, shape: Node) -> int:
     return highest + 1
 
 
-def _group_id(wiring: Wiring, plug: str) -> Node:
-    """A new `groupId` node that gives a plug its number."""
+def _group_id(wiring: Wiring, plug: str, name: str | None = None) -> Node:
+    """A new `groupId` node that gives a plug its number, of a name given
+    with its namespace."""
     names = wiring.names
-    made = create_node(names.scene, names, lambda: wiring, ("groupId",), {})
+    flags = {} if name is None else {"name": f":{name}"}
+    made = create_node(names.scene, names, lambda: wiring, ("groupId",), flags)
     assert made is not None  # not a shared node
     made.attr("ihi")._write(0)
     connect(wiring, f"{made.name}.groupId", plug, False)
@@ -366,6 +415,7 @@ def _make(
 
 def _leave(wiring: Wiring, shape: Node, group: Group) -> Node:
     """Take an object group out of its set. Returns its `groupId` node."""
+    check_groups(wiring, shape, [group])
     made = None
     for position, source, destination in wiring.entries(shape):
         if destination.node is shape:
@@ -376,12 +426,87 @@ def _leave(wiring: Wiring, shape: Node, group: Group) -> Node:
                 drop(wiring, position)
         elif instanced(source) == group.element:
             drop(wiring, position)
-    if made is None:
-        raise NotImplementedError(f"{shape.name}.{group.element}, with no groupId")
+    assert made is not None  # checked
     for position, _, destination in wiring.entries(made):
         if destination.node is group.holder:
             drop(wiring, position)
     return made
+
+
+def leave_all(wiring: Wiring, shape: Node) -> None:
+    """Take a node about to go and its components out of their sets, which
+    stay."""
+    for group in groups_of(wiring, shape):
+        _leave(wiring, shape, group)
+    for position, source, destination in wiring.entries(shape):
+        if source.node is shape and makes_member(source, destination):
+            drop(wiring, position)
+
+
+def put(
+    wiring: Wiring, shape: Node, index: int, holder: Node, texts: list[str], name: str
+) -> None:
+    """Put components of a new shape in a set, by an object group with a
+    number and the name of its `groupId` node."""
+    element = f"iog[0].og[{index}]"
+    shape.attr(f"{element}.gcl")._store_data(texts, "componentList")
+    plug = f"{wiring.names.name(shape)}.{element}.objectGroupId"
+    _join(wiring, shape, element, _group_id(wiring, plug, name), holder)
+
+
+def put_rest(wiring: Wiring, shape: Node, holder: Node, name: str) -> None:
+    """Give a shading group the faces of a new shape that are in none, with
+    the name of the `groupId` node."""
+    plug = f"{wiring.names.name(shape)}.ciog.cog[0]"
+    _group_id(wiring, f"{plug}.compObjectGroupId", name)
+    connect(wiring, plug, f"{wiring.names.name(holder)}.dagSetMembers", True)
+
+
+def check_groups(wiring: Wiring, shape: Node, groups: list[Group]) -> None:
+    """Refuse the object groups of a shape that have no `groupId` node."""
+    numbered = set()
+    for _, _, destination in wiring.entries(shape):
+        if destination.node is shape:
+            numbered.add(instanced(destination))
+    for group in groups:
+        if f"{group.element}.gid" not in numbered:
+            raise NotImplementedError(f"{shape.name}.{group.element}, with no groupId")
+
+
+def id_name(wiring: Wiring, maker: str) -> str:
+    """The name of the next `groupId` node in the namespace of a node."""
+    space, colon, _ = maker.rpartition(":")
+    return next_name(wiring.names.scene, f"{space}{colon}groupId")
+
+
+def renew(
+    wiring: Wiring,
+    shape: Node,
+    groups: list[Group],
+    members: list[set[int] | None],
+    current: bool = False,
+) -> None:
+    """Give the object groups of a shape other components, none to one that
+    goes. Each that stays gets a new `groupId` node once the old ones are
+    gone, in the namespace of the shape or in the `current` one, and the
+    group of the faces in no shading group goes."""
+    if not groups:
+        return
+    left = [_leave(wiring, shape, group) for group in groups]
+    rest = leave_rest(wiring, shape)
+    if rest is not None:
+        left.append(rest)
+    for made in left:
+        delete(wiring.names.scene, wiring, (made.name,), {})
+    for group, picked in zip(groups, members):
+        if picked is None:
+            drop_groups(shape, {group.element})
+            continue
+        _store(shape, group.element, group.kind, picked)
+        plug = f"{wiring.names.name(shape)}.{group.element}.objectGroupId"
+        name = None if current else id_name(wiring, shape.name)
+        made = _group_id(wiring, plug, name)
+        _join(wiring, shape, group.element, made, group.holder)
 
 
 def _dissolve(wiring: Wiring, shape: Node, group: Group) -> None:
@@ -406,7 +531,12 @@ def _gain(
     """Add components to the first group of their kind the shape has in the
     set, or to a new one."""
     for group in groups_of(wiring, shape):
-        if group.holder is holder and group.kind == kind:
+        if group.holder is not holder:
+            continue
+        if not group.picked:
+            # Maya knows what kind of components it had
+            raise NotImplementedError(f"sets of {shape.name}, with an empty group")
+        if group.kind == kind:
             _store(shape, group.element, kind, group.picked | picked)
             return
     _make(wiring, shape, holder, kind, picked)
@@ -512,9 +642,16 @@ def leave_shading(wiring: Wiring, shape: Node) -> None:
     for group in groups_of(wiring, shape):
         if is_a(group.holder, "shadingEngine"):
             _dissolve(wiring, shape, group)
+    leave_rest(wiring, shape)
+
+
+def leave_rest(wiring: Wiring, shape: Node) -> Node | None:
+    """Take the faces of a shape that are in no shading group out of the set
+    that has them. Returns their `groupId` node."""
     link = _rest_link(wiring, shape)
     if link is None:
-        return
+        return None
+    made = None
     for position, source, destination in wiring.entries(shape):
         if destination.node is shape and instanced(destination).startswith("ciog["):
             made = source.node
@@ -523,3 +660,4 @@ def leave_shading(wiring: Wiring, shape: Node) -> None:
                 if end.node is link[1]:
                     drop(wiring, other)
     drop(wiring, link[0])
+    return made

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Iterable
 
 from ..binary import geometry as geo
@@ -17,11 +18,9 @@ from .components import (
 )
 from .flags import check_flags, single, strings
 from .geometry import (
-    _edge_vertices,
     _placed,
     _shape_named,
     _uv_set,
-    faces_of,
     points,
     topology,
 )
@@ -50,24 +49,42 @@ def face_edges(mesh: geo.Mesh) -> list[list[int]]:
     return found
 
 
-def _shells(count: int, links: list[tuple[int, int]]) -> list[list[int]]:
-    """The groups of items the links join."""
-    roots = list(range(count))
+class Roots:
+    """Items joined in groups, each group by its lowest item."""
 
-    def root(item: int) -> int:
-        while roots[item] != item:
-            roots[item] = roots[roots[item]]
-            item = roots[item]
+    def __init__(self, count: int) -> None:
+        self._parents = list(range(count))
+
+    def of(self, item: int) -> int:
+        parents = self._parents
+        while parents[item] != item:
+            parents[item] = parents[parents[item]]
+            item = parents[item]
         return item
 
-    for a, b in links:
-        ra, rb = root(a), root(b)
-        if ra != rb:
-            roots[ra] = rb
-    groups: dict[int, list[int]] = {}
-    for item in range(count):
-        groups.setdefault(root(item), []).append(item)
-    return list(groups.values())
+    def join(self, a: int, b: int) -> bool:
+        """Join the groups of two items. Returns whether they were apart."""
+        a, b = self.of(a), self.of(b)
+        self._parents[max(a, b)] = min(a, b)
+        return a != b
+
+    def groups(self) -> dict[int, list[int]]:
+        found: dict[int, list[int]] = {}
+        for item in range(len(self._parents)):
+            found.setdefault(self.of(item), []).append(item)
+        return found
+
+
+def vertices_joined(mesh: geo.Mesh, faces: list[list[list[int]]]) -> Roots:
+    """The vertices of each piece of a mesh, from the loops of its faces."""
+    joined = Roots(len(mesh.points) // 3)
+    for start, end in geo.edges_of(mesh):
+        joined.join(start, end)
+    for outline, *holes in faces:
+        # A hole goes with the outline of its face
+        for hole in holes:
+            joined.join(outline[0], hole[0])
+    return joined
 
 
 def _uvs_of_faces(mesh: geo.Mesh, ids: list[int]) -> list[list[int]]:
@@ -131,17 +148,62 @@ def _count_selected(
     # The components named must exist, whatever is counted
     list(components(wiring, [word for word in words if "." in word]))
     picked = [text for text in selected if is_component(names, text)]
-    counts: dict[int, int] = {}
+    counted: dict[int, set[int]] = {}
     for part in components(wiring, picked):
         if part.kind == kind:
-            shape = id(part.node)
-            counts[shape] = counts.get(shape, 0) + len(part.picked)
+            counted.setdefault(id(part.node), set()).update(part.picked)
     count = 0
     # A mesh selected twice counts twice
     for word in words or _meshes(names, selected):
-        shape = id(_shape_named(names, word.partition(".")[0])[0])
-        count += counts.get(shape, 0)
+        shape = _shape_named(names, word.partition(".")[0])[0]
+        count += len(counted.get(id(shape), set()) | _creased(wiring, shape, kind))
     return count
+
+
+def _creased(wiring: Wiring, shape: Node, kind: str) -> set[int]:
+    """The vertices or edges of a mesh with a crease, which Maya counts with
+    those selected."""
+    if kind not in ("vtx", "e"):
+        return set()
+    mesh = topology(wiring, shape)
+    creases = mesh.vertex_creases if kind == "vtx" else mesh.edge_creases
+    return set() if creases is None else set(creases.indices)
+
+
+def poly_info(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> list[str] | None:
+    """The vertices of each face or edge of a mesh as `polyInfo` tells them,
+    None for components of another kind."""
+    check_flags("polyInfo", flags, ("faceToVertex", "edgeToVertex"))
+    asked = [flag for flag in flags if flags[flag]]
+    words = strings(args)
+    if len(asked) != 1 or len(words) != 1:
+        raise NotImplementedError(f"polyInfo of {words} with {sorted(flags)}")
+    kind = "f" if asked == ["faceToVertex"] else "e"
+    if "." in words[0]:
+        ((node, _, named, _, picked),) = components(wiring, words)
+        if named != kind:
+            return None
+        numbers = list(picked)
+    else:
+        node = _shape_named(wiring.names, words[0])[0]
+        numbers = []
+    mesh = topology(wiring, node)
+    edges = mesh.edges
+    if kind == "e":
+        told = []
+        for number in numbers or range(len(edges) // 2):
+            start, end = edges[2 * number : 2 * number + 2]
+            hard = " Hard" if start & geo.HARD else ""
+            told.append(f"EDGE{number:7}:{start & ~geo.HARD:7}{end:7} {hard}\n")
+        return told
+    faces = wiring.once(node, "faces", lambda: geo.faces_of(mesh))
+    told = []
+    for number in numbers or range(len(faces)):
+        text = "".join(f"{vertex:7}" for vertex in chain(*faces[number]))
+        told.append(f"FACE{number:7}:{text} \n")
+    return told
 
 
 def poly_evaluate(
@@ -233,7 +295,7 @@ def poly_evaluate(
         return len(mesh.points) // 3
     if flag == "edge":
         return len(mesh.edges) // 2
-    faces = faces_of(mesh)
+    faces = geo.faces_of(mesh)
     if flag == "face":
         return len(faces)
     if flag == "uvcoord":
@@ -244,17 +306,15 @@ def poly_evaluate(
             count += sum(len(loop) for loop in loops) - 2 + 2 * (len(loops) - 1)
         return count
     if flag == "shell":
-        links = []
-        for edge in range(len(mesh.edges) // 2):
-            links.append(_edge_vertices(mesh, edge))
-        return len(_shells(len(mesh.points) // 3, links))
+        return len(vertices_joined(mesh, faces).groups())
     if flag in ("uvShell", "uvsInShell"):
         uvs, ids = _uv_set(mesh, flags.get("uvSetName"))
-        links = []
+        joined = Roots(len(uvs) // 2)
         by_face = _uvs_of_faces(mesh, ids)
         for around in by_face:
-            links += zip(around, around[1:])
-        shells = _shells(len(uvs) // 2, links)
+            for uv, following in zip(around, around[1:]):
+                joined.join(uv, following)
+        shells = list(joined.groups().values())
         if flag == "uvShell":
             return len(shells)
         # Maya numbers the shells by their first face
@@ -291,7 +351,7 @@ def _face_corners(mesh: geo.Mesh) -> list[list[int]]:
     """The face-vertex indices of each face, which UV and colour ids follow."""
     found = []
     corner = 0
-    for loops in faces_of(mesh):
+    for loops in geo.faces_of(mesh):
         size = sum(len(loop) for loop in loops)
         found.append(list(range(corner, corner + size)))
         corner += size
@@ -345,6 +405,8 @@ def component_conversion(
     for word in strings(args):
         if is_component(names, word):
             ((node, path, kind, counts, numbers),) = components(wiring, [word], known)
+            if node.type != "mesh":
+                continue
             picked: Iterable[Any] = numbers
             if kind == "vtxFace":
                 picked = [divmod(number, counts[1]) for number in numbers]
@@ -356,7 +418,7 @@ def component_conversion(
         elif "." in word:
             plug_owners(names, word)
         else:
-            for node, path in _meshes_of(names, word):
+            for node, path in meshes_of(names, word):
                 asked.append((node, path, None))
     found: list[str] = []
     for node, path, chosen in asked:
@@ -368,13 +430,13 @@ def component_conversion(
             whole = "[*][*]" if target == "vtxFace" else "[*]"
             found.append(f"{owner}.{target}{whole}")
             continue
-        items = _converted(topology(wiring, node), chosen, target, inner, outer)
+        items = converted(topology(wiring, node), chosen, target, inner, outer)
         texts = corner_texts(items) if target == "vtxFace" else ranges(target, items)
         found += [f"{owner}.{text}" for text in texts]
     return found
 
 
-def _meshes_of(names: Names, word: str) -> list[Named]:
+def meshes_of(names: Names, word: str) -> list[Named]:
     """The mesh a name leads to, none for another kind of node."""
     node, path = names.one(word)
     if node._is_shape:
@@ -390,7 +452,7 @@ def _touched(mesh: geo.Mesh) -> list[dict[str, tuple[Any, ...]]]:
     _, uv_ids = _uv_set(mesh, None)
     found = []
     corner = 0
-    for face, (loops, edges) in enumerate(zip(faces_of(mesh), face_edges(mesh))):
+    for face, (loops, edges) in enumerate(zip(geo.faces_of(mesh), face_edges(mesh))):
         first = 0
         for loop in loops:
             around = edges[first : first + len(loop)]
@@ -409,12 +471,14 @@ def _touched(mesh: geo.Mesh) -> list[dict[str, tuple[Any, ...]]]:
     return found
 
 
-def _converted(
+def converted(
     mesh: geo.Mesh, kinds: dict[str, set[Any]], target: str, inner: bool, outer: bool
 ) -> list[Any]:
     """The components of a kind the corners of the given ones touch, with
     `inner` those with nothing else around them, with `outer` the others."""
-    corners = _touched(mesh)
+    corners: list[dict[str, tuple[Any, ...]]] = []
+    if any(kind != target or kind == "vtxFace" for kind in kinds):
+        corners = _touched(mesh)
     found: list[Any] = []
     for kind, chosen in kinds.items():
         if kind not in _TARGETS.values():
@@ -440,11 +504,7 @@ def _converted(
                 beside.update(items)
         if kind == "f" and target == "e":
             # The edges of one face are on its border
-            sides: dict[int, int] = {}
-            for word in mesh.faces:
-                edge = word & geo.EDGE_INDEX
-                sides[edge] = sides.get(edge, 0) + 1
-            beside.update(edge for edge, count in sides.items() if count == 1)
+            beside.update(geo.border_edges(mesh))
         for item in reached:
             if not (inner and item in beside) and not (outer and item not in beside):
                 found.append(item)

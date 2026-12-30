@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from typing import Callable
 
     from ..binary.scene_chunks import EditGroup, ReferenceChunk
+    from ..storage.base import SceneStorage
     from .loaded import Loaded
     from .loading import Choose
     from .node import Node
@@ -261,19 +262,42 @@ def _check_import(scene: Scene, loaded: Loaded) -> None:
     edits = node.attr("ed").value
     if isinstance(edits, ReferenceEdits):
         for owner, _ in edits.all_edits():
-            if owner != inward(node.name, loaded.outside):
+            if owner != inward(loaded.own_name, loaded.outside):
                 raise NotImplementedError(
                     f"importing {node.name} with edits of {owner} to make"
                 )
 
 
-def import_nodes(scene: Scene, loaded: Loaded) -> None:
+def check_import(scene: Scene, loaded: Loaded, nested: bool) -> None:
+    """Refuse, before a node is the scene's own, what keeps those of a
+    reference from being, and of the ones under it with `nested`."""
+    main = scene._own_storage()
+    for one in loaded.family() if nested else [loaded]:
+        _check_import(scene, one)
+        one.converted = _in_format_of(main, one.storage)
+        main.check_adoption(one.converted)
+
+
+def _in_format_of(main: SceneStorage, storage: SceneStorage) -> SceneStorage:
+    try:
+        return in_format(storage, main.extension, main.units)
+    except ValueError as problem:
+        raise NotImplementedError(f"an import, {problem}") from problem
+
+
+def import_nodes(
+    scene: Scene, loaded: Loaded, fresh: bool = False, leave: bool = False
+) -> None:
     """Make the nodes of a reference those of the scene's own file, which
-    now makes the references of the file they come from."""
+    now makes the references of the file they come from. The nodes take new
+    UUIDs when they are `fresh`, the reference node stays with `leave`."""
     _check_import(scene, loaded)
     under = _under(scene, loaded)
     main = scene._own_storage()
-    source = in_format(loaded.storage, main.extension, main.units)
+    source = loaded.converted
+    if source is None:
+        source = _in_format_of(main, loaded.storage)
+        main.check_adoption(source)
     scene._before_edit()
     bound = scene._bound_names(under)
     main.adopt_plugins(source)
@@ -282,7 +306,7 @@ def import_nodes(scene: Scene, loaded: Loaded) -> None:
     places = {id(record): place for place, record in enumerate(loaded.storage.nodes())}
     nodes = sorted(loaded.nodes, key=lambda node: places[id(node._record)])
     for node, record in zip(nodes, list(source.nodes())):
-        node._record = adopted[id(record)] = main.adopt_node(record)
+        node._record = adopted[id(record)] = main.adopt_node(record, fresh)
         node._reference = None
         node._changes = None
     for link in source.connections():
@@ -300,7 +324,11 @@ def import_nodes(scene: Scene, loaded: Loaded) -> None:
     scene._bind_again(bound)
     for child in loaded.children:
         _free(scene, child)
-    remove(scene, loaded.node)
+    if leave:
+        clean(scene, loaded.node)
+        forget(scene, loaded.node)
+    else:
+        remove(scene, loaded.node)
     for value, node in loaded.made:
         child_loaded = scene._loaded_of(node)
         line = value._replace(depth=1, node=node.name, deferred=child_loaded is None)
@@ -313,13 +341,20 @@ def import_nodes(scene: Scene, loaded: Loaded) -> None:
             _store_lines(scene, node, child_loaded)
 
 
+def forget(scene: Scene, node: Node) -> None:
+    """Remove a reference of the scene's own file that is not loaded and
+    leave its node, which is then a reference node of no file."""
+    scene._remove_reference(node, leave=True)
+
+
 def remove(scene: Scene, node: Node) -> None:
     """Remove a reference of the scene's own file that is not loaded, with
     its node and the shared reference node when it was its last one. What is
     under the foster parent stays there."""
+    held = scene._links_naming([SHARED])
     scene._remove_reference(node)
     shared = scene._named(SHARED)
-    if shared is not None and not scene._links_naming([SHARED]):
+    if shared is not None and held and not scene._links_naming([SHARED]):
         scene._remove_nodes([shared])
 
 

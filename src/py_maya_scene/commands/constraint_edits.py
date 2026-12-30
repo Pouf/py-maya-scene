@@ -15,6 +15,7 @@ from .constraints import (
     without_orient,
 )
 from .edits import (
+    _new_name,
     add_attr,
     connect_attr,
     delete_attr,
@@ -285,7 +286,7 @@ def _build(
         raise TypeError(f"{command} has no aim flags")
     if command == "poleVectorConstraint":
         _start_of(wiring(), driven)
-    name = named(names, flags, f"{_leaf(driven_name)}_{command}")
+    name = named(names, flags, f"{_leaf(driven_name)}_{command}", _new_name)
     shared = _check_driven(wiring(), name, command, driven, outputs)
     node = create_named(names, wiring, command, name, driven_name)
     name = names.name(node)

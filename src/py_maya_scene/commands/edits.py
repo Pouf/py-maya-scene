@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from ..attribute_paths import index_text, path_name
 from ..binary import scene_chunks as sc
@@ -13,6 +13,7 @@ from ..binary.scene_chunks import ARRAY_SIZES, COMPOUND, float32_or_infinity
 from ..convert.common import TAG_TYPES
 from ..data.command_flags import COMMAND_FLAGS
 from ..mel import number_literal, quote
+from ..models.name_index import joined
 from ..models.reference_saving import Given, placeholder_value, write_placeholder
 from ..models.rename import _check_free
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
@@ -573,11 +574,13 @@ def legal_name(text: str) -> str:
 
 def asked_name(names: Names, text: str) -> str:
     """The name Maya makes of the one a command is given, in the current
-    namespace. `#` at the end stands for the next number."""
-    if text.endswith("#"):
-        stem = in_namespace(names, legal_name(text[:-1]))
-        return names.scene._names().numbered(stem)
-    return in_namespace(names, legal_name(text))
+    namespace unless it starts with a colon. `#` at the end stands for the
+    next number."""
+    counted = text.endswith("#")
+    name = legal_name(text[:-1] if counted else text)
+    if not text.startswith(":"):
+        name = joined(names.namespace, name)
+    return names.scene._names().numbered(name) if counted else name
 
 
 def _new_name(names: Names, text: str) -> str:
@@ -586,7 +589,24 @@ def _new_name(names: Names, text: str) -> str:
     name = asked_name(names, text)
     namespace, _, short = name.rpartition(":")
     if namespace and not names.scene._names().is_space(namespace):
-        return short
+        return short if text.startswith(":") else joined(names.namespace, short)
+    return name
+
+
+def resolved_name(
+    names: Names, text: str, dag: bool = False, parent: Node | None = None
+) -> str:
+    """The name most commands make of the one they are given. With a current
+    namespace, Maya looks for a name that is taken again without its first
+    colon or without its namespace. DAG nodes under different parents share a
+    name."""
+    name = _new_name(names, text)
+    if names.namespace and ":" in text:
+        for other in names.scene._names().get(name, []):
+            if not dag or not other.is_dag or other.parent is parent:
+                absolute = text.startswith(":")
+                rest = text[1:] if absolute else text.rpartition(":")[2]
+                return resolved_name(names, rest, dag, parent)
     return name
 
 
@@ -616,7 +636,9 @@ def rename(
         raise RuntimeError("Cannot rename a node with a locked name.")
     if node.locked:
         raise RuntimeError("Cannot rename a locked node.")
-    name = _new_name(names, words[1])
+    # A namespace given from the root is made
+    absolute = words[1].startswith(":")
+    name = (asked_name if absolute else _new_name)(names, words[1])
     if name != node.name:
         names.keep(node.name)
         node.rename(_free_name(scene, node, name), shapes=not flags.get("ignoreShape"))
@@ -678,17 +700,21 @@ def next_name(scene: Scene, name: str) -> str:
     return scene._names().numbered(name)
 
 
+def default_name(names: Names, stem: str) -> str:
+    """The stem with its next number, in the current namespace."""
+    return in_namespace(names, next_name(names.scene, stem))
+
+
 def named(
-    names: Names, flags: dict[str, Any], default: str, spaces: bool = False
+    names: Names,
+    flags: dict[str, Any],
+    default: str,
+    resolve: Callable[[Names, str], str] = resolved_name,
 ) -> str:
-    """The name the `name` flag gives, else `default` with its next number.
-    Most commands leave out a namespace the scene lacks, `spaces` tells
-    the ones that make it."""
+    """The name `resolve` makes of the `name` flag, else the default one."""
     if not flags.get("name"):
-        return next_name(names.scene, default)
-    if spaces:
-        return str(flags["name"])
-    return _new_name(names, str(flags["name"]))
+        return default_name(names, default)
+    return resolve(names, str(flags["name"]))
 
 
 def _converted(scene: Scene, source: str, destination: str) -> bool:

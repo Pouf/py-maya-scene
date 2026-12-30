@@ -15,6 +15,7 @@ from ..dag_paths import last_name, names_path, path_parts
 from ..data.node_types import DEFAULT_NODES
 from ..mel import number, string_setattr_arguments, string_setattr_value
 from ..metadata import ContentRow, ContentTable
+from ..models.name_index import joined
 from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import (
     file_attribute_long_names,
@@ -354,9 +355,9 @@ class Scene:
             found.append(one)
         return found
 
-    def _remove_reference(self, node: Node) -> None:
+    def _remove_reference(self, node: Node, leave: bool = False) -> None:
         """Remove a reference the file makes with those under it, and its
-        node, whose file is not loaded."""
+        node unless told to `leave` it. Its file is not loaded."""
         self._before_edit()
         reference = self._reference_of(node)
         storage = self._own_storage()
@@ -371,8 +372,9 @@ class Scene:
             storage.set_metadata(table.text)
         storage.remove_references(gone)
         self._read_references()
-        self._disconnect_all(self._links_naming([node.name]))
-        self._remove_nodes([node])
+        if not leave:
+            self._disconnect_all(self._links_naming([node.name]))
+            self._remove_nodes([node])
         self._resets += 1
 
     def _rename_space(self, old: str, new: str) -> None:
@@ -380,12 +382,32 @@ class Scene:
         those of loaded references too. `new` is empty for the root."""
 
         def renamed(name: str) -> str:
-            colon = ":" if name.startswith(":") else ""
-            bare = name[len(colon) :]
-            if not bare.startswith(old + ":"):
+            if not name.startswith(old + ":"):
                 return name
-            rest = bare[len(old) + 1 :]
-            return f"{colon}{new}:{rest}" if new else colon + rest
+            return joined(new, name[len(old) + 1 :])
+
+        self._rename_all(renamed)
+
+    def _rename_reference(self, node: Node, new_name: str) -> None:
+        """Rename a reference node wherever the file names it."""
+        node._own()
+        old_name = node.name
+
+        def renamed(name: str) -> str:
+            return new_name if name == old_name else name
+
+        loaded = self._loaded_of(node)
+        self._rename_all(renamed)
+        if loaded is not None:
+            loaded.own_name = new_name
+            loaded.value = self._reference_of(node)._record.value()
+
+    def _rename_all(self, rename: Callable[[str], str]) -> None:
+        """Give every node the name `rename` makes of its own."""
+
+        def renamed(name: str) -> str:
+            # Some names are stored from the root
+            return ":" + rename(name[1:]) if name.startswith(":") else rename(name)
 
         self._before_edit()
         for storage in self._storages():

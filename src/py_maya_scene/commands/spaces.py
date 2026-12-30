@@ -9,9 +9,8 @@ from typing import TYPE_CHECKING, Any
 from ..binary.scene_chunks import NAMESPACE
 from ..models import referencing
 from ..models.name_index import joined
-from .edits import _free_name
+from .edits import _free_name, asked_name
 from .flags import check_flags, strings
-from .names import in_namespace
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -72,7 +71,7 @@ def _rename_into(scene: Scene, nodes: list[Node], old: str, new: str) -> None:
 def make_for(names: Names, name: str) -> None:
     """Make the namespace a new name is in, for the commands that make
     one the scene lacks."""
-    names.settle(in_namespace(names, name).lstrip(":"))
+    names.settle(asked_name(names, name))
 
 
 def rename_space(names: Names, old: str, new: str) -> None:

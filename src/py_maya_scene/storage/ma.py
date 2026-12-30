@@ -1040,6 +1040,11 @@ class MaNode(NodeRecord):
         if [v * linear for v in parts.numbers("vt", 3)] != mesh.points:
             points = [v / linear for v in mesh.points]
             self._write_numbers(places["vt"], "vt", points, 3)
+        edges: list[float] = []
+        for first, second in zip(mesh.edges[::2], mesh.edges[1::2]):
+            edges += [first & ~geo.HARD, second, 0 if first & geo.HARD else 1]
+        if parts.numbers("ed", 3) != edges:
+            self._write_numbers(places["ed"], "ed", edges, 3)
         for uv_index, uv_set in zip(uv_indices, mesh.uv_sets):
             base = f"uvst[{uv_index}].uvsp"
             if parts.numbers(base, 2) != uv_set[1]:
@@ -2025,6 +2030,11 @@ class MaScene(SceneStorage):
         self._document.replace_tokens(
             self._metadata, {position: _literal(self._document, text)}
         )
+
+    def check_adoption(self, source: SceneStorage) -> None:
+        super().check_adoption(source)
+        assert isinstance(source, MaScene)
+        self._document.check_adoption(source._document)
 
     def check_text(self, text: str, path: bool) -> None:
         super().check_text(text, path)

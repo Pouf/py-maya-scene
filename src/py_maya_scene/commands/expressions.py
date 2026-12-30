@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from ..resolvers.attribute_specs import NUMBER_KINDS
 from ..units import frames_per_second
 from .attributes import resolved
-from .edits import _conversion, _end, _new_name, connect_attr, link, next_name
+from .edits import _conversion, _end, connect_attr, link, next_name, resolved_name
 from .expression_language import (
     ASSIGNMENTS,
     FUNCTIONS,
@@ -223,7 +223,7 @@ def expression(
         raise RuntimeError("\n".join(controlled))
     given = str(flags.get("name") or "")
     if given:
-        node_name = _free_name(scene, _new_name(names, given), False, None)
+        node_name = _free_name(scene, resolved_name(names, given), False, None)
     else:
         node_name = next_name(scene, in_namespace(names, "expression"))
     for name, index in outputs.items():

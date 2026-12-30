@@ -56,6 +56,8 @@ _INPUTS = {
     "nurbsSurface": ("cr", "create"),
     "lattice": ("li", "latticeInput"),
 }
+# The plug a shape gives its geometry through, before its transform
+_LOCAL = {"mesh": "o", "nurbsCurve": "l", "nurbsSurface": "l", "lattice": "lo"}
 # What names the points of a shape, by shape type
 POINTS = {"mesh": "vtx", "nurbsCurve": "cv", "nurbsSurface": "cv", "lattice": "pt"}
 # The tweaks a shape adds to the points it stores
@@ -105,6 +107,18 @@ def geometry_input(shape: Node) -> tuple[str, ...]:
     from, none for another node."""
     kind = _shape_kind(shape)
     return () if kind is None else _INPUTS[kind]
+
+
+def geometry_output(wiring: Wiring, shape: Node) -> str | None:
+    """The plug a shape gives its geometry through, before its transform,
+    None when nothing takes it."""
+    kind = _shape_kind(shape)
+    if kind is None:
+        return None
+    for _, source, _ in wiring.entries(shape):
+        if source.node is shape and source.attribute == _LOCAL[kind]:
+            return source.attribute
+    return None
 
 
 def has_history(wiring: Wiring, shape: Node) -> bool:
@@ -230,8 +244,7 @@ def _given(wiring: Wiring, source: Plug, taker: Node) -> tuple[Geometry, Node | 
     tags name parts of it, None for one a creator node made."""
     node = source.node
     if _shape_kind(node) is not None:
-        # Kept, since many shapes can take theirs from the same one
-        return wiring.once(node, "shape", lambda: _shaped(wiring, node)), node
+        return shaped(wiring, node), node
     made = created(wiring, node)
     if made is not None:
         return made.geometry, None
@@ -266,7 +279,8 @@ def _given(wiring: Wiring, source: Plug, taker: Node) -> tuple[Geometry, Node | 
     inside = _inside(wiring, node, index, shape, found, sizes)
     moved = deform(
         wiring, node, index, places, inside, shape, sizes,
-        lambda other: _places(_shaped(wiring, other))[1],
+        lambda other: _places(shaped(wiring, other))[1],
+        found if isinstance(found, geo.Mesh) else None,
     )  # fmt: skip
     return _moved_to(found, moved), shape
 
@@ -319,8 +333,13 @@ def deformed_shapes(wiring: Wiring, node: Node) -> list[tuple[int, Node]]:
     return found
 
 
+def shaped(wiring: Wiring, shape: Node) -> Geometry:
+    """The geometry a shape gives, its tweaks in its points, kept since many
+    shapes can take theirs from the same one."""
+    return wiring.once(shape, "shape", lambda: _shaped(wiring, shape))
+
+
 def _shaped(wiring: Wiring, shape: Node) -> Geometry:
-    """The geometry a shape gives, its tweaks in its points."""
     found = stored(wiring, shape)
     numbers: list[float] = []
     if isinstance(found, geo.Lattice):
@@ -438,10 +457,11 @@ def vertices_of(mesh: geo.Mesh, kind: str, numbers: Iterable[int]) -> set[int]:
     """The vertices of edges, `e`, or of faces, `f`, of a mesh."""
     vertices: set[int] = set()
     if kind == "e":
+        ends = mesh.edges
         for edge in numbers:
-            vertices.update(_edge_vertices(mesh, edge))
+            vertices.update((ends[edge * 2] & ~geo.HARD, ends[edge * 2 + 1]))
         return vertices
-    faces = faces_of(mesh)
+    faces = geo.faces_of(mesh)
     for face in numbers:
         for loop in faces[face]:
             vertices.update(loop)
@@ -507,12 +527,41 @@ def keep_tags(shape: Node, tags: list[Tag]) -> None:
         shape.attr(f"gtag[{index}].gtagcmp")._store_data(texts, "componentList")
 
 
-def keep_uvs(shape: Node, mesh: geo.Mesh) -> None:
-    """Store the UVs of the first set of a mesh in its shape."""
-    spread = mesh.uv_sets[0][1]
+def keep_uvs(shape: Node, mesh: geo.Mesh, position: int = 0, index: int = 0) -> None:
+    """Store the UVs of a set of a mesh in its shape, by the place of the set
+    in the mesh and the element of the shape that holds it."""
+    spread = mesh.uv_sets[position][1]
     if spread:
         pairs = [(spread[i], spread[i + 1]) for i in range(0, len(spread), 2)]
-        shape.attr("uvst[0].uvsp")._replace_elements(pairs)
+        shape.attr(f"uvst[{index}].uvsp")._replace_elements(pairs)
+
+
+def keep_colours(shape: Node, kept: geo.ColourSet, index: int) -> None:
+    """Store the colours of a set as the file holds them besides the mesh,
+    with as many numbers per colour as the set's representation."""
+    _, representation, colours, _ = kept
+    elements = []
+    for start in range(0, len(colours), 4):
+        colour = colours[start : start + 4]
+        if representation == 3:
+            colour = colour[:3]
+        elif representation == 1:
+            colour = colour[3:]
+        elements.append(tuple(colour))
+    if elements:
+        shape.attr(f"clst[{index}].clsp")._replace_elements(elements)
+
+
+def keep_mesh(shape: Node, mesh: geo.Mesh) -> None:
+    """Store a mesh in a shape that has none, its sets in the elements of
+    the shape that have their names."""
+    uv = set_indices(shape, "uvst", "uvsn", [s[0] for s in mesh.uv_sets])
+    colour = set_indices(shape, "clst", "clsn", [s[0] for s in mesh.colour_sets])
+    for position, index in enumerate(uv):
+        keep_uvs(shape, mesh, position, index)
+    for kept, index in zip(mesh.colour_sets, colour):
+        keep_colours(shape, kept, index)
+    shape.scene._add_mesh(shape, mesh, uv, colour)
 
 
 # A point of a curve, a surface or a lattice moved by less stays in place
@@ -543,7 +592,7 @@ def target_kept(wiring: Wiring, plug: Attribute) -> Target:
     sides = _sides(found)
 
     def take(other: Node) -> Points:
-        return _places(_shaped(wiring, other))[1]
+        return _places(shaped(wiring, other))[1]
 
     rest = Rest(shape, places, sizes, take)
     name = path_name(plug._path[:-1])
@@ -711,29 +760,6 @@ def topology(wiring: Wiring, node: Node) -> geo.Mesh:
     if not isinstance(found, geo.Mesh):
         raise NotImplementedError(f"the topology of {node.name}, which the file lacks")
     return found
-
-
-def faces_of(mesh: geo.Mesh) -> list[list[list[int]]]:
-    """The vertices of each loop of each face, in the face's order."""
-    edges = mesh.edges
-    faces: list[list[list[int]]] = []
-    face: list[list[int]] = []
-    loop: list[int] = []
-    for word in mesh.faces:
-        edge = word & geo.EDGE_INDEX
-        first, second = edges[edge * 2] & ~geo.HARD & 0xFFFFFFFF, edges[edge * 2 + 1]
-        loop.append(second if word & geo.REVERSED else first)
-        if word & geo.LOOP_END:
-            face.append(loop)
-            loop = []
-        if word & geo.FACE_END:
-            faces.append(face)
-            face = []
-    return faces
-
-
-def _edge_vertices(mesh: geo.Mesh, edge: int) -> tuple[int, int]:
-    return mesh.edges[edge * 2] & 0x7FFFFFFF, mesh.edges[edge * 2 + 1]
 
 
 def tweaks(node: Node) -> dict[int, Point]:

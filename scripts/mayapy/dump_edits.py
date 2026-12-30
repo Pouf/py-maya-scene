@@ -21241,7 +21241,6 @@ FILES = [
         "gpuCache1.cacheFileName",
     )
 ]
-CASES["deps"] = []
 COLOR = [
     ask("colorManagementPrefs", outputTarget=t, **{f: True})
     for t in ("renderer", "playblast")
@@ -24546,6 +24545,103 @@ CASES["queries"] += [
 ]
 
 
+def softened(name, edits, **values):
+    """A plane bent by a cluster, smoothed by a `deltaMush`, then edited."""
+    made = [
+        do(
+            "polyPlane",
+            name="drape",
+            width=4,
+            height=3,
+            subdivisionsX=4,
+            subdivisionsY=3,
+            constructionHistory=False,
+        ),
+        do("cluster", "drape.vtx[0:7]", name="fold"),
+        do("deltaMush", "drape", name="soft"),
+        do("setAttr", "foldHandle.translateY", 1),
+        do("setAttr", "foldHandle.rotateZ", 40),
+    ]
+    for attribute in sorted(values):
+        made.append(do("setAttr", "soft." + attribute, values[attribute]))
+    asked = []
+    for vertex in (0, 3, 6, 7, 8, 11, 12, 13, 19):
+        asked.append(do("pointPosition", "drape.vtx[%d]" % vertex, local=True))
+    asked.append(do("exactWorldBoundingBox", "drape"))
+    return (name, made + edits, asked)
+
+
+CASES["points"] += [
+    softened("points through a delta mush", []),
+    softened(
+        "points through a delta mush with free borders",
+        [],
+        pinBorderVertices=False,
+        smoothingIterations=4,
+        smoothingStep=0.8,
+    ),
+    softened(
+        "points through a delta mush by edge length",
+        [],
+        distanceWeight=0.7,
+        displacement=0.4,
+    ),
+    softened(
+        "points through a delta mush held along the normal",
+        [],
+        inwardConstraint=0.6,
+        outwardConstraint=0.2,
+        displacement=0,
+    ),
+    softened(
+        "points through a delta mush scaled, by weights",
+        [
+            do("setAttr", "soft.scale", 2, 2, 2, type="double3"),
+            do("setAttr", "soft.weightList[0].weights[6]", 0.25),
+            do("setAttr", "soft.envelope", 0.5),
+        ],
+    ),
+    softened(
+        "points through a cluster by weights set one by one",
+        [
+            do("setAttr", "soft.envelope", 0),
+            do("setAttr", "fold.weightList[0].weights[6]", 0.25),
+            do("setAttr", "fold.weightList[0].weights[0:2]", 0.5, 1, 0),
+            do("getAttr", "fold.weightList[0].weights[6]"),
+            do("getAttr", "fold.weightList[0].weights[3]"),
+        ],
+    ),
+    softened(
+        "points through a delta mush with no iteration",
+        [do("setAttr", "soft.smoothingIterations", 0)],
+    ),
+    softened(
+        "points through a delta mush scaled unevenly",
+        [do("setAttr", "soft.scaleX", 2)],
+    ),
+    softened(
+        "delete the history of a delta mush",
+        [do("delete", "drape", constructionHistory=True)],
+    ),
+    softened(
+        "duplicate a shape under a delta mush",
+        [
+            do("duplicate", "drape", name="twin"),
+            do("delete", "drape"),
+            do("rename", "twin", "drape"),
+        ],
+    ),
+    softened(
+        "move points under a delta mush",
+        [do("move", 0, 0.5, 0, "drape.vtx[7]", relative=True)],
+    ),
+    softened(
+        "points through a delta mush without its rest shape",
+        [do("disconnectAttr", "drapeShapeOrig.outMesh", "soft.originalGeometry[0]")],
+    ),
+]
+
+
 def answers(queries):
     calls = []
     for command, args, flags in queries:
@@ -24559,6 +24655,1505 @@ def new_scene():
     for plugin in cmds.pluginInfo(query=True, listPlugins=True) or []:
         if plugin not in STARTUP_PLUGINS:
             cmds.unloadPlugin(plugin, force=True)
+
+
+def imported(name, file_name, asked=(), before=(), **flags):
+    """A file imported in a scene, and what the scene then holds."""
+    told = [
+        ("ls", [], {"dagObjects": True, "long": True}),
+        ("ls", [], {"dependencyNodes": True}),
+        ("ls", [], {"type": SHARED_KINDS}),
+        ("ls", [], {"selection": True}),
+        ("file", [], {"query": True, "reference": True}),
+        ("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True}),
+        ("currentUnit", [], {"query": True, "linear": True}),
+        ("currentTime", [], {"query": True}),
+        ("fileInfo", [], {"query": True}),
+    ]
+    edits = list(before) + [of_file(file_name, i=True, **flags)]
+    return (name, edits, told + list(asked))
+
+
+SHARED_KINDS = [
+    "displayLayer",
+    "displayLayerManager",
+    "renderLayer",
+    "renderLayerManager",
+    "objectSet",
+    "script",
+    "reference",
+    "animLayer",
+    "lightLinker",
+    "partition",
+]
+CHILD = values("refCube.translate", "refCube.scaleY") + [
+    ("polyEvaluate", ["refCube"], {"vertex": True}),
+    ("listConnections", ["refCubeShape"], {"connections": True, "plugs": True}),
+]
+CASES["names"] += [
+    imported("import a file", "ref_child.ma", CHILD),
+    imported("import a binary file", "ref_child.mb", CHILD),
+    imported(
+        "import a file with a type and new nodes",
+        "ref_child.ma",
+        type="mayaAscii",
+        returnNewNodes=True,
+    ),
+    imported("import a file of the wrong type", "ref_child.ma", type="mayaBinary"),
+    imported("import a missing file", "missing.ma"),
+    imported("import the scene again", "names.ma", returnNewNodes=True),
+    imported(
+        "import the scene three times",
+        "names.ma",
+        before=[of_file("names.ma", i=True)],
+        returnNewNodes=True,
+    ),
+    imported("import in a namespace", "names.ma", namespace="imp"),
+    imported(
+        "import in a namespace twice",
+        "names.ma",
+        before=[of_file("names.ma", i=True, namespace="imp")],
+        namespace="imp",
+        returnNewNodes=True,
+    ),
+    imported(
+        "import in a namespace and merge",
+        "names.ma",
+        before=[of_file("names.ma", i=True, namespace="imp")],
+        namespace="imp",
+        mergeNamespacesOnClash=True,
+        returnNewNodes=True,
+    ),
+    imported("import in the namespace of the scene", "names.ma", namespace="ns"),
+    imported("import in the root namespace", "names.ma", namespace=":"),
+    imported(
+        "import in the root namespace and merge",
+        "names.ma",
+        namespace=":",
+        mergeNamespacesOnClash=True,
+    ),
+    imported("import with a renaming prefix", "names.ma", renamingPrefix="again"),
+    imported(
+        "import and rename all",
+        "ref_child.ma",
+        renamingPrefix="again",
+        renameAll=True,
+    ),
+    imported(
+        "import with no namespaces",
+        "names.ma",
+        usingNamespaces=False,
+        force=True,
+        preserveReferences=False,
+    ),
+    imported(
+        "import in the current namespace",
+        "names.ma",
+        before=[
+            ("namespace", [], {"add": "cur"}),
+            ("namespace", [], {"set": "cur"}),
+        ],
+    ),
+    imported(
+        "import in a group",
+        "names.ma",
+        groupReference=True,
+        groupName="held",
+        returnNewNodes=True,
+    ),
+    imported("import a file in metres", "units.ma", namespace="m"),
+    imported("import a file with a rig", "rig.ma", namespace="r"),
+    imported("import a file with instances", "instances.ma", returnNewNodes=True),
+    imported("import curves", "curves.mb"),
+    (
+        "edit imported nodes",
+        [
+            of_file("ref_child.ma", i=True, namespace="c"),
+            ("setAttr", ["c:refCube.translateX", 4], {}),
+            ("connectAttr", ["c:refCube.ty", "ns:target.tx"], {}),
+            ("rename", ["c:refCube", "c:box"], {}),
+            ("parent", ["c:box", "grpA"], {}),
+        ],
+        [
+            ("ls", [], {"dagObjects": True, "long": True}),
+            ("getAttr", ["c:box.translate"], {}),
+            ("listConnections", ["ns:target.tx"], {"plugs": True}),
+        ],
+    ),
+]
+CASES["units"] += [
+    imported("import a file in centimetres", "ref_child.ma", CHILD),
+    imported("import a rig in centimetres", "rig.ma", namespace="r"),
+]
+CASES["layers"] += [
+    imported("import a file in a scene with layers", "names.ma"),
+    imported("import a file with references of its own", "stage.ma"),
+    imported(
+        "import a file and keep its references",
+        "stage.ma",
+        preserveReferences=True,
+        returnNewNodes=True,
+    ),
+    imported(
+        "import a file in a namespace and keep its references",
+        "stage.ma",
+        preserveReferences=True,
+        namespace="imp",
+    ),
+    imported(
+        "import a file and load no references",
+        "stage.ma",
+        loadNoReferences=True,
+    ),
+    imported(
+        "import a file, keep its references and load none",
+        "stage.ma",
+        loadNoReferences=True,
+        preserveReferences=True,
+    ),
+    imported(
+        "import references of references",
+        "refs_nested.ma",
+        preserveReferences=True,
+        namespace="n",
+    ),
+    imported("import the nodes of references of references", "refs_nested.ma"),
+]
+CASES["stage"] += [
+    imported("import next to references", "ref_child.ma", CHILD),
+    imported(
+        "import references in a namespace that is taken",
+        "stage.ma",
+        before=loaded("aRN"),
+    ),
+    (
+        "rename a reference node",
+        [
+            ("lockNode", ["aRN"], {"lock": False}),
+            ("rename", ["aRN", "otherRN"], {}),
+        ],
+        STAGED
+        + [
+            ("referenceQuery", ["otherRN"], {"isLoaded": True}),
+            ("referenceQuery", ["otherRN"], {"filename": True}),
+            ("referenceQuery", ["otherRN"], {"nodes": True}),
+            ("getAttr", ["a:ctl.translate"], {}),
+        ],
+    ),
+    (
+        "ask a reference node of no file",
+        [("createNode", ["reference"], {"name": "loneRN"})],
+        [
+            ("referenceQuery", ["loneRN"], {"isLoaded": True}),
+            ("referenceQuery", ["loneRN"], {"filename": True}),
+            ("ls", [], {"references": True}),
+        ],
+    ),
+]
+CASES["names"] += [
+    (
+        "name nodes in the current namespace",
+        [
+            ("namespace", [], {"add": "cur"}),
+            ("namespace", [], {"add": "here", "parent": "cur"}),
+            ("namespace", [], {"set": "cur"}),
+        ]
+        + [
+            (command, list(args), dict(flags, name=name))
+            for name in ("ns:a", "cur:b", ":ns:c", ":d", "here:e", "no:f")
+            for command, args, flags in (
+                ("createNode", ["transform"], {}),
+                ("sets", [], {"empty": True}),
+                ("polyCube", [], {"constructionHistory": False}),
+                ("camera", [], {}),
+                ("joint", [], {}),
+                ("shadingNode", ["lambert"], {"asShader": True}),
+            )
+        ]
+        + [
+            ("rename", ["cur:a", ":new:g"], {}),
+            ("rename", ["cur:b", "new:h"], {}),
+        ],
+        [
+            ("ls", [], {"dagObjects": True, "long": True}),
+            ("ls", [], {"type": ["objectSet", "lambert"]}),
+            ("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True}),
+        ],
+    ),
+    (
+        "number names after others",
+        [
+            ("createNode", ["transform"], {"name": name})
+            for name in (
+                "leaf",
+                "leaf4_end",
+                "twig",
+                "twig007",
+                "twig02_end",
+                "stem",
+                "stem00",
+                "stem0_end",
+                "root",
+                "root00",
+                "root007",
+                "vein",
+                "vein0010",
+                "vein_9",
+                "ns:bud",
+                "ns:bud3x8",
+            )
+        ]
+        + [
+            (command, list(args), dict(flags, name=name))
+            for command, args, flags in (
+                ("createNode", ["transform"], {}),
+                ("polyCube", [], {"constructionHistory": False}),
+                ("spaceLocator", [], {}),
+                ("camera", [], {}),
+                ("camera", [], {}),
+            )
+            for name in ("leaf", "twig", "stem", "root", "vein", ":leaf", "ns:bud")
+        ]
+        + [
+            ("duplicate", ["leaf"], {}),
+            ("rename", ["twig", "leaf"], {}),
+            ("rename", ["leaf4_end", "leaf"], {}),
+        ],
+        [("ls", [], {"dagObjects": True, "long": True})],
+    ),
+    imported(
+        "import a file with references in a group",
+        "stage.ma",
+        groupReference=True,
+        groupName="held",
+    ),
+    imported(
+        "import a file in a group and keep its references",
+        "stage.ma",
+        groupReference=True,
+        groupName="held",
+        preserveReferences=True,
+    ),
+    imported(
+        "import in a group with no legal name",
+        "ref_child.ma",
+        groupReference=True,
+        groupName="123",
+    ),
+    imported(
+        "import in a namespace after a missing file",
+        "ref_child.ma",
+        before=[of_file("missing.ma", i=True, namespace="zz")],
+        namespace="zz",
+        returnNewNodes=True,
+    ),
+    (
+        "name lights in a new namespace",
+        [
+            ("namespace", [], {"add": "cur"}),
+            ("namespace", [], {"set": "cur"}),
+            ("directionalLight", [], {"name": "key"}),
+            ("shadingNode", ["pointLight"], {"asLight": True, "name": "ns:fill"}),
+        ],
+        [
+            ("ls", [], {"lights": True, "long": True}),
+            ("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True}),
+        ],
+    ),
+]
+CASES["stage"] += [
+    (
+        "rename a reference node into a namespace",
+        [
+            ("namespace", [], {"add": "new"}),
+            ("lockNode", ["aRN"], {"lock": False}),
+            ("rename", ["aRN", ":new:otherRN"], {}),
+        ],
+        STAGED
+        + [
+            ("referenceQuery", ["new:otherRN"], {"filename": True}),
+            ("referenceQuery", ["new:otherRN"], {"namespace": True}),
+        ],
+    ),
+    (
+        "rename a reference node not loaded",
+        [
+            ("file", [], {"unloadReference": "aRN"}),
+            ("lockNode", ["aRN"], {"lock": False}),
+            ("rename", ["aRN", "otherRN"], {}),
+        ],
+        [
+            ("ls", ["*foster*"], {}),
+            ("ls", [], {"type": "reference"}),
+            ("referenceQuery", ["otherRN"], {"isLoaded": True}),
+        ],
+    ),
+]
+
+
+COUNTED = dict.fromkeys(
+    ("vertex", "edge", "face", "uvcoord", "triangle", "shell"), True
+)
+
+
+def mesh_told(shape, faces=(), uv_sets=1):
+    """Queries that tell a mesh, its sets of UVs and the groups it is in."""
+    told = [
+        ("polyInfo", [shape], {"faceToVertex": True}),
+        ("polyInfo", [shape], {"edgeToVertex": True}),
+        ("getAttr", [shape + ".vrts[*]"], {}),
+        ("polyUVSet", [shape], {"query": True, "allUVSets": True}),
+        ("polyUVSet", [shape], {"query": True, "currentUVSet": True}),
+        ("polyColorSet", [shape], {"query": True, "allColorSets": True}),
+        ("polyEvaluate", [shape], COUNTED),
+        ("getAttr", [shape + ".componentTags[*].componentTagName"], {}),
+        ("listConnections", [shape], {"connections": True}),
+    ]
+    for index in range(uv_sets):
+        plug = "%s.uvSet[%d].uvSetPoints[*]" % (shape, index)
+        told.append(("getAttr", [plug], {}))
+    for face in faces:
+        name = "%s.f[%d]" % (shape, face)
+        told.append(("polyListComponentConversion", [name], {"toUV": True}))
+    return told
+
+
+def modelled(name, edits, shape=None, faces=(0,), asked=(), uv_sets=1):
+    """Edits of the meshes of `modelling`, and what the scene then holds."""
+    told = [
+        ("ls", [], {"selection": True}),
+        ("ls", [], {"dagObjects": True, "long": True}),
+        ("ls", [], {"type": "groupId"}),
+        ("sets", ["initialShadingGroup"], {"query": True}),
+        ("sets", ["paintSG"], {"query": True}),
+    ]
+    told += list(asked)
+    if shape is not None:
+        told += mesh_told(shape, faces, uv_sets)
+        flags = {"query": True, "normalXYZ": True}
+        told.append(("polyNormalPerVertex", [shape + ".vtx[*]"], flags))
+    return (name, edits, told)
+
+
+def made(command, *args, **flags):
+    """A polygon command with no history."""
+    flags["constructionHistory"] = False
+    return (command, list(args), flags)
+
+
+JOINED = "polySurfaceShape1"
+FACE_SETS = [
+    ("sets", ["crate.f[0:1]", "grid.f[2:5]"], {"name": "someFaces"}),
+    ("sets", ["crate.vtx[0:1]", "pieces.vtx[3]"], {"name": "someVertices"}),
+    ("sets", ["crate.e[2:4]"], {"name": "someEdges"}),
+]
+ASKED_SETS = [
+    ("sets", [name], {"query": True})
+    for name in ("someFaces", "someVertices", "someEdges")
+]
+QUAD = [(0, 0, 0), (4, 0, 0), (4, 0, -2), (0, 0, -2)]
+HOLED = QUAD + [(), (1, 0, -0.5), (1, 0, -1), (2, 0, -1)]
+CASES["modelling"] = [
+    modelled("unite two meshes", [made("polyUnite", "grid", "crate")], JOINED, (0, 14)),
+    modelled(
+        "unite the other way", [made("polyUnite", "crate", "grid")], JOINED, (0, 9)
+    ),
+    modelled(
+        "unite three meshes with a name and pivots at the center",
+        [made("polyUnite", "tube", "grid", "ball", name="body", centerPivot=True)],
+        "bodyShape",
+        (0, 20, 40),
+        values("body.rotatePivot", "body.scalePivot", "body.translate"),
+    ),
+    modelled(
+        "unite with colours, creases and two UV sets",
+        [made("polyUnite", "box", "crate")],
+        JOINED,
+        (0, 3, 12),
+        uv_sets=2,
+    ),
+    modelled(
+        "unite under a mirrored parent",
+        [made("polyUnite", "box", "mirrored")],
+        JOINED,
+        (0, 11),
+        [("objExists", ["holder"], {})],
+        uv_sets=3,
+    ),
+    modelled(
+        "unite by the names of the UV sets",
+        [made("polyUnite", "box", "mirrored", mergeUVSets=2)],
+        JOINED,
+        (0, 11),
+        uv_sets=3,
+    ),
+    modelled(
+        "unite with UV sets kept apart",
+        [made("polyUnite", "box", "mirrored", mergeUVSets=0)],
+        JOINED,
+        (0, 11),
+        uv_sets=4,
+    ),
+    modelled(
+        "unite meshes with components in sets",
+        FACE_SETS + [made("polyUnite", "crate", "grid", "pieces")],
+        JOINED,
+        (0, 9),
+        ASKED_SETS,
+    ),
+    modelled(
+        "unite what a group holds",
+        [
+            ("group", ["grid", "crate"], {"name": "both"}),
+            made("polyUnite", "both", name="one"),
+        ],
+        "oneShape",
+        (0,),
+        [("objExists", ["both"], {})],
+    ),
+    modelled(
+        "unite in a namespace",
+        [
+            ("namespace", [], {"add": "n"}),
+            made("polyUnite", "grid", "crate", name="n:one"),
+        ],
+        "n:oneShape",
+    ),
+    modelled(
+        "unite with a name taken",
+        [made("polyUnite", "grid", "crate", name="ball")],
+        "ball1Shape",
+    ),
+    modelled(
+        "unite with a name Maya changes",
+        [made("polyUnite", "grid", "crate", name="a b-c")],
+        "a_b_cShape",
+    ),
+    modelled("unite one mesh", [made("polyUnite", "grid")], "gridShape"),
+    modelled("unite a mesh with itself", [made("polyUnite", "grid", "grid")]),
+    modelled(
+        "unite two and one under a node that stays",
+        [
+            ("parent", ["crate", "ball"], {}),
+            made("polyUnite", "ball", "grid"),
+        ],
+        JOINED,
+    ),
+    modelled(
+        "delete faces", [made("polyDelFacet", "grid.f[0:4]")], "gridShape", (0, 5)
+    ),
+    modelled(
+        "delete faces with colours and creases",
+        [made("polyDelFacet", "box.f[2]", "box.f[5]")],
+        "boxShape",
+        (0, 4),
+        uv_sets=2,
+    ),
+    modelled(
+        "delete faces of sets",
+        FACE_SETS + [made("polyDelFacet", "crate.f[1:2]")],
+        "crateShape",
+        (0,),
+        ASKED_SETS,
+    ),
+    modelled("delete every face", [made("polyDelFacet", "grid.f[*]")], "gridShape"),
+    modelled(
+        "delete faces of two meshes",
+        [made("polyDelFacet", "grid.f[0]", "crate.f[0]")],
+        "gridShape",
+    ),
+    modelled(
+        "delete faces by delete",
+        [
+            ("select", ["grid.f[1]", "crate"], {}),
+            ("delete", ["grid.f[1]", "crate.f[3]"], {}),
+        ],
+        "gridShape",
+        (0, 1),
+        mesh_told("crateShape", (0,)),
+    ),
+    modelled(
+        "separate a mesh",
+        [made("polySeparate", "pieces")],
+        "polySurfaceShape1",
+        (0, 3),
+        mesh_told("polySurfaceShape2", (0,)) + mesh_told("polySurfaceShape3", (1,)),
+    ),
+    modelled(
+        "separate a mesh with a name",
+        [made("polySeparate", "piecesShape", name="part")],
+        "part1Shape",
+    ),
+    modelled(
+        "separate a mesh with components in sets",
+        FACE_SETS + [made("polySeparate", "pieces")],
+        "polySurfaceShape2",
+        (0,),
+        ASKED_SETS,
+    ),
+    modelled("separate a mesh of one piece", [made("polySeparate", "grid")]),
+    modelled("separate two meshes", [made("polySeparate", "grid", "pieces")]),
+    modelled(
+        "unite then separate",
+        [made("polyUnite", "box", "mirrored", name="u"), made("polySeparate", "u")],
+        "polySurfaceShape2",
+        (0, 1),
+        uv_sets=3,
+    ),
+    modelled(
+        "merge the vertices of a seam",
+        [made("polyMergeVertex", "seam", distance=0.001)],
+        "seamShape",
+        (0, 1),
+    ),
+    modelled(
+        "merge vertices with no distance",
+        [made("polyMergeVertex", "seam.vtx[*]")],
+        "seamShape",
+        (0, 1),
+    ),
+    modelled(
+        "merge two vertices far apart",
+        [
+            made(
+                "polyMergeVertex",
+                "grid.vtx[6]",
+                "grid.vtx[7]",
+                distance=0.0,
+                alwaysMergeTwoVertices=True,
+            )
+        ],
+        "gridShape",
+        (0, 1, 5),
+    ),
+    modelled(
+        "merge the vertices of a face and more",
+        [made("polyMergeVertex", "box", distance=0.6)],
+        "boxShape",
+        (0,),
+        uv_sets=2,
+    ),
+    modelled(
+        "merge vertices with components in sets",
+        FACE_SETS + [made("polyMergeVertex", "crate.vtx[0:3]", distance=1.0)],
+        "crateShape",
+        (0,),
+        ASKED_SETS,
+    ),
+    modelled(
+        "merge nothing", [made("polyMergeVertex", "ball", distance=0.0001)], "ballShape"
+    ),
+    modelled("soften edges", [made("polySoftEdge", "ball", angle=50)], "ballShape"),
+    modelled(
+        "soften every edge", [made("polySoftEdge", "tube", angle=180)], "tubeShape"
+    ),
+    modelled("harden every edge", [made("polySoftEdge", "ball", angle=0)], "ballShape"),
+    modelled("soften edges with no angle", [made("polySoftEdge", "tube")], "tubeShape"),
+    modelled(
+        "soften some edges",
+        [made("polySoftEdge", "crate.e[0:4]", angle=180)],
+        "crateShape",
+    ),
+    modelled(
+        "soften edges next to locked normals",
+        [made("polySoftEdge", "box", angle=100)],
+        "boxShape",
+    ),
+    modelled("reverse a mesh", [made("polyNormal", "grid", normalMode=0)], "gridShape"),
+    modelled("reverse faces", [made("polyNormal", "crate.f[0:1]")], "crateShape"),
+    modelled(
+        "reverse a mesh with locked normals", [made("polyNormal", "box")], "boxShape"
+    ),
+    modelled(
+        "triangulate a mesh", [made("polyTriangulate", "ball")], "ballShape", (0, 7)
+    ),
+    modelled(
+        "triangulate a mesh with colours",
+        [made("polyTriangulate", "box")],
+        "boxShape",
+        (0, 7),
+        uv_sets=2,
+    ),
+    modelled(
+        "triangulate faces of sets",
+        FACE_SETS + [made("polyTriangulate", "crate.f[1:3]")],
+        "crateShape",
+        (0, 1, 2),
+        ASKED_SETS,
+    ),
+    modelled("make a face", [made("polyCreateFacet", point=QUAD, texture=1)], JOINED),
+    modelled(
+        "make a face with a name and UVs in a unit square",
+        [made("polyCreateFacet", point=QUAD, texture=2, name="card")],
+        "cardShape",
+    ),
+    modelled(
+        "make a face with no UVs",
+        [made("polyCreateFacet", point=QUAD, texture=0)],
+        JOINED,
+    ),
+    modelled("make a face with a hole", [made("polyCreateFacet", point=HOLED)], JOINED),
+    modelled("make a face of two points", [made("polyCreateFacet", point=QUAD[:2])]),
+    modelled(
+        "let the normals of vertices go",
+        [("polyNormalPerVertex", ["box.vtx[0]"], {"unFreezeNormal": True})],
+        "boxShape",
+        (0,),
+        [
+            ("polyNormalPerVertex", ["box.vtx[0:3]"], {"query": True, flag: True})
+            for flag in ("freezeNormal", "allLocked", "normalX")
+        ],
+    ),
+    modelled(
+        "let every normal go",
+        [("polyNormalPerVertex", ["box"], {"unFreezeNormal": True})],
+        "boxShape",
+    ),
+    modelled(
+        "merge UVs",
+        [
+            ("polyEditUV", ["crate.map[9]"], {"uValue": -0.625, "vValue": 0.0}),
+            made("polyMergeUV", "crate.map[*]", distance=0.5),
+        ],
+        "crateShape",
+        (0, 4, 5),
+    ),
+    modelled(
+        "merge UVs of a set",
+        [made("polyMergeUV", "box.map[*]", distance=0.8, uvSetName="second")],
+        "boxShape",
+        (0, 1),
+        uv_sets=2,
+    ),
+    modelled("merge UVs with no distance", [made("polyMergeUV", "ball")], "ballShape"),
+]
+
+FREE = {"constructionHistory": False}
+
+
+def nurbs_asked(name, world=True):
+    """What tells the points and the knots of a curve or a surface."""
+    asked = values(name + ".cv[*]", name + ".degree", name + ".spans", name + ".form")
+    asked += values(name + ".minMaxValue") + [
+        ("listRelatives", [name], {"shapes": True}),
+        ("ls", [], {"selection": True}),
+        ("ls", [], {"type": ("nurbsCurve", "nurbsSurface")}),
+        ("getAttr", [name + ".worldMatrix"], {}),
+    ]
+    if world:
+        for index in (0, 1):
+            place = "{}.cv[{}]".format(name, index)
+            asked.append(("pointPosition", [place], {"world": True}))
+        asked.append(("arclen", [name], {}))
+    return asked
+
+
+CASES["points"] += [
+    (
+        "turn a selected curve end for end",
+        [("select", ["wavy"], {}), ("reverseCurve", [], {})],
+        nurbs_asked("wavy"),
+    ),
+]
+CASES["modelling"] += [
+    modelled(
+        "extrude faces kept together",
+        [made("polyExtrudeFacet", "grid.f[1:2]", "grid.f[5]", localTranslateZ=0.5)],
+        "gridShape",
+        (1, 12, 19),
+    ),
+    modelled(
+        "extrude faces with the flags the interface writes",
+        [
+            ("select", ["ball.f[0:2]"], {}),
+            made(
+                "polyExtrudeFacet",
+                keepFacesTogether=True,
+                pivotX=0,
+                pivotY=0,
+                pivotZ=0,
+                divisions=2,
+                twist=0,
+                taper=1,
+                localTranslateZ=-0.25,
+                thickness=0,
+                smoothingAngle=30,
+            ),
+        ],
+        "ballShape",
+        (0, 24, 30),
+    ),
+    modelled(
+        "extrude faces apart",
+        [
+            made(
+                "polyExtrudeFacet",
+                "tube.f[3:4]",
+                keepFacesTogether=False,
+                localTranslateZ=0.3,
+            )
+        ],
+        "tubeShape",
+        (3, 18, 25),
+    ),
+    modelled(
+        "extrude every face",
+        [made("polyExtrudeFacet", "seam", localTranslateZ=0.5)],
+        "seamShape",
+        (0, 2, 5),
+    ),
+    modelled(
+        "extrude faces with colours, creases and locked normals",
+        [made("polyExtrudeFacet", "box.f[0]", "box.f[3]", localTranslateZ=0.4)],
+        "boxShape",
+        (0, 3, 10, 16),
+        uv_sets=2,
+    ),
+    modelled(
+        "extrude faces of sets under a turned parent",
+        FACE_SETS
+        + [
+            made("polyExtrudeFacet", "crate.f[0:1]", localTranslateZ=0.2),
+            made("polyExtrudeFacet", "mirrored.f[1]", localTranslateZ=0.2),
+        ],
+        "mirroredShape",
+        (1, 3),
+        ASKED_SETS + mesh_told("crateShape", (0, 7), 1),
+        uv_sets=2,
+    ),
+    modelled(
+        "extrude faces of two meshes",
+        [made("polyExtrudeFacet", "grid.f[0]", "crate.f[0]", localTranslateZ=0.2)],
+    ),
+    modelled(
+        "extrude border edges",
+        [made("polyExtrudeEdge", "tube.e[0:5]", localTranslateZ=0.25, offset=0.1)],
+        "tubeShape",
+        (0, 18, 23),
+    ),
+    modelled(
+        "extrude edges apart",
+        [
+            made(
+                "polyExtrudeEdge",
+                "grid.e[0]",
+                "grid.e[2]",
+                keepFacesTogether=False,
+                offset=0.2,
+                divisions=2,
+            )
+        ],
+        "gridShape",
+        (0, 12, 15),
+    ),
+    modelled(
+        "extrude edges of sets",
+        FACE_SETS + [made("polyExtrudeEdge", "crate.e[1:2]", localTranslateZ=0.2)],
+        "crateShape",
+        (0, 6),
+        ASKED_SETS,
+    ),
+    modelled(
+        "smooth a closed mesh", [made("polySmooth", "ball")], "ballShape", (0, 90)
+    ),
+    modelled(
+        "smooth with the flags the interface writes",
+        [
+            made(
+                "polySmooth",
+                "grid",
+                method=0,
+                subdivisionType=0,
+                osdVertBoundary=1,
+                osdFvarBoundary=3,
+                osdFvarPropagateCorners=0,
+                osdSmoothTriangles=1,
+                osdCreaseMethod=0,
+                divisions=2,
+                boundaryRule=1,
+                continuity=1,
+                keepBorder=1,
+                keepSelectionBorder=1,
+                keepHardEdge=0,
+                keepTessellation=1,
+                keepMapBorders=1,
+                smoothUVs=1,
+                propagateEdgeHardness=0,
+                subdivisionLevels=1,
+                divisionsPerEdge=1,
+                pushStrength=0.1,
+                roundness=1,
+            )
+        ],
+        "gridShape",
+        (0, 47, 100),
+    ),
+    modelled(
+        "smooth a mesh of sets",
+        FACE_SETS + [made("polySmooth", "crate", divisions=1)],
+        "crateShape",
+        (0, 23),
+        ASKED_SETS,
+    ),
+    modelled(
+        "smooth pieces with a hidden face",
+        [made("polySmooth", "pieces")],
+        "piecesShape",
+        (0, 39),
+    ),
+    modelled("smooth creases", [made("polySmooth", "box")], "boxShape", uv_sets=2),
+    modelled(
+        "smooth some faces", [made("polySmooth", "grid.f[0:2]")], "gridShape", (0, 20)
+    ),
+]
+
+
+EDGED = [
+    ("polyInfo", ["grid"], {"edgeToVertex": True}),
+    ("polyInfo", ["box"], {"edgeToVertex": True}),
+]
+CASES["modelling"] += [
+    modelled(
+        "borders of deleted faces made hard",
+        [
+            ("delete", ["grid.f[4]", "box.f[1]"], {}),
+            ("polyNormal", ["grid.f[1]"], dict(FREE, normalMode=0)),
+            ("polyNormalPerVertex", ["box.vtx[0]"], {"unFreezeNormal": True}),
+        ],
+        asked=EDGED,
+    ),
+    modelled(
+        "soften some edges of a mesh with deleted faces",
+        [
+            ("delete", ["grid.f[4]"], {}),
+            ("polySoftEdge", ["grid.e[0]"], dict(FREE, angle=200)),
+        ],
+        asked=EDGED,
+    ),
+    modelled(
+        "move and colour vertices of an open mesh",
+        [
+            ("polyCube", [], dict(FREE, name="brick")),
+            ("delete", ["grid.f[4]", "brick.f[1]"], {}),
+            ("polyMoveVertex", ["grid.vtx[0]"], dict(FREE, localTranslateZ=0.2)),
+            ("polyColorPerVertex", ["brick.vtx[0]"], {"rgb": [1, 0, 0]}),
+        ],
+        "gridShape",
+        asked=EDGED + [("polyInfo", ["brick"], {"edgeToVertex": True})],
+    ),
+    modelled(
+        "reverse every face of an open mesh",
+        [
+            ("delete", ["grid.f[4]"], {}),
+            ("polyNormal", ["grid.f[*]"], dict(FREE, normalMode=0)),
+        ],
+        "gridShape",
+        asked=EDGED,
+    ),
+    modelled(
+        "merge UVs of a vertex others use too",
+        [
+            ("polyCube", [], dict(FREE, name="brick", subdivisionsX=1, width=2)),
+            (
+                "polyExtrudeFacet",
+                ["brick.f[2]", "brick.f[0]"],
+                dict(
+                    FREE,
+                    keepFacesTogether=False,
+                    localTranslateZ=-0.28,
+                    smoothingAngle=180,
+                ),
+            ),
+            ("polyMergeUV", ["brick"], dict(FREE, distance=2.0)),
+        ],
+        "brickShape",
+        range(14),
+    ),
+    modelled(
+        "smooth a mesh with UVs in a set",
+        [
+            ("polyCube", [], dict(FREE, name="brick")),
+            ("sets", ["brick.map[2:7]", "brick.f[1:2]"], {"name": "marked"}),
+            ("polySmooth", ["brick"], dict(FREE, divisions=1)),
+        ],
+        "brickShape",
+        asked=[("sets", ["marked"], {"query": True})],
+    ),
+    modelled(
+        "edges that come together",
+        [
+            ("polyCube", [], dict(FREE, name="brick", subdivisionsX=2, width=2)),
+            (
+                "polyMergeVertex",
+                ["brick.vtx[%d]" % index for index in (1, 4, 7, 10)],
+                dict(FREE, distance=1.05),
+            ),
+            (
+                "polyPlane",
+                [],
+                dict(FREE, name="tile", subdivisionsX=3, subdivisionsY=3),
+            ),
+            ("polyTriangulate", ["tile"], FREE),
+            (
+                "polyMergeVertex",
+                ["tile.vtx[%d]" % index for index in (9, 2, 6, 5)],
+                dict(FREE, distance=0.4),
+            ),
+        ],
+        asked=mesh_told("brickShape") + mesh_told("tileShape"),
+    ),
+    modelled(
+        "extrude with an angle past a half turn",
+        [
+            (
+                "polyExtrudeFacet",
+                ["ball.f[2:3]"],
+                dict(FREE, localTranslateZ=0.3, smoothingAngle=310),
+            )
+        ],
+        "ballShape",
+    ),
+    modelled(
+        "normals of a face with a hole",
+        [
+            (
+                "polyCreateFacet",
+                [],
+                dict(
+                    FREE,
+                    name="frame",
+                    point=[
+                        (0, 0, 0),
+                        (4, 0, 0),
+                        (4, 4, 0),
+                        (0, 4, 0),
+                        (),
+                        (1, 1, 0),
+                        (1, 2, 0),
+                        (2, 2, 0),
+                        (2, 1, 0),
+                    ],
+                ),
+            ),
+            ("polyExtrudeEdge", ["frame.e[1]"], dict(FREE, localTranslateZ=0.5)),
+            ("polySoftEdge", ["frame"], dict(FREE, angle=180)),
+        ],
+        asked=[
+            ("polyNormalPerVertex", ["frame.vtx[*]"], {"query": True, "xyz": True}),
+            ("polyInfo", ["frame"], {"edgeToVertex": True}),
+        ],
+    ),
+    modelled(
+        "delete faces along with nodes",
+        [("delete", ["box.f[0]", "crate"], {})],
+        "boxShape",
+    ),
+]
+CASES["units"] += [
+    (
+        "import a file in a group with its pivots",
+        [
+            (
+                "file",
+                ["$PY_MAYA_SAMPLES/prop.ma"],
+                {"i": True, "groupReference": True, "groupName": "held"},
+            ),
+            (
+                "file",
+                ["$PY_MAYA_SAMPLES/prop.mb"],
+                {
+                    "reference": True,
+                    "namespace": "kept",
+                    "groupReference": True,
+                    "groupName": "shelf",
+                },
+            ),
+        ],
+        [
+            ("getAttr", ["held.rotatePivot"], {}),
+            ("getAttr", ["held.scalePivot"], {}),
+            ("getAttr", ["shelf.rotatePivot"], {}),
+            ("getAttr", ["shelf.scalePivot"], {}),
+            ("listRelatives", ["held", "shelf"], {"children": True}),
+        ],
+    ),
+    (
+        "read and write a plug with an index it does not need",
+        [("setAttr", ["cube.translateX[0]", 3], {})],
+        [
+            ("getAttr", ["cube.translateX"], {}),
+            ("getAttr", ["cube.translateX[0]"], {}),
+        ],
+    ),
+]
+
+
+SKEW = [
+    [(0, 0, 0), (0, 0, 1.0004), (1, 0, 1), (1, 0, 0)],
+    [(0, 0, 0), (0, 0, 1.0012), (1, 0, 1), (1, 0, 0)],
+    [(0, 0, 0), (1, 0, 0.4), (1.15, 0, 0), (1, 0, -0.4)],
+    [(0, 0, 0), (2, 1, 0), (2, 0, 2), (0, 0.5, 2)],
+]
+SKEWED = [
+    made("polyCreateFacet", point=points, texture=2, name="skew%d" % index)
+    for index, points in enumerate(SKEW)
+]
+BACKWARDS = [
+    [(0, 0, 0), (-1, 0, 0), (0, 1, 0)],
+    [(0, 0, 0), (-1, 0, 0), (-0.4, -1, 2)],
+    [(0, 0, 0), (-1, 0, 0), (2, 1, -1)],
+    [(0, 0, 0), (-1, 0, 0.01), (0, -1, 0)],
+    [(0, 0, 0), (-1, 0, 0.01), (0, 0, 1)],
+    [(0, 0, 0), (1, 0, 0), (0, 0, 1)],
+    [(1, 2, 0), (-1, 2, 0), (-1, 2, 3), (0.5, 2, 2)],
+]
+FLAT = [
+    made("polyPlane", name="tile", subdivisionsX=3, subdivisionsY=1),
+    made(
+        "polyMergeVertex",
+        "tile.vtx[1]",
+        "tile.vtx[2]",
+        "tile.vtx[5]",
+        "tile.vtx[6]",
+        distance=0.4,
+    ),
+]
+CASES["modelling"] += [
+    modelled(
+        "cut skew quads in two",
+        SKEWED + [("polyTriangulate", ["skew%d" % i for i in range(4)], FREE)],
+        asked=[("polyInfo", ["skew%d" % i], {"faceToVertex": True}) for i in range(4)],
+    ),
+    modelled(
+        "extrude faces that walk an edge one way",
+        [
+            made("polyPlane", name="tile", subdivisionsX=3, subdivisionsY=1),
+            made("polyNormal", "tile.f[1]", normalMode=0),
+            made("polyExtrudeFacet", "tile.f[*]", localTranslateZ=0.2),
+        ],
+        asked=mesh_told("tileShape", range(3)),
+    ),
+    modelled("merge the UVs of merged vertices", FLAT, "tileShape", (0, 1)),
+    modelled(
+        "merge the UVs of a cube across its seams",
+        [
+            made("polyCube", name="brick", subdivisionsX=2, width=2),
+            (
+                "polyMergeVertex",
+                ["brick.vtx[%d]" % index for index in (0, 1, 3, 4, 9, 10)],
+                dict(FREE, distance=1.05),
+            ),
+        ],
+        asked=mesh_told("brickShape", (0, 1, 2)),
+    ),
+    modelled(
+        "extrude and soften faces of no area",
+        [
+            made(
+                "polyCreateFacet",
+                point=[(0, 0, 0), (1, 0, 0), (3, 0, 0)],
+                texture=0,
+                name="thread",
+            ),
+            made("polyExtrudeFacet", "thread.f[*]", localTranslateZ=0.2),
+            made("polySoftEdge", "thread", angle=100),
+        ],
+        asked=mesh_told("threadShape"),
+    ),
+    modelled(
+        "edit a mesh that is locked",
+        [
+            ("lockNode", ["gridShape"], {"lock": True}),
+            made("polySoftEdge", "grid", angle=180),
+            made("polyExtrudeFacet", "grid.f[0]", localTranslateZ=0.2),
+            made("polyMergeVertex", "grid", distance=0.1),
+            made("polyTriangulate", "grid"),
+            ("delete", ["grid.f[0]"], {}),
+        ],
+        "gridShape",
+        asked=[("ls", [], {"selection": True, "long": True})],
+    ),
+    modelled(
+        "merge UVs that several vertices share",
+        [
+            made("polyPlane", name="tile", subdivisionsX=1, subdivisionsY=1),
+            made("polyExtrudeEdge", "tile.e[1]", divisions=2, localTranslateZ=0.4),
+            made("polyExtrudeEdge", "tile.e[7]", localTranslateZ=0.3),
+            made("polyMergeUV", "tile", distance=3.0),
+        ],
+        "tileShape",
+        range(4),
+    ),
+    modelled(
+        "smooth UVs swapped along an edge",
+        [
+            made("polyCube", name="brick", subdivisionsX=1, width=2),
+            ("delete", ["brick.f[0:4]"], {}),
+            made("polyExtrudeEdge", "brick.e[1:3]", localTranslateZ=0.33, offset=0.14),
+            made("polySmooth", "brick", divisions=1, smoothUVs=True),
+        ],
+        "brickShape",
+        range(16),
+    ),
+    modelled(
+        "make faces whose first side runs back",
+        [
+            made("polyCreateFacet", point=points, texture=1, name="back%d" % index)
+            for index, points in enumerate(BACKWARDS)
+        ],
+        asked=[
+            ("getAttr", ["back%d.uvSet[0].uvSetPoints[*]" % index], {})
+            for index in range(len(BACKWARDS))
+        ],
+    ),
+]
+CASES["names"] += [
+    (
+        "read elements of nodes of one name",
+        [("setAttr", ["|grpB|cube.translateX", 2], {})],
+        [
+            ("getAttr", ["cubeShape.vrts[*]"], {}),
+            ("getAttr", ["cubeShape.vrts"], {"size": True}),
+            ("getAttr", ["cubeShape.vrts"], {"multiIndices": True}),
+            ("getAttr", ["cubeShape.pnts[0:1]"], {}),
+            ("getAttr", ["cube.worldMatrix[*]"], {}),
+            ("getAttr", ["cube.worldMatrix"], {"size": True}),
+            ("getAttr", ["cubeShape.uvSet[*].uvSetName"], {}),
+        ],
+    ),
+    (
+        "list the relatives of sets of components",
+        [
+            made("polyPlane", name="leaf", subdivisionsX=2, subdivisionsY=1),
+            made("polyPlane", name="twig", subdivisionsX=1, subdivisionsY=1),
+            ("group", ["leaf"], {"name": "branch"}),
+            ("sets", ["leaf", "twig"], {"name": "both"}),
+            ("sets", ["leaf.vtx[0:2]", "leaf.f[1]", "twig"], {"name": "parts"}),
+        ],
+        [
+            ("listRelatives", list(words), flags)
+            for words in (("both",), ("parts",), ("both", "parts"))
+            for flags in ({}, {"parent": True}, {"allDescendents": True})
+        ]
+        + [
+            ("listRelatives", ["branch", "leaf"], {"allDescendents": True}),
+            ("listRelatives", ["leaf", "leaf"], {"allDescendents": True}),
+        ],
+    ),
+]
+for title, flags in (
+    ("import twice in the default namespace", {"defaultNamespace": True}),
+    ("import twice in groups", {"groupReference": True}),
+    (
+        "import twice in the root namespace and merge",
+        {"namespace": ":", "mergeNamespacesOnClash": True},
+    ),
+):
+    flags = dict(flags, i=True)
+    CASES["names"].append(
+        (
+            title,
+            [("file", ["$PY_MAYA_SAMPLES/names.ma"], flags)] * 2,
+            [
+                ("ls", [], {"dagObjects": True, "long": True}),
+                ("ls", [], {"type": "objectSet"}),
+                ("namespaceInfo", [], {"listOnlyNamespaces": True, "recurse": True}),
+            ],
+        )
+    )
+
+
+BRICK = ("polyCube", [], dict(FREE, name="brick"))
+HARD_EDGES = [("polyInfo", ["brick"], {"edgeToVertex": True})]
+CASES["transforms"] += [
+    (
+        "soften edges in radians",
+        [BRICK, ("polySoftEdge", ["brick"], dict(FREE, angle=1.6))],
+        HARD_EDGES,
+    ),
+    (
+        "extrude a face with an angle in radians",
+        [BRICK, ("polyExtrudeFacet", ["brick.f[1]"], dict(FREE, smoothingAngle=1.6))],
+        HARD_EDGES,
+    ),
+]
+CASES["modelling"] += [
+    modelled(
+        "separate with a name of several digits",
+        [made("polySeparate", "pieces", name="part009")],
+    ),
+    modelled(
+        "separate with a later number taken",
+        [
+            ("createNode", ["transform"], {"name": "part20"}),
+            made("polySeparate", "pieces", name="part5"),
+        ],
+    ),
+    modelled(
+        "separate with the next number taken by a shape",
+        [
+            ("createNode", ["transform"], {"name": "part6Shape"}),
+            made("polySeparate", "pieces", name="part5"),
+        ],
+    ),
+    modelled(
+        "merge UVs by a distance below zero",
+        [made("polyMergeUV", "box.map[*]", distance=-0.8)],
+        "boxShape",
+    ),
+]
+
+
+CORNERS_MERGED = [
+    made("polyPlane", name="leaf", subdivisionsX=3, subdivisionsY=2),
+    made("polyMergeVertex", "leaf.vtx[2]", "leaf.vtx[5]", distance=-0.6),
+]
+TURNED_FACES = [
+    made("polyCube", name="folded"),
+    made("polyNormal", "folded.f[1]", normalMode=0),
+    ("select", [], {"clear": True}),
+]
+CASES["modelling"] += [
+    modelled("merge vertices by a distance below zero", CORNERS_MERGED, "leafShape"),
+    modelled(
+        "unfreeze the normals of a mesh with vertices moved",
+        [
+            ("move", [0, 0.5, 0, "box.vtx[1]"], {"relative": True}),
+            ("polyNormalPerVertex", ["box.vtx[0:1]"], {"unFreezeNormal": True}),
+        ],
+        "boxShape",
+        asked=values("boxShape.pnts[*]"),
+    ),
+    (
+        "extrude faces next to one turned over",
+        TURNED_FACES + [made("polyExtrudeFacet", "folded.f[0:1]", localTranslateZ=0.2)],
+        mesh_told("foldedShape"),
+    ),
+    (
+        "extrude an edge of a face turned over",
+        TURNED_FACES + [made("polyExtrudeEdge", "folded.e[2]", localTranslateZ=0.4)],
+        mesh_told("foldedShape"),
+    ),
+    modelled(
+        "extrude faces of no area over others",
+        [
+            made("polyPlane", name="leaf", subdivisionsX=2, subdivisionsY=1),
+            made("polyExtrudeFacet", "leaf", keepFacesTogether=False),
+            made("polyExtrudeFacet", "leaf.f[0:3]", localTranslateZ=0.2),
+        ],
+        "leafShape",
+    ),
+    modelled(
+        "unite meshes with names of UV sets that follow a number",
+        [
+            made("polyCube", name="one"),
+            made("polyCube", name="two"),
+            (
+                "polyUVSet",
+                ["two"],
+                {"copy": True, "uvSet": "map1", "newUVSet": "map11"},
+            ),
+            made("polyUnite", "one", "two", name="both", mergeUVSets=False),
+        ],
+        "bothShape",
+        uv_sets=3,
+    ),
+    modelled(
+        "move a vertex of a mesh with faces in no shading group left",
+        [
+            made("polyMoveVertex", "grid.vtx[0]", localTranslateZ=0.1),
+            made("polyMoveVertex", "pieces.vtx[0]", localTranslateZ=0),
+        ],
+        asked=[
+            ("listConnections", ["gridShape"], {"type": "groupId"}),
+            ("listConnections", ["piecesShape"], {"type": "groupId"}),
+        ],
+    ),
+]
+COLOURED = {"rgb": [1, 0, 0]}
+PAINTED = [
+    made("polyCube", name="bare"),
+    ("polyColorSet", ["bare"], {"create": True, "colorSet": "blank"}),
+    ("polyColorSet", ["bare"], {"create": True, "colorSet": "painted"}),
+    ("polyColorSet", ["bare"], {"currentColorSet": True, "colorSet": "painted"}),
+    ("polyColorPerVertex", ["bare.vtx[0]"], COLOURED),
+    made("polyCube", name="plain"),
+    made("polyUnite", "bare", "plain", name="both"),
+]
+COLOUR_SETS = {"query": True, "allColorSets": True}
+UVS_HELD = [
+    made("polyCube", name="brick"),
+    ("sets", ["brick.map[12:13]"], {"name": "held"}),
+    ("sets", ["brick.vtx[0]"], {"name": "corner"}),
+    ("delete", ["brick.f[3:5]", "brick.f[0:1]"], {}),
+]
+UVS_ASKED = [
+    ("sets", ["held"], {"query": True}),
+    ("sets", ["held"], {"query": True, "size": True}),
+    ("sets", ["corner"], {"query": True}),
+    ("sets", ["brick.f[0]"], {"isMember": "held"}),
+    ("listRelatives", ["held"], {"parent": True}),
+    ("listRelatives", ["held"], {}),
+    ("listSets", [], {"object": "brickShape"}),
+    ("ls", [], {"type": "groupId"}),
+    ("listConnections", ["held"], {}),
+]
+CASES["modelling"] += [
+    (
+        "separate a mesh with a colour set with no colour",
+        PAINTED + [made("polySeparate", "both", name="bit")],
+        [
+            ("polyColorSet", ["bit"], COLOUR_SETS),
+            ("polyColorSet", ["bit1"], COLOUR_SETS),
+            ("polyColorSet", ["bit"], {"query": True, "currentColorSet": True}),
+        ],
+    ),
+    ("delete the faces of all the UVs in a set", UVS_HELD, UVS_ASKED),
+    (
+        "soften a mesh with a set left empty",
+        UVS_HELD + [made("polySoftEdge", "brick", angle=30)],
+        UVS_ASKED,
+    ),
+    (
+        "unite a mesh with a set left empty",
+        UVS_HELD
+        + [made("polyCube", name="other"), made("polyUnite", "other", "brick")],
+        [
+            ("sets", ["held"], {"query": True}),
+            ("ls", [], {"type": "groupId"}),
+            ("listSets", [], {"object": "polySurfaceShape1"}),
+        ],
+    ),
+]
+ANIM_LAYERS = [
+    ("ls", [], {"type": "animLayer"}),
+    ("ls", ["*_layerA", "*_other"], {}),
+    ("ls", ["*:*"], {"dependencyNodes": True}),
+    ("animLayer", [], {"query": True, "root": True}),
+    ("animLayer", [["box.translateX"]], {"query": True, "affectedLayers": True}),
+]
+CASES["layers"] += [
+    (
+        "rename a layer and its blend nodes",
+        [("rename", ["layerA", "other"], {})],
+        ANIM_LAYERS + [("animLayer", ["other"], {"query": True, "blendNodes": True})],
+    ),
+    (
+        "rename a layer when a blend node's name is taken",
+        [
+            ("createNode", ["transform"], {"name": "box_translateX_other"}),
+            ("namespace", [], {"add": "space"}),
+            ("rename", ["layerA", "other"], {}),
+            ("namespace", [], {"set": ":space"}),
+            ("rename", [":other", "again"], {}),
+        ],
+        ANIM_LAYERS
+        + [("animLayer", ["space:again"], {"query": True, "blendNodes": True})],
+    ),
+    (
+        "make layers of nodes in a namespace",
+        [
+            ("namespace", [], {"add": "space"}),
+            ("rename", ["box", "space:crate"], {}),
+            made("polyCube", name="fresh"),
+            ("rename", ["fresh", "space:fresh"], {}),
+            ("animLayer", ["new"], {}),
+            (
+                "animLayer",
+                ["new"],
+                {"edit": True, "attribute": ["space:fresh.translateX"]},
+            ),
+            ("animLayer", ["space:late"], {}),
+            (
+                "animLayer",
+                ["space:late"],
+                {
+                    "edit": True,
+                    "attribute": ["space:fresh.rotate", "space:fresh.translateY"],
+                },
+            ),
+        ],
+        ANIM_LAYERS[:4]
+        + [
+            ("animLayer", ["new"], {"query": True, "blendNodes": True}),
+            ("animLayer", ["space:late"], {"query": True, "blendNodes": True}),
+            ("animLayer", ["space:late"], {"query": True, "attribute": True}),
+        ],
+    ),
+]
+CASES["names"] += [
+    (
+        "list cameras in a namespace and instanced",
+        [
+            ("camera", [], {"name": "shot"}),
+            ("namespace", [], {"add": "space"}),
+            ("rename", ["shot1", "space:shot"], {}),
+            ("camera", [], {"name": "twice", "orthographic": True}),
+            ("instance", ["twice1"], {"name": "copy"}),
+        ],
+        [
+            ("listCameras", [], {}),
+            ("listCameras", [], {"perspective": True}),
+            ("listCameras", [], {"orthographic": True}),
+        ],
+    ),
+    imported(
+        "import animation layers in a namespace",
+        "layers.ma",
+        [
+            ("animLayer", [], {"query": True, "root": True}),
+            ("animLayer", ["low:layerA"], {"query": True, "blendNodes": True}),
+        ],
+        namespace="low",
+    ),
+    (
+        "edit a mesh with faces in sets in a namespace",
+        [
+            made("polyCube", name="spaced"),
+            ("sets", ["spaced.f[0:2]"], {"name": "threeFaces"}),
+            ("namespace", [], {"add": "space"}),
+            ("rename", ["spaced", "space:spaced"], {}),
+            made("polyNormal", "space:spaced.f[0]", normalMode=0),
+        ],
+        [
+            ("ls", [], {"type": "groupId"}),
+            ("sets", ["threeFaces"], {"query": True}),
+        ],
+    ),
+    (
+        "delete faces in sets of a mesh in a namespace",
+        [
+            made("polyCube", name="spaced"),
+            ("sets", ["spaced.f[0:2]"], {"name": "threeFaces"}),
+            ("namespace", [], {"add": "space"}),
+            ("rename", ["spaced", "space:spaced"], {}),
+            ("delete", ["space:spaced.f[0]"], {}),
+        ],
+        [
+            ("ls", [], {"type": "groupId"}),
+            ("sets", ["threeFaces"], {"query": True}),
+        ],
+    ),
+]
+LEAF_CORNER = ["leaf.vtx[1]", "leaf.vtx[4]", "leaf.vtx[5]"]
+CASES["modelling"] += [
+    modelled(
+        "merge three vertices the last of which is near both others",
+        [
+            made(
+                "polyPlane",
+                name="leaf",
+                width=3,
+                height=2,
+                subdivisionsX=3,
+                subdivisionsY=2,
+            ),
+            made("polyTriangulate", "leaf"),
+            made("polyMergeVertex", *LEAF_CORNER, distance=1.2),
+        ],
+        "leafShape",
+    ),
+]
 
 
 def statements(nodes):

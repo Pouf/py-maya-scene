@@ -108,10 +108,11 @@ def _hierarchy(roots: list[Named]) -> list[Named]:
     return found
 
 
-def _descendants(node: Node, path: str) -> list[Named]:
+def _descendants(node: Node, path: str, seen: set[int]) -> list[Named]:
     """What is under the node, the deepest first, as `listRelatives
     -allDescendents` lists it. The nodes under a shape are left out, but for
-    the shape asked, and an instanced node comes once, by its first path."""
+    the shape asked, and an instanced node comes once, by its first path.
+    `seen` holds the `id` of the nodes listed."""
     found = []
     stack = _children(node, path)
     while stack:
@@ -120,7 +121,6 @@ def _descendants(node: Node, path: str) -> list[Named]:
         if not child._is_shape:
             stack += _children(child, child_path)
     found.reverse()
-    seen = set()
     listed = []
     for child, child_path in found:
         if id(child) not in seen:
@@ -184,6 +184,13 @@ def ls(
     for flag, node_type in _KINDS.items():
         if flags.get(flag):
             types.append(node_type)
+    materials, textures = flags.get("materials"), flags.get("textures")
+    if materials and textures or types and (materials or textures):
+        # Maya then lists the nodes of each
+        raise NotImplementedError("ls of materials or textures and other types")
+    if types and flags.get("dependencyNodes"):
+        # Every node is one. Their order next to a type depends on the version
+        raise NotImplementedError("ls -dependencyNodes and types")
     if types and (patterns or flags.get("dagObjects")):
         found = [(n, p) for n, p in found if _of_types(n, types, "exactType" in flags)]
     elif types:
@@ -350,7 +357,12 @@ def has_attribute(node: Node, attribute: str) -> bool:
     except ValueError:
         return False
     absent = absent_attributes(node)
-    return all(name in specs and name not in absent for name, _ in path)
+    for name, index in path:
+        if name not in specs or name in absent:
+            return False
+        if index is not None and not specs[name].multi:
+            return False
+    return True
 
 
 def check_plug(text: str) -> None:
@@ -462,9 +474,12 @@ def owner(names: Names, node_name: str, attribute: str) -> Named:
         return names.one(node_name)
     except ValueError:
         found = having(names, node_name, attribute)
-        if len(found) != 1:
-            raise
-        return found[0]
+        if len(found) == 1:
+            return found[0]
+        if attribute and not names.find(node_name):
+            text = f"{node_name}.{attribute}"
+            raise ValueError(f"No object matches name: {text}") from None
+        raise
 
 
 def long_name(node: Node, attribute: str) -> str:
@@ -530,6 +545,8 @@ def _is_part(node: Node, rest: str) -> bool:
         return False
     for bracket in brackets:
         sides = bracket_sides(bracket)
+        if sides is None and re.fullmatch(r"(u|v|uv)n?", kind):
+            raise NotImplementedError(f"{node.name}.{rest}, a place on a surface")
         if sides is None:
             raise TypeError(f"Object {node.name}.{rest} is invalid")
         if all(side.isdigit() for side in sides) and int(sides[0]) > int(sides[1]):
@@ -662,34 +679,20 @@ def makes_member(source: Plug, destination: Plug) -> bool:
     return first == "dnsm" or (first == "dsm" and is_member(source))
 
 
-def _members(wiring: Wiring, node: Node) -> tuple[list[Named], list[Named]]:
-    """The DAG nodes that are members of a set, then the shapes that are
-    members by some of their components."""
-    whole, partly = [], []
-    for _, source, destination in wiring.entries(node):
-        if destination.node is not node or not source.node.is_dag:
-            continue
-        if destination.attribute.partition("[")[0] != "dsm":
-            continue
-        if not is_member(source):
-            continue
-        named = (source.node, source.path)
-        (partly if "." in source.attribute else whole).append(named)
-    return whole, partly
-
-
 def list_relatives(
     names: Names,
     args: tuple[Any, ...],
     flags: dict[str, Any],
-    wiring: Callable[[], Wiring],
+    members: Callable[[Node], tuple[list[Named], list[Named]]],
 ) -> list[str] | None:
-    """`wiring` is read for the relatives of a set only."""
+    """`members` gives the DAG nodes that are members of a set, then the
+    shapes that are by some of their components."""
     check_flags("listRelatives", flags, _RELATIVES_FLAGS)
     above = flags.get("parent") or flags.get("allParents")
     # The nodes asked, `True` for one its components stand for, which counts
     # as their parent
     asked: list[tuple[Node, str, bool]] = []
+    with_set = False
     for name in strings(args):
         if "." in name:
             owners, parts = plug_owners(names, name)
@@ -701,11 +704,15 @@ def list_relatives(
                 asked.append((node, path, False))
                 continue
             # Maya takes a set for its members
-            whole, partly = _members(wiring(), node)
+            with_set = True
+            whole, partly = members(node)
             asked += [(member, place, False) for member, place in whole]
             if above:
                 asked += [(member, place, True) for member, place in partly]
+    if with_set:
+        asked = list(dict.fromkeys(asked))
     found: list[Named] = []
+    seen: set[int] = set()
     for node, path, partial in asked:
         if partial and above:
             found.append((node, path))
@@ -715,7 +722,7 @@ def list_relatives(
         elif flags.get("parent"):
             found += names.find(parent_path(path))
         elif flags.get("allDescendents"):
-            found += _descendants(node, path)
+            found += _descendants(node, path, seen)
         else:
             found += _children(node, path)
     if flags.get("shapes"):

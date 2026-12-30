@@ -426,7 +426,7 @@ the `vt`, `ed`, `n`, `fc` (with the faces' `mu` and `mc` lists), `cd`, `cvd`,
 | Points | u32 float count, then x, y, z 32-bit floats per vertex, in centimetres |
 | Edges | u32 word count, then 2 vertex indices per edge. Bit 31 of the first one is set on hard edges, whose third `.ma` value is 0 |
 | Faces | u32 word count, then a word per face edge. The low 29 bits are the edge index, bit 31 marks an edge used in reverse, written `-1 - index` in `.ma`, bit 30 ends a loop and bit 29 ends a face. A face's last edge has both, the last edge of a loop that a hole follows has bit 30 only |
-| Normals | u32 float count, then x, y, z per face vertex up to the last one set, 1e20 for the others (`n`). If there are any, a u32 flag, 0 when Maya saves a mesh it built and 1 once it has read the normals from a `.ma` mesh value. Its meaning is not known |
+| Normals | u32 float count, then x, y, z per normal, 1e20 for those Maya computes (`n`). Normals are numbered in the order the face vertices first use them. The face vertices of a vertex that smooth edges join share one, so the number of a normal is that of its face vertex only on a mesh whose edges are all hard. The list stops at the last one set. If there are any, a u32 flag, 0 when Maya saves a mesh it built and 1 once it has read the normals from a `.ma` mesh value. Its meaning is not known |
 | UV sets | u32 count, then if there are any a u32 index of the current set (`cuvs`), and per set its name, a u32 float count and the u, v floats, a u32 count and an int32 UV index per face vertex, -1 for none (`mu`). A shape always has `map1`, which Maya refuses to delete. A mesh value set from MEL text with no `"uvMaps"` has no set, and then no pin blocks either (fixture `geometry`, `noUvHolder`) |
 | Colour sets | u32 count, then if there are any a u32 index of the current set (`ccls`), and per set its name, a u32 representation (1 alpha, 3 RGB, 4 RGBA), a u32 float count and R, G, B, A floats per colour, a u32 count and an int32 colour index per face vertex, -1 for none (`mc`) |
 | Component data | Blocks in turn for edge creases (`cd`), vertex creases (`cvd`), invisible faces (`hfd`), then pinned UVs (`pd[n]`), one block per UV set up to the first empty one. An empty block is a u32 0. Otherwise a u32 1, a u32 1, a u32 kind (2 for edges and UVs, 3 for vertices, 1 for faces), a u32 count and that many indices, then for kinds other than 1 a u32 count and that many 32-bit float values |
@@ -1044,17 +1044,29 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   own name when no other node has it (`soloShape->soloCurveShape`), else by
   its whole path under the shape (`a|planeShape->|curve1`).
 - `listRelatives` gives bare names unless `-path` or `-fullPath` is set, even
-  when several nodes share them.
+  when several nodes share them. `-allDescendents` lists each node once
+  whatever is asked, the other flags repeat what several nodes asked have.
+  With a set among them each member counts once, and so does a shape with
+  components in it, which is their parent.
 - `ls` orders names with their digits read as numbers, `above2` before
   `above10`, and `driven0_parentConstraint1` between `driven0` and
   `driven1`. A zero before a number is a number of its own, `above010`
   comes before `above1`.
-- A name that is taken gets the number after the highest one that ends
-  such a name, whatever numbers are free below. `twig`, `twig1` and `twig5`
-  make the next one `twig6`, also when `twig2` is what was asked. Numbers
-  written with zeros in front (`leaf07`) count only when there are no
-  others. A `#` at the end of a name takes the next number too, 1 for a
-  name no node has. Names in a namespace are numbered apart.
+- A name that is taken gets the number after the highest one that follows
+  it in a name, whatever comes after that number and whatever numbers are
+  free below. `twig`, `twig1` and `twig5` make the next one `twig6`, also
+  when `twig2` is what was asked, and `twig9_end` makes it `twig10`. The
+  number with the fewest zeros in front wins over a higher one, `leaf007`
+  next to `leaf02` makes `leaf03`. A name that ends with zeros alone
+  (`leaf0`, `leaf00`) counts when there are no others. A `#` at the end of a
+  name takes the next number too, 1 for a name no node has. Names in a
+  namespace are numbered apart.
+- The shape of a primitive goes by its transform, but when the name was taken
+  and is in a namespace by the name asked, `ns:leaf1` holds `ns:leafShape`. A
+  locator does so with a current namespace or a name that starts with a
+  colon. A camera always gets a number. `leaf3` makes the transform `leaf`
+  with the next number and the shape `leaf3Shape1`, and `:leaf` starts at
+  `leaf1` and `leafShape1`, higher numbers in use or not.
 - Commands take patterns (`q?`, `*.tx`). A pattern of nodes gives them by
   name, one of plugs or components in the reverse order, those of the nodes
   that have the attribute. `ls` with a pattern among its words gives plugs
@@ -1300,6 +1312,9 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
 - `getAttr -multiIndices` gives the indices of the elements of a multi, as
   many as `getAttr -size` counts, and `None` and 1 for a plug that is no
   multi.
+- `getAttr` of elements (`cubeShape.vrts[*]`, `cube.worldMatrix[*]`) of a name
+  several nodes share gives those of each node, the last node first, and
+  passes over the nodes that have none.
 - `listAttr -scalar` keeps the attributes of one number, an address
   included, `-hasData` leaves out messages, `-unlocked` locked plugs,
   `-string` takes patterns of the attribute's own long name and
@@ -2367,6 +2382,13 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
 - `namespace -setNamespace` makes the nodes `createNode`, `spaceLocator`,
   `group` and `sets` make go in it, and the names `rename` gives. Files
   hold neither the current namespace nor a namespace no node is in.
+  A name given with a namespace is in the current one too, unless it
+  starts with a colon. `createNode`, `group`, the primitives,
+  `spaceLocator`, `shadingNode` and `camera` make a namespace the scene lacks,
+  the other commands leave it out, `rename` unless the name starts with a
+  colon. With a current namespace, `sets`, `joint`, `createDisplayLayer`,
+  `animLayer`, `curve`, `instance`, `expression` and the deformers try a name
+  that is taken again without its first colon, then without its namespace.
   `-addNamespace` raises for one that exists, `-removeNamespace` for one
   that holds nodes, unless it merges them with the root or the parent or
   deletes them. `-moveNamespace` leaves the source empty, and `-rename`
@@ -2400,14 +2422,25 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
   only those through attributes that affect the one they were reached
   through, as `cmds.affects` tells, a plug passing on its own value. A
   node reached again through another attribute is followed again from
-  there, and listed once. `-levels` counts the nodes but transforms and
-  shapes, `-pruneDagObjects` leaves out transforms and shapes, constraints
-  but the first node, and what is past them, `-interestLevel` the nodes
-  whose `isHistoricallyInteresting` is lower. `-future` follows the plugs
-  of a node in the order `listConnections` gives them. `-allConnections`
-  follows every connection of a node, whatever affects what. The shape a
-  deformer gives in `outputGeometry[2]` has its history through
-  `input[2]` alone.
+  there, and listed once. `-pruneDagObjects` leaves out transforms and
+  shapes, constraints but the first node, and what is past them,
+  `-interestLevel` the nodes whose `isHistoricallyInteresting` is lower.
+  `-future` follows the plugs of a node in the order `listConnections`
+  gives them. `-allConnections` follows every connection of a node,
+  whatever affects what. The shape a deformer gives in
+  `outputGeometry[2]` has its history through `input[2]` alone. The members
+  a set takes by components go by their index, and
+  `defaultColorMgtGlobals` is never listed, not even in its own history.
+- `listHistory -levels` upstream counts the nodes but transforms, and stops
+  at the level. With `-future` a transform but the first counts for nothing
+  with what it drives, with `-allConnections` every node counts. These two
+  look at the node past the last level, then drop what still waits from that
+  node.
+- `listHistory -groupLevels` leaves out the nodes whose
+  `isHistoricallyInteresting` is under 1, whatever `-interestLevel` says, and
+  with `-future` lists what `-allFuture` does. `-future` without these two
+  follows from a shape only what takes its local geometry (`outMesh`,
+  `local`, `latticeOutput`), when something does.
 - The history of a plug is that of its node, whatever drives the plug. The
   plug of a transform starts at the transform, that of its shape and a
   component at the shape. Several nodes give their histories one after the
@@ -2435,6 +2468,10 @@ Measured in Maya 2022 and 2025 on `layers`.
   scale but with `scaleAccumulationMode` 0, the plug's value in a layer that
   overrides and for a boolean or an enum. The plug goes into the layer's
   `dagSetMembers`, an element of a multi too.
+- A new blend node is named `<node>_<attribute>_<layer>` from the whole names,
+  a `_` for each `:`, and the namespace of the layer hides what comes before
+  it. Renaming the layer names its blend nodes again from the names alone, in
+  the current namespace.
 - The three rotations of a node have a blend node each, joined into one
   `animBlendNodeAdditiveRotation` named `<node>_rotate_<layer>` once all are
   in the layer, and apart again when one leaves.
@@ -2502,6 +2539,153 @@ Measured in Maya 2022 and 2025 on `points`.
   `curve1.spans`. A curve shape's spans, degree and form are those of the
   curve it stores.
 
+### Polygons modelled
+
+Measured in Maya 2022 and 2025 with `constructionHistory` off, on the fixture
+`modelling`.
+
+- **What stays.** An edit of a mesh keeps the vertices, edges, UVs and colours
+  that are still used, in their old order, and renumbers them. Creases,
+  invisible faces and locked normals follow. Tweaks (`pnts`) are baked in the
+  points. A colour set with no colour left keeps its name only.
+- **Faces deleted** (`polyDelFacet`, `delete` of faces). When every face goes
+  the last one stays, and it is selected. The other components of the mesh
+  leave the selection with `polyDelFacet`, `delete` only takes out the faces
+  it is given.
+- **Object groups.** The group of a set the mesh has components in gets a new
+  `groupId`, numbered after the highest left once the old ones are deleted. A
+  set with nothing left in it loses its group. A mesh in a set as a whole gets
+  none. `polyNormalPerVertex` changes no group. UVs in a set keep their
+  numbers, and leave it with `polySmooth`. The new nodes take the namespace of
+  the mesh, but with `delete` of faces the current one. The group of the faces
+  in no shading group goes with any of these edits, `polyMoveVertex` too.
+- When the faces of all the UVs a set has are deleted, their group stays with
+  its `groupId` and its connections and holds nothing. The next edit of the
+  mesh drops it.
+- **Component tags.** Maya 2025 renumbers them, and a tag with nothing left
+  keeps its name. Maya 2022 keeps the numbers and drops those past the end.
+- **Vertices merged** (`polyMergeVertex`). Vertices no further apart than
+  `distance`, 0.01 when not given, its sign left out, in centimetres in the
+  space of the mesh, join their lowest number at their mean, and so do those
+  one of them joins.
+  Two vertices exactly `distance` apart stay when nothing in the mesh is
+  further apart than that along an axis. Faces and edges that collapse go. A
+  mean is summed in 32 bit floats, in the order of the numbers. Points are
+  then multiplied by one over their count, UVs divided by it. Vertices join
+  two by two, each with the lower ones near it in the order of the numbers,
+  and an edge that comes with a vertex goes where the lower one has an edge to
+  the same neighbour already.
+- **UVs of merged vertices.** The faces are taken in order. Where corners of
+  a face come together, the UVs of the others join that of the first at their
+  mean, and a face that stays keeps the first one alone. A UV that a face
+  before went through joins only when the first one is new, and, in a face
+  that goes, when their vertices came together already.
+- **Faces of no area.** A face whose area is under 5e-11 square centimetres
+  counts as looking up the z axis, in the normals, the angles between faces
+  and the push of an extrusion. A vertex between extruded faces that cancel
+  out is pushed up z too.
+- **Quads cut in two** (`polyTriangulate`). A quad is cut along its shorter
+  diagonal, along the one from its second vertex as long as its square is not
+  more than 1/0.999 times that of the other. When the two halves then face
+  opposite ways, or one has less than the square root of 0.02 times the area
+  of the other, Maya cuts off a corner instead.
+- **UVs merged** (`polyMergeUV`). The UVs of one vertex nearer than `distance`,
+  its sign left out, go to their mean, a UV several faces use counting for
+  each. A UV that other vertices use too stays there as it was. The corners
+  are taken face by face,
+  and a UV that others join at several vertices ends at the mean of the vertex
+  met last. With no `distance` all the UVs of a vertex merge. A set named with
+  `uvSetName` becomes the current one, and the selection keeps the old numbers.
+- **UVs and colours no face uses** go when faces are deleted, a mesh is
+  separated or vertices are merged, even when no vertex is near another.
+  `polyMergeUV` drops the UVs only. The other commands keep both, so the UVs
+  keep their numbers.
+- **Edges** (`polySoftEdge`). An edge is smooth when its faces turn by less
+  than `angle`, 30 degrees when not given, else in the unit of the scene as
+  `smoothingAngle` is. From 180 degrees on every edge between two faces is. An edge of one face or of more than two is hard, and so is one its two
+  faces walk the same way.
+- **Border edges.** Deleting faces leaves the edges it opens as they were.
+  `polySoftEdge`, `polyExtrudeFacet`, `polyExtrudeEdge`, `polyMoveVertex`,
+  `polyColorPerVertex`, `polyNormalPerVertex` and `polyNormal` of some of the
+  faces then make every edge of a single face hard, whatever they are given.
+- **Normals Maya computes.** Those of the faces around are weighted by the
+  angle of each corner, worked out from its cosine as a 32 bit float. A face
+  with holes looks as its outline does. An extrusion takes the angle of its
+  `smoothingAngle` to the nearest whole turn, so 270 counts as 90.
+- **Faces turned over** (`polyNormal`). A face keeps its first vertex and is
+  walked the other way.
+- **Meshes joined** (`polyUnite`). The points are those of the world in 32 bit
+  floats, one mesh after the other. Locked normals go through the inverse
+  transpose of the matrix and are not made unit length again. The faces of a
+  mirrored mesh are walked the other way from the same first vertex. UV sets
+  join by name with `mergeUVSets` 1, and with 0 a taken name gets a number
+  after it, so `map1` gives `map11`. Colour sets join by name. The shapes given
+  go, and the transforms this leaves empty, but
+  the sets they were in stay. The result has the `displaySmoothMesh` and the
+  current colour set of the first mesh.
+- **Component tags of meshes joined.** Those of one name join. In Maya 2025
+  faces and edges of one name give a tag of nothing, in Maya 2022 the edges of
+  the faces are added to the edges. The mesh of a `.mb` gives only the tags
+  its `MESH` holds, which may be fewer than the `gtag` records of the shape.
+- **Pieces** (`polySeparate`). Each piece becomes a mesh under the old
+  transform, in the order of their first faces, with its UVs and colours
+  numbered as its faces use them, and without the colour sets that have no
+  colour. Maya 2022 gives them no tags.
+- **Names.** With no `name` transforms are `polySurface1` and shapes
+  `polySurfaceShape1`, each numbered on its own. With one, transforms take the
+  free name and their shape is that name with `Shape`. Later pieces take the
+  numbers after the highest one in use, with as many digits as the name, so
+  `part007` is followed by `part008`. When the name has a namespace or
+  characters Maya replaced, every shape takes the name as asked instead.
+- **Numbers skipped.** `polySeparate`, and `polyUnite` in Maya 2025, leave
+  `groupId` numbers unused, two per set the meshes are in as a whole and one
+  per group made. `polyUnite` in Maya 2025 puts the faces in no group in the
+  first set with a group of faces, through `ciog.cog`.
+- **Face from points** (`polyCreateFacet`). The UVs are the points seen along
+  the normal, fitted in the unit square with `texture` 1, a corner each with
+  2. With 1 the first side runs along u, and v grows to its left, seen with
+  the normal towards the eye. When the shortest turn that brings the normal to
+  z leaves that side along -x, to 1e-5, v grows to its right instead, which
+  mirrors the UVs. An empty tuple between points starts a hole.
+- `polyNormalPerVertex -query -allLocked` gives one value for everything
+  named, the other queries one per face vertex. They come face by face around
+  each vertex, from its border or from its last edge.
+- `polyInfo` writes `FACE` or `EDGE`, the number and the vertices in columns of
+  seven characters, and `Hard` for a hard edge.
+- `polyEvaluate -vertexComponent` and `-edgeComponent` count the vertices and
+  edges with a crease with those selected.
+- **Faces extruded** (`polyExtrudeFacet`). The faces keep their numbers and the
+  new ones come after, side by side along the borders of the faces given. The
+  push is along the normals in the world, those of the faces at a border
+  vertex and the angle weighted mean at one inside. Edges of the new faces and
+  every border edge of the mesh are smooth by `smoothingAngle`. New faces are
+  in the sets and tags of the face they grow from, new edges and vertices in
+  none.
+- Faces that walk an edge the same way are extruded apart along it, as those
+  that share none. `polyExtrudeEdge` takes such an edge as one of a single
+  face, pushed along the sum of its two normals.
+- When every face of a mesh is extruded together, a copy of each looking the
+  other way comes first. A face with border edges only gets such a copy too.
+- **Edges extruded** (`polyExtrudeEdge`). The new faces take the material, the
+  sets and the tags of the face that walks the edge forward. `offset` moves
+  away from that face and is in centimetres whatever the unit of the scene,
+  where `localTranslateZ` is in that unit. The UVs of a new face are a unit
+  square in Maya 2022, and lie against those of the edge in Maya 2025.
+- An extrusion can leave one UV on several vertices. Maya splits it when it
+  opens the file, so the numbers of UVs then differ from those of the session
+  that saved it. Files keep the UV shared.
+- **Meshes smoothed** (`polySmooth`). The points are those of Catmull and
+  Clark, but the vertices of a border stay in place. A face gives one face per
+  corner, from its second vertex on. The vertices come first, then the middles
+  of the edges, then those of the faces, where UVs have the faces before the
+  edges. Every edge but the border ones is smooth and no normal stays locked.
+  UVs are smoothed with `smoothUVs` only, and colours are halved in each face.
+  Two faces share the UV in the middle of an edge when they have the same UV
+  at each end of it.
+- **What is selected after.** `polyExtrudeFacet` leaves the faces given,
+  `polyExtrudeEdge` the last new edges, each by its own name, and `polySmooth`
+  every new face after one division, nothing after several.
+
 ### Rigs edited
 
 Measured in Maya 2022 and 2025 on `rig`.
@@ -2558,6 +2742,8 @@ Measured in Maya 2022 and 2025 on `rig`.
   values within the limits that are on. `setAttr` of a limit or of its
   switch does too, once Maya computes the value. It then keeps what it
   got when the limit goes off.
+- `transformLimits -query` gives translations in centimetres whatever the
+  unit of the scene, `getAttr` on the limits in that unit.
 - `removeMultiInstance` removes an element and what is under it, with
   `-b true` its connections, and refuses a connected element without.
 - Constraints: a point and a parent constraint place a target at its
@@ -2915,6 +3101,17 @@ centimetres, `p` is a point of the geometry a deformer takes.
   matrix of the shape in `geomMatrix`.
 - `percent` writes `weightList[n].weights[v]` as 32 bit floats and answers 1
   for a vertex with none.
+- `deltaMush` smooths the points `smoothingIterations` times. Each time a
+  point moves by 0.9 times `smoothingStep` of the way to the mean of its edge
+  neighbours, each weighted by its rest distance to the power of
+  `-distanceWeight`. `pinBorderVertices` keeps those of a border. Of each move,
+  the part along the normal loses `inwardConstraint` of it when it goes
+  inwards, `outwardConstraint` when it goes outwards. `displacement` then puts
+  back what the same smoothing takes off the rest shape, in the frame of an
+  edge, the normal and their cross product, times `scale`. The envelope and
+  the weights mix the result with the points taken. The rest shape comes from
+  `originalGeometry`, or is what the deformer takes when nothing is connected
+  there. Points agree with Maya's within 1.2e-6.
 
 ### What utility nodes give
 
@@ -3395,6 +3592,52 @@ managers a file lacks are made by Maya when it opens it.
 
 The errors, all `RuntimeError`, in the order Maya checks: nothing selected, no
 `-type`, a folder that does not exist, a file that exists without `-force`.
+
+### Files imported
+
+Measured in Maya 2022 and 2025 on `names`, `units`, `layers` and `stage`.
+
+`file -import` takes the nodes of a file for the scene's own, each with a new
+UUID. Those of its references keep the UUIDs of their file.
+
+- A name the scene has gets the name of the file and `_` in front, or that of
+  `-renamingPrefix`, then a number when that is taken too. A transform renamed
+  renames its shape. `-renameAll` renames every node that is in no namespace.
+- A node under a parent counts as having a taken name only when a node of no
+  parent or outside the DAG has it, which goes for the name with the prefix
+  too. In a second group `names_grpA` needs no number.
+- A namespace of the file that the scene has gets the next number. It is
+  merged only with `-namespace` and `-mergeNamespacesOnClash`. With
+  `-defaultNamespace` it gets a number, and names that are taken get one with
+  no prefix.
+- `-namespace imp` puts the nodes in it, in `imp1` when it is taken. `:` puts
+  them in the root, with numbers for the names taken. Without the flag they
+  go in the current namespace.
+- The cameras, the default nodes and their values, the units, the scene's
+  `fileInfo` keys and the name of the scene stay the scene's. Sets,
+  partitions, display layers and shading groups join the scene's lists. Render
+  layers and their manager are left out of a file that loads no reference, and
+  come in with a prefix else.
+- References in the file become nodes of the scene. The reference node stays,
+  locked, with no file. With `-preserveReferences` they become references of
+  the scene. `-loadReferenceDepth none` leaves them unloaded.
+- `-groupReference` puts the nodes of the world under a group named
+  `-groupName`, `transform1` when that has no legal character. Those of the
+  references of the file stay in the world. The pivots of the group are at the
+  center of the box of what it holds, as with `group`, and so are those of the
+  group `file -reference -groupReference` makes.
+- The command answers `None`, the path with `-type`, the path of a reference
+  it loaded, or with `-returnNewNodes` the names, those of no path sorted and
+  then the paths. Nothing is selected after it.
+
+A file of another type than `-type` raises `RuntimeError` "Error reading
+file.", a missing one "File not found.".
+
+A reference node with no file answers empty lists for its edits, and raises
+`RuntimeError` "Reference node 'propRN' is not associated with a reference
+file." for the rest. Renaming a reference node leaves the name of its
+`propRNfosterParent1`. Renamed into a namespace, `new:propRN`, its nodes keep
+their names until the file is opened again, when they are in `new` too.
 
 ### Members and components of sets
 

@@ -7,6 +7,7 @@ documented in `docs/file_format.md`.
 from __future__ import annotations
 
 import struct
+from collections import Counter
 from typing import Any, List, NamedTuple, Tuple
 
 from .scene_chunks import (
@@ -188,6 +189,37 @@ def encode_mesh(mesh: Mesh) -> bytes:
         parts.append(_U32.pack(0))
     parts.append(mesh.sections)
     return b"".join(parts)
+
+
+def edges_of(mesh: Mesh) -> list[tuple[int, int]]:
+    """The two vertices of each edge."""
+    ends = mesh.edges
+    return [(a & ~HARD, b) for a, b in zip(ends[::2], ends[1::2])]
+
+
+def faces_of(mesh: Mesh) -> list[list[list[int]]]:
+    """The vertices of each loop of each face, in the face's order."""
+    edges = edges_of(mesh)
+    faces: list[list[list[int]]] = []
+    face: list[list[int]] = []
+    loop: list[int] = []
+    for word in mesh.faces:
+        edge = word & EDGE_INDEX
+        first, second = edges[edge]
+        loop.append(second if word & REVERSED else first)
+        if word & LOOP_END:
+            face.append(loop)
+            loop = []
+        if word & FACE_END:
+            faces.append(face)
+            face = []
+    return faces
+
+
+def border_edges(mesh: Mesh) -> set[int]:
+    """The edges a single face walks, and once."""
+    uses = Counter(word & EDGE_INDEX for word in mesh.faces)
+    return {edge for edge, count in uses.items() if count == 1}
 
 
 def decode_tags(sections: bytes) -> list[tuple[str, bytes]]:

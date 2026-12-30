@@ -143,6 +143,8 @@ class Loaded:
         self.own_name = own_name
         self.value = value
         self.storage = storage
+        # In the format of the scene, once its nodes can be the scene's own
+        self.converted: SceneStorage | None = None
         self.made = made
         self.file = Path()
         # The reference nodes, as its file names them, of those of its file

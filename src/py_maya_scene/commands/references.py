@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, NamedTuple, Tuple
@@ -13,6 +14,8 @@ from ..models.loading import expanded, placeholder
 from ..models.name_index import joined
 from ..models.node import Node
 from ..models.reference_saving import edit_path, live_edits
+from ..models.referencing import SHARED
+from ..storage.base import MAYA_FILE_TYPES
 from .flags import check_flags, single
 from .names import parses
 from .nodes import long_name
@@ -56,6 +59,18 @@ class Known(NamedTuple):
         if self.value.flag != NAMESPACE:
             return self.space
         return joined(self.space, self.value.namespace.strip(":"))
+
+
+def absolute(path: str) -> str:
+    """The path from the drive, one with a variable stays."""
+    if "$" in path or os.path.isabs(path):
+        return path
+    return os.path.abspath(path).replace("\\", "/")
+
+
+def maya_type(path: str) -> str | None:
+    """The type of a Maya file by its extension."""
+    return MAYA_FILE_TYPES.get(os.path.splitext(path)[1].lower())
 
 
 def all_references(names: Names) -> list[Known]:
@@ -156,6 +171,10 @@ def find_reference(
     found = named_reference(names, name, listed)
     if found is None and parses(name):
         for node, _ in names.find(name):
+            if node.type == "reference" and node.name != SHARED:
+                raise RuntimeError(
+                    f"Reference node '{name}' is not associated with a reference file."
+                )
             for one in listed:
                 if node._reference is not None and one[0].node is node._reference.node:
                     found = one

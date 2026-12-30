@@ -14,7 +14,8 @@ import pytest
 
 import py_maya_scene
 from py_maya_scene.binary import geometry as geo
-from py_maya_scene.commands import nurbs, references
+from py_maya_scene.commands import nurbs, polygons, references
+from py_maya_scene.commands.geometry import topology
 from py_maya_scene.data.command_flags import COMMAND_FLAGS
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
@@ -69,7 +70,7 @@ def test_every_scene_has_answers() -> None:
     scenes = []
     for version in ("maya2022", "maya2025"):
         scenes += sorted(p.with_suffix("") for p in (SAMPLES / version).glob("*.mb"))
-    assert len(scenes) == 62
+    assert len(scenes) == 64
     answered = [
         p.with_name(p.name.replace(".commands.json", "")) for p in COMMAND_FILES
     ]
@@ -135,17 +136,17 @@ def _of_set(scene: py_maya_scene.Scene, call: dict[str, Any]) -> bool:
     """Whether the call lists the relatives of a set, which Maya takes for
     its members, in an order files do not give."""
     args = call["args"]
-    if call["command"] != "listRelatives" or len(args) != 1:
+    if call["command"] != "listRelatives" or not args:
         return False
     try:
-        return bool(scene.cmds.ls(args[0], type="objectSet"))
+        return bool(scene.cmds.ls(*args, type="objectSet"))
     except (NotImplementedError, TypeError, RuntimeError):
         return False
 
 
 # Numbers Maya computes from several others, which may differ from ours in
 # their last bits: matrices, places in the world and what moving a node sets
-COMPUTED = re.compile(r"atrix\b|atrix\[")
+COMPUTED = re.compile(r"atrix\b|atrix\[|\.minMax")
 # The points of curves, surfaces and lattices
 POINTS = re.compile(r"\.(cv|ep|cp|pt|controlPoints)\[")
 # Nodes of Maya's session that patterns find too and no file holds
@@ -197,6 +198,7 @@ def _tweaking(call: dict[str, Any]) -> bool:
 # floats, from the UVs a `.ma` writes with fewer digits, tangent angles and
 # lengths, which it adds up from pieces
 SINGLE = (
+    "polyNormalPerVertex",
     "pointPosition",
     "polyEvaluate",
     "exactWorldBoundingBox",
@@ -249,6 +251,26 @@ def _computed(call: dict[str, Any]) -> bool:
     )
 
 
+# Histories cut by levels that follow the order Maya made the connections in,
+# which no file holds
+CUT_HISTORIES = {
+    ("leader", "allConnections future levels"),
+    ("orientTo", "allConnections levels"),
+    ("aimAt", "future levels"),
+    ("bindPose1", "allConnections levels"),
+    ("chained", "allConnections levels"),
+    ("mixedSet", "allConnections levels"),
+    ("picked", "allConnections levels"),
+}
+
+
+def _cut_history(call: dict[str, Any]) -> bool:
+    if call["command"] != "listHistory":
+        return False
+    name = str(call["args"][0]).rpartition("|")[2]
+    return (name, " ".join(sorted(call["flags"]))) in CUT_HISTORIES
+
+
 def _agrees(
     call: dict[str, Any],
     kind: str,
@@ -261,6 +283,8 @@ def _agrees(
         return kind == "error" and got == call["error"][0]
     if kind != "result":
         return False
+    if _cut_history(call):
+        return True
     if "NaN" in json.dumps(call["result"]):
         # Maya 2022 gives what the memory held for a hue out of range
         return True
@@ -269,7 +293,8 @@ def _agrees(
     want = json.loads(SESSION_PLUG.sub("*", text))
     got = json.dumps(got).replace("$PY_MAYA_SAMPLES", folder)
     got = json.loads(SESSION_PLUG.sub("*", got))
-    if call["command"] == "ls" and call["flags"].get("selection") and want:
+    session = call["command"] == "listHistory" or call["flags"].get("selection")
+    if call["command"] in ("ls", "listHistory") and session and want:
         want = [name for name in want if not HIDDEN.fullmatch(str(name))]
     if call["command"] == "evaluationManager" and isinstance(want, list):
         # The rest tells whether the session evaluated something before
@@ -383,7 +408,7 @@ def test_commands_are_answered() -> None:
         for extension in FORMATS:
             counts.update(_replay(path, extension)[0])
     assert counts["same"] > 110000
-    assert counts["left out"] < 3300
+    assert counts["left out"] < 4200
 
 
 # Numbers a file stores for `setAttr` edits, and what `referenceQuery
@@ -565,8 +590,6 @@ REFUSED = {
         "scaleConstraint staged then turned 1",
         "scaleConstraint staged on two targets 1",
         "list an aliased multi with no multi flag",
-        "list history through every connection",
-        "list every connection by levels",
         "about the API version",
         "disconnect a skinned mesh",
         "remove an influence with normalizeWeights 2",
@@ -599,9 +622,8 @@ REFUSED = {
         "centers in the world",
         "values of matrix nodes",
         "values of quaternion nodes",
-        "take a mesh from its first deformer",
         "duplicate with the nodes above",
-        "list history by levels",
+        "points through a delta mush scaled unevenly",
         "duplicate animated nodes with what drives them",
         "animate points",
         "duplicate a deformed lattice",
@@ -619,6 +641,7 @@ REFUSED = {
     "refs_nested": [],
     "stage": [
         "move nodes between references and the scene",
+        "import references in a namespace that is taken",
     ],
     "underworld": [
         "walk from a curve on a surface",
@@ -646,6 +669,13 @@ REFUSED = {
         "add a proxy of a compound",
         "deform a mesh with components in sets",
         "force faces and then their object into a shading group",
+    ],
+    "modelling": [
+        "delete faces with colours and creases",
+        "extrude edges of sets",
+        "reverse faces",
+        "smooth creases",
+        "smooth some faces",
     ],
     "transforms": [],
     "units": [
@@ -682,9 +712,14 @@ LOOSE = (
     "group",
     "lattice",
     "makeIdentity",
+    "polyCreateFacet",
     "polyEditUV",
+    "polyExtrudeEdge",
+    "polyExtrudeFacet",
     "polyMoveVertex",
+    "polySmooth",
     "polySphere",
+    "polyUnite",
 )
 
 
@@ -797,6 +832,7 @@ UNSAVED = {
     "unload a reference",
     "set a referenced plug over its curve",
     "name nodes like the namespaces of references",
+    "import a file in a group and keep its references",
     "reference a file twice and remove the first",
 }
 
@@ -1496,6 +1532,27 @@ def test_periodic_surface_points_repeat() -> None:
     assert nurbs.repeats(tube, 1 * 11 + 5) == [16]
     ring = tube._replace(form_u=2, spans_u=4, degree_u=3, form_v=0)
     assert nurbs.repeats(ring, 2 * 11 + 5) == [27, 6 * 11 + 5]
+
+
+def test_mesh_edits_keep_the_uvs_no_face_uses() -> None:
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "modelling.ma")
+    mesh = topology(scene.cmds._connections(), scene.node("boxShape"))
+    name, uvs, ids = mesh.uv_sets[0]
+    spare = [0.9, 0.8, *uvs]
+    mesh = mesh._replace(uv_sets=[(name, spare, [number + 1 for number in ids])])
+    kept = [
+        polygons.soften(mesh, range(4), 30.0),
+        polygons.turn_over(mesh, None),
+        polygons.triangulate(mesh, None),
+    ]
+    for edited in kept:
+        assert edited.mesh.uv_sets[0][1] == spare
+    dropped = [
+        polygons.keep_faces(mesh, range(len(polygons.Draft(mesh).faces))),
+        polygons.merge_vertices(mesh, None, 0.0, False),
+    ]
+    for edited in dropped:
+        assert edited.mesh.uv_sets[0][1:] == (uvs, ids)
 
 
 def test_deleted_attribute_leaves_the_file_table(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ from .geometry import (
     stored,
     tweaks,
 )
+from .nodes import having
 from .nurbs import repeats
 from .transforms import Point
 
@@ -172,9 +173,39 @@ def _placed_points(
 _NAMES_POINTS = re.compile(r"\.(pnts|pt|controlPoints|cp)\[[^.]*(\.\w+)?$")
 
 
+def _of_each_node(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[Any] | None:
+    """What `getAttr` gives of the elements a word names in several nodes, the
+    last node first, as Maya takes a pattern. None for those of one node."""
+    node_name, _, rest = word.partition(".")
+    multi, bracket, _ = rest.partition("[")
+    counted = flags.get("size") or flags.get("multiIndices")
+    points = multi in ("cp", "controlPoints", "vt", "vrts")
+    if not bracket and not (points and counted):
+        return None
+    nodes = having(wiring.names, node_name, multi)
+    if len(nodes) < 2:
+        return None
+    if bracket and flags.get("multiIndices"):
+        return []
+    found: list[Any] = []
+    for _, path in reversed(nodes):
+        try:
+            value = get_attr(wiring, (f"{path}.{rest}",), flags)
+        except (RuntimeError, ValueError):
+            # A node without these elements is passed over
+            continue
+        found += value if isinstance(value, list) else [value]
+    if not found:
+        raise ValueError(f"No object matches name: {word}")
+    return found
+
+
 def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """`getAttr`, of the points of a shape and how many it has too."""
     if len(args) == 1 and isinstance(args[0], str):
+        several = _of_each_node(wiring, args[0], flags)
+        if several is not None:
+            return several or None
         found = None
         if not flags:
             found = point_values(wiring, args[0])
@@ -182,6 +213,12 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
             found = point_indices(wiring, args[0], bool(flags.get("size")))
         if found is not None:
             return found
+        if flags and not flags.get("multiIndices") and args[0].endswith("[*]"):
+            word = args[0][: -len("[*]")]
+            indices = point_indices(wiring, word, False)
+            if isinstance(indices, list):
+                words = [f"{word}[{index}]" for index in indices]
+                return [get_attr(wiring, (word,), flags) for word in words]
     return attributes.get_attr(wiring, args, flags)
 
 

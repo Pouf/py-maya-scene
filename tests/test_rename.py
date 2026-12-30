@@ -201,10 +201,17 @@ def test_rename_refusals(ext: str, old: str, new: str, error: str) -> None:
 
 
 @pytest.mark.parametrize("ext", FORMATS)
-def test_rename_reference_node_is_not_supported(ext: str) -> None:
+def test_rename_reference_node(ext: str, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"refs.{ext}")
-    with pytest.raises(NotImplementedError):
-        scene.node("aRN").name = "otherRN"
+    names = [reference.node for reference in scene.references]
+    assert "aRN" in names
+    scene.node("aRN").name = "otherRN"
+    out = tmp_path / f"renamed.{ext}"
+    scene.save_as(out)
+    again = py_maya_scene.parse(out, load_references=False)
+    expected = ["otherRN" if name == "aRN" else name for name in names]
+    assert [reference.node for reference in again.references] == expected
+    assert b"aRN" not in out.read_bytes()
 
 
 def test_deep_hierarchy(tmp_path: Path) -> None:

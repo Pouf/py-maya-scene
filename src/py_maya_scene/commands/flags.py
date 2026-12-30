@@ -6,6 +6,8 @@ from typing import Any
 
 from ..data.command_flags import COMMAND_FLAGS
 
+FAILED = "Command {} failed. Open Script Editor for details."
+
 
 def long_flags(command: str, flags: dict[str, Any]) -> dict[str, Any]:
     """`flags` by long name. A name Maya does not have raises `TypeError`,
@@ -26,6 +28,16 @@ def check_flags(command: str, flags: dict[str, Any], handled: tuple[str, ...]) -
     for name in flags:
         if name not in handled:
             raise NotImplementedError(f"{command} flag {name}")
+
+
+def check_no_history(
+    command: str, flags: dict[str, Any], handled: tuple[str, ...], usual: bool = True
+) -> None:
+    """Refuse the flags a command does not handle, and history, which Maya
+    makes with no flag when `usual`."""
+    check_flags(command, flags, ("constructionHistory", *handled))
+    if flags.get("constructionHistory", usual):
+        raise NotImplementedError(f"{command} with history")
 
 
 def pairs(value: Any) -> list[tuple[Any, Any]]:

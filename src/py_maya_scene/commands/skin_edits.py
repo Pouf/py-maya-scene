@@ -13,7 +13,7 @@ from .component_names import ranges
 from .components import holder_name, points_named
 from .connections import instanced
 from .deformer_edits import _deformer_name, deformed, deformers
-from .edits import _unwire, add_attr, connect_attr, next_name, set_attr
+from .edits import _unwire, add_attr, connect_attr, default_name, set_attr
 from .flags import check_flags, pairs, single, strings
 from .geometry import POINTS, _shape_named, points
 from .ik_edits import _position
@@ -804,7 +804,7 @@ def _bind_pose(names: Names, wiring: Callable[[], Wiring], plan: _PosePlan) -> N
     if plan.pose is not None:
         return plan.pose
     scene = names.scene
-    made = create_named(names, wiring, "dagPose", next_name(scene, "bindPose"))
+    made = create_named(names, wiring, "dagPose", default_name(names, "bindPose"))
     made_name = names.name(made)
     members = plan.members
     for member, node in enumerate(members):

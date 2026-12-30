@@ -27,12 +27,12 @@ Everything below works the same on `.mb` and `.ma` (Maya 2018 to 2025), through 
 * Converting between `.mb` and `.ma` by saving to the other extension (`scene.save_as("asset.ma")`), record for record: nodes and their UUIDs, attribute values and flags, added attributes, aliases, connections, references and their edits, meshes, NURBS curves and surfaces, trimmed or not, lattices, component lists and skin weights. Nodes of third-party plugins convert once `py_maya_scene.add_node_types()` is given a dump of the plugin's node types, made in Maya by `scripts/mayapy/dump_schema.py`. Checked by opening converted fixtures, probe scenes and production library files in Maya and comparing every attribute and the geometry with the source
 * Query commands like `maya.cmds` (`scene.cmds.ls(type="mesh")`, `listRelatives`, `listConnections`, `getAttr` through connections, `listAttr`, `attributeQuery`, `referenceQuery`, `sets`...), with Maya's names, flags and return values. Checked against the answers of Maya 2022 and 2025 on every fixture
 * Edit commands like `maya.cmds` (`scene.cmds.setAttr`, `connectAttr`, `disconnectAttr`, `addAttr`, `deleteAttr`, `createNode`, `delete`, `parent`, `rename`, `lockNode`, `fileInfo`), with Maya's rules and errors. Checked against what Maya 2022 and 2025 do, and the saved files read back by both
-* References loaded when a scene is parsed, as Maya does, their nodes listed and edited like the scene's own, and references made, loaded, unloaded, imported and removed (`scene.cmds.file(unloadReference="propRN")`), the edits saved as Maya's reference edits, and part of a scene exported to another file (`exportSelected`)
+* References loaded when a scene is parsed, as Maya does, their nodes listed and edited like the scene's own, and references made, loaded, unloaded, imported and removed (`scene.cmds.file(unloadReference="propRN")`), files imported (`scene.cmds.file(path, i=True)`), the edits saved as Maya's reference edits, and part of a scene exported to another file (`exportSelected`)
 * Saving atomically: `save_as(path)` refuses to overwrite a file
 * `maya-inspect`: chunk tree and chunk statistics of a `.mb` file
 
 ### Not supported (yet)
-* Renaming reference nodes and default nodes
+* Renaming default nodes
 * Mesh geometry, NURBS, component lists and values Maya computes are converted but not given as attribute values
 * Converting mesh values with holes and plugin data (Yeti)
 
