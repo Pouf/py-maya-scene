@@ -35,6 +35,7 @@ from . import (
     node_edits,
     node_removal,
     nodes,
+    nurbs_edits,
     placing,
     point_edits,
     polygon_edits,
@@ -518,6 +519,21 @@ class Commands:
         made = make(self._connections(), args, flags)
         self.select(made)
         return made
+
+    def _change_curve(
+        self,
+        command: str,
+        change: Callable[..., tuple[list[str], bool]],
+        args: tuple[Any, ...],
+        flags: dict[str, Any],
+    ) -> list[str]:
+        """Run a command that changes a curve or a surface, or makes another.
+        Nothing stays selected when it changes one."""
+        flags = long_flags(command, flags)
+        args = self._or_selected(args)
+        found, changed = change(self._connections(), args, flags)
+        self.select(found, clear=changed)
+        return found
 
     def polySelect(self, *args: Any, **flags: Any) -> list[Any] | None:  # noqa: N802
         """Select edges of the first mesh given by `edgeLoop`, `edgeRing`,
@@ -1511,6 +1527,58 @@ class Commands:
         flags = long_flags("reverseSurface", flags)
         selected = self._selection.texts(self._node_names())
         return curve_edits.reverse_surface(self._connections(), args, selected, flags)
+
+    def attachCurve(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Join curves with no history at their closest ends, in the first one
+        or in a new curve with `replaceOriginal` off."""
+        return self._change_curve("attachCurve", nurbs_edits.attach_curve, args, flags)
+
+    def rebuildCurve(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Give a curve with no history even spans, or another degree on its
+        points with `keepControlPoints`, in place or in a new curve with
+        `replaceOriginal` off."""
+        return self._change_curve(
+            "rebuildCurve", nurbs_edits.rebuild_curve, args, flags
+        )
+
+    def rebuildSurface(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Give a surface with no history even spans along `direction`, or
+        other degrees on its points with `keepControlPoints`, in place or in a
+        new surface with `replaceOriginal` off."""
+        return self._change_curve(
+            "rebuildSurface", nurbs_edits.rebuild_surface, args, flags
+        )
+
+    def fitBspline(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Make a cubic curve with no history through the control points of a
+        curve."""
+        return self._make("fitBspline", nurbs_edits.fit_bspline, args, flags)
+
+    def loft(self, *args: Any, **flags: Any) -> list[str]:
+        """Make a surface with no history through curves."""
+        return self._make("loft", nurbs_edits.loft, args, flags)
+
+    def duplicateCurve(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Make a curve with no history along an isoparm of a surface, or from
+        a curve."""
+        return self._make("duplicateCurve", nurbs_edits.duplicate_curve, args, flags)
+
+    def polyToCurve(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Make a curve of `degree` 1 or 3 with no history through the
+        vertices of mesh edges in a row."""
+        flags = long_flags("polyToCurve", flags)
+        words = self._or_selected(args)
+        wiring = self._connections()
+        made = [nurbs_edits.poly_to_curve(wiring, words, flags, not args)]
+        self.select(made)
+        return made
+
+    def pointOnSurface(self, *args: Any, **flags: Any) -> list[float]:  # noqa: N802
+        """Where a surface is in the world at `parameterU` and `parameterV`, or
+        its normal or a tangent there."""
+        flags = long_flags("pointOnSurface", flags)
+        args = self._or_selected(args)
+        return nurbs_edits.point_on_surface(self._connections(), args, flags)
 
     def arclen(self, *args: Any, **flags: Any) -> float:
         """The length of a curve in the world."""

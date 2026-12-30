@@ -259,6 +259,25 @@ everything Maya knows is in a file:
 - `reverseCurve`, `closeCurve` and `reverseSurface` refuse shapes with a
   history, tweaks or component tags and trimmed surfaces, and `closeCurve`
   keeping the shape of the curve.
+- `attachCurve`, `rebuildCurve`, `rebuildSurface`, `fitBspline`, `loft` and
+  `duplicateCurve` make no history, so `constructionHistory=False` is needed
+  where Maya's default is on, and refuse to change a shape with a history,
+  tweaks or component tags. Points agree with Maya to about eight digits after
+  a `rebuildCurve` through samples, to the last ones otherwise.
+- `attachCurve` takes curves of one degree and keeps the knots repeated where
+  they meet. Of three curves or more it refuses two at the same place, one
+  named twice and one that ends where it starts. `rebuildCurve` and
+  `rebuildSurface` know `rebuildType` 0. `rebuildCurve` refuses to fit more
+  spans than the samples of a short curve tell, where Maya's points swing away,
+  and a closed curve of degree 2 to 2 spans, where Maya can make 3.
+  `rebuildSurface` refuses `fitRebuild`, closed and rational surfaces, surfaces
+  with component tags and repeated knots. `loft` refuses rational curves,
+  `polygon`, to close a smooth surface of two curves, and curves whose first or
+  last span has no length, which Maya lofts between equal ones only.
+  `duplicateCurve` refuses `local`, a part of an isoparm and an isoparm across
+  a range of no length, `pointOnSurface` several values at once, a rational
+  surface and the normal at a pole. `select` refuses a place on a surface
+  (`.u[0.5]`).
 - `polyUnite`, `polySeparate`, `polyDelFacet`, `polyMergeVertex`,
   `polyMergeUV`, `polyNormal`, `polySoftEdge`, `polyNormalPerVertex`,
   `polyTriangulate` and `polyCreateFacet` take `constructionHistory=False` only
@@ -277,7 +296,7 @@ everything Maya knows is in a file:
   normals go and reads them but sets none, and refuses vertices whose faces
   are not one fan.
   `polyCreateFacet` refuses `subdivision`. An empty `name` is refused.
-- `polyExtrudeFacet`, `polyExtrudeEdge` and `polySmooth` take
+- `polyExtrudeFacet`, `polyExtrudeEdge`, `polySmooth` and `polyToCurve` take
   `constructionHistory=False` only. Extrusions know `localTranslateZ`,
   `divisions`, `keepFacesTogether`, `smoothingAngle`, and `offset` for edges.
   They refuse a twist, a taper, a thickness, a pivot or an `inputCurve`, faces
@@ -299,7 +318,8 @@ everything Maya knows is in a file:
   points of the mesh had moved, or before `delete` took some of its faces.
 - Adding components to a set whose object group on that mesh was left empty is
   refused. `sets -clear` drops such a group, where Maya keeps it.
-- `polyChipOff` is not handled.
+- `polyToCurve` knows the degrees 1 and 3, and refuses a mesh shown smooth
+  unless `conformToSmoothMeshPreview` is off. `polyChipOff` is not handled.
 - `polySelectSp` refuses loops of faces, and loops of vertices in files of
   Maya 2023 and 2024 where 2022 and 2025 differ. `polySelectConstraint` knows
   the modes 0 and 3 with `type`, `where`, `size`, `order` and `length`, and

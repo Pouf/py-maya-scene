@@ -197,6 +197,7 @@ scene.save_as("edited.ma")
 | `polyExtrudeFacet` | `localTranslateZ`, `divisions`, `keepFacesTogether`, `smoothingAngle` |
 | `polyExtrudeEdge` | the same, `offset` |
 | `polySmooth` | `divisions`, `smoothUVs`, on a whole mesh |
+| `polyToCurve` | `form`, `degree` 1 or 3, `name`, `conformToSmoothMeshPreview` |
 | `polySelect` | `edgeLoop`, `edgeRing`, `edgeBorder`, `edgeLoopOrBorder`, `edgeLoopPath`, `edgeRingPath`, `edgeBorderPath`, `shortestEdgePath`, `extendToShell`, `asSelectString`, `noSelection`, `add`, `deselect`, `replace`, `toggle` |
 | `polySelectSp` | `loop`, `ring` |
 | `polySelectConstraint` | `mode` 0 or 3, `type`, `where`, `size`, `order`, `orderbound`, `length`, `lengthbound`, `disable` |
@@ -204,6 +205,13 @@ scene.save_as("edited.ma")
 | `polyMoveVertex` | `localTranslateZ` with `constructionHistory` off |
 | `reverseCurve`, `closeCurve` | `replaceOriginal`, `constructionHistory`, and `preserveShape` off to close a curve |
 | `reverseSurface` | `direction`, `replaceOriginal`, `constructionHistory` |
+| `attachCurve` | `name`, `replaceOriginal`, `method` 0, `keepMultipleKnots`, with `constructionHistory` off, as the ones below |
+| `rebuildCurve` | `name`, `replaceOriginal`, `degree`, `spans`, `keepRange`, `fitRebuild`, `keepControlPoints` |
+| `rebuildSurface` | `name`, `replaceOriginal`, `degreeU`, `degreeV`, `spansU`, `spansV`, `direction`, `keepRange`, `keepCorners`, `keepControlPoints` |
+| `fitBspline` | `name`, `tolerance` |
+| `loft` | `name`, `degree`, `uniform`, `close`, `sectionSpans`, `autoReverse`, `reverseSurfaceNormals` |
+| `duplicateCurve` | an isoparm (`plane.u[0.5]`) or a curve, `name` |
+| `pointOnSurface` | `parameterU`, `parameterV`, `turnOnPercentage`, and one of `position`, `normal`, `normalizedNormal`, `tangentU`, `tangentV`, `normalizedTangentU`, `normalizedTangentV` |
 | `sound` | `file`, `offset`, `name`, and `edit` with those, `sourceStart`, `sourceEnd`, `endTime`, `mute` |
 | `aliasAttr` | an alias and a plug, `remove` |
 | `matchTransform` | `position`, `rotation`, `scale`, `pivots`, `rotatePivot`, `scalePivot`, and one axis of the first three (`positionX`) |

@@ -240,7 +240,7 @@ def _given(call: dict[str, Any], constrained: bool) -> float:
 
 
 def _computed(call: dict[str, Any]) -> bool:
-    if call["command"] in ("xform", "joint", "objectCenter") + SINGLE:
+    if call["command"] in ("xform", "joint", "objectCenter", "pointOnSurface") + SINGLE:
         return True
     if call["flags"].get("eval") or call["flags"].get("time") is not None:
         # Values of curves between keys
@@ -673,6 +673,7 @@ REFUSED = {
     "modelling": [
         "delete faces with colours and creases",
         "extrude edges of sets",
+        "loft a curve with an end of no length",
         "reverse faces",
         "smooth creases",
         "smooth some faces",
@@ -720,6 +721,7 @@ LOOSE = (
     "polySmooth",
     "polySphere",
     "polyUnite",
+    "rebuildCurve",
 )
 
 

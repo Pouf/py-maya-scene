@@ -2714,6 +2714,80 @@ Measured in Maya 2022 and 2025 on the fixture `modelling`.
   centimetres in the world. `size` is 1 for triangles, 2 for quads and 3 for
   more sides.
 
+### Curves and surfaces modelled
+
+Measured in Maya 2022 and 2025 with `constructionHistory` off, on the fixture
+`points`. Lengths are in centimetres in every scene.
+
+- **A new shape.** The transform is named after the command, `loftedSurface1`,
+  `duplicatedCurve1`, `fitBsplineCurve1`, or after the shape it comes from,
+  `curve1attachedCurve1`, `curve1rebuiltCurve1`, `plane1rebuiltSurface1`. It
+  is in the world and selected. The last three take the world matrix of the
+  shape, the points of the others are in the world. A command that changes a
+  shape in place clears the selection. A surface goes in
+  `initialShadingGroup` and stores `vir`, `vif`, `covm`, `cdvm`, `dvu`, `dvv`,
+  `cpr` 4 and `cps` 1.
+- **`attachCurve`.** Each end of the curves so far is compared in the world
+  with both ends of the curves left, the closest curve goes next. A curve is
+  turned when one gap is smaller than all the others, by more than 1e-10. With three curves or more the
+  whole is turned back so that the first runs forward. The end of the curve on
+  the left is the common point, the first point of the other is dropped, its
+  weights scaled to meet. The knot there is repeated as many times as the
+  degree and the knots go on from the range of the curve on the left. Two
+  curves whose points are all within 1e-3 raise "cannot attach a curve to
+  itself". A result whose ends are within 1e-6 is closed, form 2 for degree 1
+  and form 1 above. A curve named twice counts once. A curve of form 2 cannot
+  be attached, one of form 1 can.
+- **`rebuildCurve` through its points** (`fitRebuild`, the default). The curve
+  is sampled in each span, `n` times with `n` five times its length, between
+  `2 * degree` and ten times that, 6 and 60 below degree 3. That length is an
+  estimate to 0.1, which can change `n` by one, and so can its last digit
+  when a side is a whole number of fifths long. Parameters are the
+  distances along the samples over their sum. An open curve is a least squares
+  fit from 0 to 1 that keeps the ends and the directions there. A closed one
+  keeps its first point and the direction there, and fails with fewer spans
+  than its degree. The result is never rational. Two spans of degree 1 become
+  4, one span of degree 2 becomes 2.
+- **`rebuildCurve` by its control points** (`fitRebuild` off). Both curves are
+  written with the knots of both and the higher degree, the points of the new
+  one are the least squares solution between those, the two ends kept. A closed
+  curve is opened.
+- One span of degree 1 is the line between the ends, its knots 0 and its
+  length. `keepControlPoints` keeps the points and not the weights, with knots
+  one apart. `keepRange` 0 gives knots from 0 to 1, 1 the range the curve had
+  and 2 one per span. `spans` 0 keeps the number of spans, a knot repeated
+  inside counted once. `keepEndPoints`, `keepTangents`, `endKnots` and
+  `tolerance` change nothing. Given several curves Maya names them all and
+  rebuilds the first.
+- **`rebuildSurface`** (`fitRebuild` off, the default) does the same for the
+  columns then for the rows, with only the four corners kept, or nothing with
+  `keepCorners` off.
+- **`arclen`** adds up the spans, each estimated to 1e-6 over their number, so
+  it is that far from the true length.
+- **`fitBspline`** goes through the control points of the curve in the world
+  with the cubic curve that does not bend at its ends, parameters the distances
+  between the points, scaled to the range of the curve. With three spans or
+  more it tries with 2 spans, 4 from 10 spans on, 8 from 100, 16 from 1000,
+  and cuts each span in two where a point of the full curve is further than
+  `tolerance`, in the unit of the scene, or than 0.1 centimetre when it is not
+  given. The full curve is the answer once as many
+  spans are needed.
+- **`loft`.** The curves are written with the same knots, on the range of the
+  first. `autoReverse` turns a curve when 11 samples of it are closer to those
+  of the curve before taken backwards. Degrees 1 and 2 go straight between the
+  curves, the knots the mean distance between their points. With degree 3 each column of points is a cubic curve through
+  them, whose second point is a third of the first distance away in the
+  direction the cubic curve through the first four points starts with, or the
+  circle through three. The knots are the mean distances along the columns, 0
+  to 1 for two curves, one apart with `uniform`. `sectionSpans` cuts the spans
+  evenly. `reverseSurfaceNormals` puts u in place of v.
+- **`duplicateCurve`** clamps the parameter of `u[]` and `v[]` to the range,
+  `un[]` and `vn[]` take a share of it. A curve is copied with its own points
+  and an identity matrix.
+- **`pointOnSurface`** gives zeros for a parameter out of the range. `normal`
+  is a unit vector as `normalizedNormal` is, and unit vectors are converted to
+  the unit of the scene as lengths are.
+
 ### Rigs edited
 
 Measured in Maya 2022 and 2025 on `rig`.

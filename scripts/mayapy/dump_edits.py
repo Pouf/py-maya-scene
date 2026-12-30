@@ -21241,6 +21241,7 @@ FILES = [
         "gpuCache1.cacheFileName",
     )
 ]
+CASES["deps"] = []
 COLOR = [
     ask("colorManagementPrefs", outputTarget=t, **{f: True})
     for t in ("renderer", "playblast")
@@ -25328,7 +25329,13 @@ CASES["modelling"] = [
     modelled("merge UVs with no distance", [made("polyMergeUV", "ball")], "ballShape"),
 ]
 
+# Curves joined, rebuilt, fitted and lofted
 FREE = {"constructionHistory": False}
+NEW = dict(FREE, replaceOriginal=False)
+
+
+def curve_of(name, degree, *points):
+    return ("curve", [], {"name": name, "degree": degree, "point": list(points)})
 
 
 def nurbs_asked(name, world=True):
@@ -25348,11 +25355,443 @@ def nurbs_asked(name, world=True):
     return asked
 
 
+def surface_asked(name):
+    asked = values(name + ".cv[*]", name + ".degreeUV", name + ".spansUV")
+    asked += values(name + ".formU", name + ".formV", name + ".minMaxRangeU")
+    return asked + [
+        ("getAttr", [name + ".minMaxRangeV"], {}),
+        ("listRelatives", [name], {"shapes": True}),
+        ("listSets", [], {"object": name, "extendToShape": True}),
+        ("ls", [], {"selection": True}),
+        ("getAttr", [name + ".worldMatrix"], {}),
+        ("exactWorldBoundingBox", [name], {}),
+        ("pointPosition", [name + ".cv[1][1]"], {"world": True}),
+    ]
+
+
+ARCH = curve_of("arch", 3, (1, 2, 0), (3, 5, 1), (4, 4, 4), (6, 3, 2), (8, 0, 1))
+RIDGE = curve_of(
+    "ridge", 3, (12, 1, 2), (9, 4, 3), (10, 6, 1), (14, 5, 0), (15, 3, 3), (17, 2, 1)
+)
+SLOPE = curve_of("slope", 1, (0, 0, 6), (4, 1, 7), (5, 3, 8), (9, 2, 6))
+BANK = curve_of("bank", 1, (10, 1, 12), (6, 2, 11), (1, 1, 13))
+LOOP = [
+    curve_of(
+        "loop", 3, (0, 0, 0), (4, 1, 0), (5, 0, 4), (2, 2, 6), (-1, 0, 3), (0, 1, 1)
+    ),
+    ("closeCurve", ["loop"], dict(FREE, replaceOriginal=True, preserveShape=0)),
+]
+TILTED = placed("arch", (1, 2, 3), (20, 30, 40), (1, 2, 0.5))
+SPUN = placed("ridge", (-2, 1, 1), (-15, 5, 60), (1.5, 1, 1))
+JOINED_ARCH = "archattachedCurve1"
 CASES["points"] += [
+    (
+        "attach two curves",
+        [ARCH, RIDGE, ("attachCurve", ["arch", "ridge"], NEW)],
+        nurbs_asked(JOINED_ARCH),
+    ),
+    (
+        "attach curves turned and scaled",
+        [ARCH, RIDGE]
+        + TILTED
+        + SPUN
+        + [("attachCurve", ["ridge", "arch"], dict(NEW, name="path"))],
+        nurbs_asked("path"),
+    ),
+    (
+        "attach three curves in place",
+        [
+            SLOPE,
+            BANK,
+            curve_of("rail", 1, (0, 0, 5), (-3, 1, 4), (-5, 0, 2)),
+            ("select", ["bank"], {}),
+            ("attachCurve", ["slope", "bank", "rail"], FREE),
+        ],
+        nurbs_asked("slope") + nurbs_asked("rail"),
+    ),
+    (
+        "attach the selected curves as one names them",
+        [
+            SLOPE,
+            BANK,
+            ("select", ["slope", "bank"], {}),
+            (
+                "attachCurve",
+                [],
+                dict(NEW, method=0, keepMultipleKnots=True, object=True, name="way"),
+            ),
+        ],
+        nurbs_asked("way"),
+    ),
+    (
+        "attach curves as close at both ends",
+        [
+            curve_of("low", 1, (0, 0, 0), (2, 0, 0)),
+            curve_of("high", 1, (0, 1, 0), (2, 1, 0)),
+            ("attachCurve", ["low", "high"], NEW),
+        ],
+        nurbs_asked("lowattachedCurve1"),
+    ),
+    (
+        "attach one curve",
+        [ARCH, ("attachCurve", ["arch"], NEW)],
+        [("ls", [], {"type": "nurbsCurve"})],
+    ),
+    (
+        "attach a closed curve",
+        [ARCH] + LOOP + [("attachCurve", ["arch", "loop"], NEW)],
+        [("ls", [], {"type": "nurbsCurve"})],
+    ),
+    (
+        "rebuild a curve by default",
+        [ARCH, ("select", ["wavy"], {}), ("rebuildCurve", ["arch"], FREE)],
+        nurbs_asked("arch"),
+    ),
+    (
+        "rebuild a curve into another",
+        [ARCH] + TILTED + [("rebuildCurve", ["arch"], dict(NEW, spans=6, degree=2))],
+        nurbs_asked("archrebuiltCurve1"),
+    ),
+    (
+        "rebuild a curve by its points",
+        [RIDGE] + [("rebuildCurve", ["ridge"], dict(FREE, fitRebuild=False, spans=5))],
+        nurbs_asked("ridge"),
+    ),
+    (
+        "rebuild a curve with fewer degrees by its points",
+        [
+            RIDGE,
+            (
+                "rebuildCurve",
+                ["ridge"],
+                dict(FREE, fitRebuild=False, spans=4, degree=1, keepRange=2),
+            ),
+        ],
+        nurbs_asked("ridge"),
+    ),
+    (
+        "rebuild curves from 0 to 1",
+        [
+            ARCH,
+            SLOPE,
+            ("select", ["arch", "slope"], {}),
+            (
+                "rebuildCurve",
+                [],
+                dict(
+                    FREE,
+                    replaceOriginal=True,
+                    rebuildType=0,
+                    endKnots=1,
+                    keepRange=0,
+                    keepControlPoints=False,
+                    keepEndPoints=True,
+                    keepTangents=False,
+                    spans=3,
+                    degree=3,
+                    tolerance=0.01,
+                ),
+            ),
+        ],
+        nurbs_asked("arch") + nurbs_asked("slope"),
+    ),
+    (
+        "rebuild a closed curve",
+        LOOP + [("rebuildCurve", ["loop"], dict(FREE, spans=6))],
+        nurbs_asked("loop", False),
+    ),
+    (
+        "rebuild a closed curve with too few spans",
+        LOOP + [("rebuildCurve", ["loop"], dict(FREE, spans=3))],
+        nurbs_asked("loop", False),
+    ),
+    (
+        "rebuild a curve to a line",
+        [ARCH, ("rebuildCurve", ["arch"], dict(FREE, spans=1, degree=1))],
+        nurbs_asked("arch"),
+    ),
+    (
+        "rebuild a circle",
+        [
+            ("circle", [], dict(FREE, name="ring")),
+            ("rebuildCurve", ["ring"], dict(FREE, spans=8)),
+        ],
+        nurbs_asked("ring", False),
+    ),
+    (
+        "keep the points of a curve in another degree",
+        [
+            RIDGE,
+            SLOPE,
+            ("rebuildCurve", ["ridge"], dict(FREE, keepControlPoints=True, degree=1)),
+            (
+                "rebuildCurve",
+                ["slope"],
+                dict(FREE, keepControlPoints=True, degree=3, keepRange=0),
+            ),
+        ],
+        nurbs_asked("ridge") + nurbs_asked("slope"),
+    ),
+    (
+        "keep too few points of a curve",
+        [BANK, ("rebuildCurve", ["bank"], dict(FREE, keepControlPoints=True))],
+        nurbs_asked("bank"),
+    ),
+    (
+        "keep the points of a circle",
+        [
+            ("circle", [], dict(FREE, name="ring")),
+            ("rebuildCurve", ["ring"], dict(FREE, keepControlPoints=True, degree=2)),
+        ],
+        nurbs_asked("ring", False),
+    ),
+    (
+        "rebuild a surface",
+        [
+            ("select", ["wavy"], {}),
+            ("rebuildSurface", ["sheet"], dict(FREE, spansU=6, spansV=5, keepRange=0)),
+        ],
+        surface_asked("sheet"),
+    ),
+    (
+        "rebuild a surface along u into another",
+        placed("sheet", (1, 2, 3), (20, 30, 40), (1, 2, 1.5))
+        + [
+            (
+                "rebuildSurface",
+                ["sheet"],
+                dict(NEW, direction=0, spansU=12, degreeU=3, name="panel"),
+            )
+        ],
+        surface_asked("panel"),
+    ),
+    (
+        "rebuild a surface along v",
+        [
+            (
+                "rebuildSurface",
+                ["sheet"],
+                dict(
+                    FREE,
+                    replaceOriginal=True,
+                    rebuildType=0,
+                    endKnots=1,
+                    keepRange=0,
+                    keepControlPoints=False,
+                    keepCorners=False,
+                    spansU=0,
+                    degreeU=3,
+                    spansV=1,
+                    degreeV=1,
+                    tolerance=0.01,
+                    fitRebuild=False,
+                    direction=1,
+                ),
+            )
+        ],
+        surface_asked("sheet"),
+    ),
+    (
+        "keep the points of a surface in other degrees",
+        [
+            (
+                "rebuildSurface",
+                ["sheet"],
+                dict(FREE, keepControlPoints=True, degreeU=1, degreeV=2),
+            )
+        ],
+        surface_asked("sheet"),
+    ),
+    (
+        "fit a curve through points",
+        [SLOPE, ("fitBspline", ["slope"], FREE)],
+        nurbs_asked("fitBsplineCurve1"),
+    ),
+    (
+        "fit a curve through many points",
+        [
+            curve_of(
+                "steps",
+                1,
+                *[(index, index % 3 * 0.01, index * 0.1) for index in range(14)],
+            ),
+            set_attr("steps.rotateY", 30),
+            ("fitBspline", ["steps"], dict(FREE, tolerance=0.05, name="fit")),
+        ],
+        nurbs_asked("fit"),
+    ),
+    (
+        "loft in straight lines",
+        [
+            SLOPE,
+            BANK,
+            ("rebuildCurve", ["bank"], dict(FREE, spans=3, degree=1)),
+            (
+                "loft",
+                ["slope", "bank"],
+                dict(
+                    FREE,
+                    uniform=True,
+                    close=False,
+                    autoReverse=False,
+                    degree=1,
+                    sectionSpans=1,
+                    range=False,
+                    polygon=0,
+                    reverseSurfaceNormals=False,
+                ),
+            ),
+        ],
+        surface_asked("loftedSurface1"),
+    ),
+    (
+        "loft turned curves by default",
+        [ARCH, RIDGE, curve_of("beam", 3, (0, 8, 8), (4, 9, 9), (7, 8, 7), (11, 9, 9))]
+        + TILTED
+        + SPUN
+        + [("loft", ["arch", "ridge", "beam"], FREE)],
+        surface_asked("loftedSurface1"),
+    ),
+    (
+        "loft four curves with sections",
+        [
+            SLOPE,
+            BANK,
+            curve_of("rail", 1, (0, 5, 20), (5, 6, 19), (12, 4, 21)),
+            curve_of("edge", 1, (0, 9, 25), (9, 8, 26)),
+            ("select", ["slope", "bank", "rail", "edge"], {}),
+            ("loft", [], dict(FREE, sectionSpans=3, uniform=True, name="deck")),
+        ],
+        surface_asked("deck"),
+    ),
+    (
+        "loft around and turn the normals",
+        [
+            SLOPE,
+            BANK,
+            curve_of("rail", 1, (0, 9, 9), (5, 8, 8), (12, 9, 10)),
+            (
+                "loft",
+                ["slope", "bank", "rail"],
+                dict(FREE, close=True, reverseSurfaceNormals=True),
+            ),
+        ],
+        surface_asked("loftedSurface1"),
+    ),
+    (
+        "loft closed curves",
+        LOOP
+        + [
+            ("duplicate", ["loop"], {"name": "hoop"}),
+            set_attr("hoop.translate", 1, 9, 0),
+            set_attr("hoop.scale", 2, 1, 1),
+            ("loft", ["loop", "hoop"], dict(FREE, degree=1)),
+        ],
+        surface_asked("loftedSurface1"),
+    ),
+    (
+        "loft one curve",
+        [ARCH, ("loft", ["arch"], FREE)],
+        [("ls", [], {"type": "nurbsSurface"})],
+    ),
+    (
+        "take curves from a surface",
+        placed("sheet", (1, 2, 3), (20, 30, 40), (1, 2, 1.5))
+        + [
+            ("duplicateCurve", ["sheet.u[0.3]"], FREE),
+            (
+                "duplicateCurve",
+                ["sheetShape.v[0.5]"],
+                dict(FREE, range=False, local=False, name="seam"),
+            ),
+            ("duplicateCurve", ["sheet.u[9]"], FREE),
+        ],
+        nurbs_asked("duplicatedCurve1")
+        + nurbs_asked("seam")
+        + nurbs_asked("duplicatedCurve2"),
+    ),
+    (
+        "take a copy of a curve",
+        [ARCH] + TILTED + [("duplicateCurve", ["arch"], FREE)],
+        nurbs_asked("duplicatedCurve1"),
+    ),
+    (
+        "take a curve from a whole surface",
+        [("duplicateCurve", ["sheet"], FREE)],
+        [("ls", [], {"type": "nurbsCurve"})],
+    ),
+    (
+        "points of a surface",
+        placed("sheet", (1, 2, 3), (20, 30, 40), (1, 2, 1.5)),
+        [
+            ("pointOnSurface", ["sheet"], {}),
+            ("pointOnSurface", ["sheet"], {"parameterU": 0.2, "parameterV": 0.7}),
+            (
+                "pointOnSurface",
+                ["sheetShape"],
+                {
+                    "parameterU": 0.5,
+                    "parameterV": 0.5,
+                    "turnOnPercentage": True,
+                    "position": True,
+                },
+            ),
+        ]
+        + [
+            (
+                "pointOnSurface",
+                ["sheet"],
+                {"parameterU": 0.6, "parameterV": 0.1, quantity: True},
+            )
+            for quantity in (
+                "normal",
+                "normalizedNormal",
+                "tangentU",
+                "tangentV",
+                "normalizedTangentU",
+                "normalizedTangentV",
+            )
+        ]
+        + [
+            ("pointOnSurface", ["sheet"], {"parameterU": 30, "parameterV": 0.5}),
+            ("pointOnSurface", ["wavy"], {}),
+        ],
+    ),
     (
         "turn a selected curve end for end",
         [("select", ["wavy"], {}), ("reverseCurve", [], {})],
         nurbs_asked("wavy"),
+    ),
+]
+CASES["units"] += [
+    (
+        "rebuild, join and loft curves in another unit",
+        [
+            ARCH,
+            RIDGE,
+            SLOPE,
+            BANK,
+            ("attachCurve", ["arch", "ridge"], NEW),
+            ("rebuildCurve", ["arch"], dict(FREE, spans=1, degree=1)),
+            ("rebuildCurve", ["ridge"], FREE),
+            ("loft", ["slope", "bank", "ridge"], dict(FREE, degree=1)),
+            ("fitBspline", ["slope"], FREE),
+            ("duplicateCurve", ["loftedSurface1.u[1]"], FREE),
+        ],
+        nurbs_asked(JOINED_ARCH)
+        + nurbs_asked("arch")
+        + nurbs_asked("ridge")
+        + nurbs_asked("fitBsplineCurve1")
+        + nurbs_asked("duplicatedCurve1")
+        + values("loftedSurface1.cv[*]", "loftedSurface1.minMaxRangeU")
+        + [
+            ("pointOnSurface", ["loftedSurface1"], {"parameterU": 1, "parameterV": 1}),
+            (
+                "pointOnSurface",
+                ["loftedSurface1"],
+                {"parameterU": 1, "parameterV": 1, "tangentU": True},
+            ),
+        ],
     ),
 ]
 WALKED = {"asSelectString": True}
@@ -25437,6 +25876,59 @@ CASES["modelling"] += [
                 {"mode": 3, "type": 32768, "length": True, "lengthbound": [0.6, 0.4]},
             ),
             ("polySelectConstraint", [], {"disable": True, "length": False}),
+        ],
+    ),
+    modelled(
+        "a curve along edges",
+        [
+            ("select", ["ball.e[6:8]"], {}),
+            (
+                "polyToCurve",
+                [],
+                {
+                    "form": 0,
+                    "degree": 1,
+                    "conformToSmoothMeshPreview": False,
+                    "constructionHistory": False,
+                },
+            ),
+        ],
+        asked=[
+            ("getAttr", ["polyToCurveShape1.cv[*]"], {}),
+            ("getAttr", ["polyToCurveShape1.form"], {}),
+        ],
+    ),
+    modelled(
+        "curves along a closed row of edges",
+        [
+            ("select", ["tube.e[0:5]"], {}),
+            (
+                "polyToCurve",
+                [],
+                {
+                    "form": 2,
+                    "degree": 3,
+                    "conformToSmoothMeshPreview": False,
+                    "constructionHistory": False,
+                    "name": "rim",
+                },
+            ),
+            (
+                "polyToCurve",
+                ["grid.e[0]", "grid.e[2]"],
+                {
+                    "form": 1,
+                    "degree": 1,
+                    "conformToSmoothMeshPreview": False,
+                    "constructionHistory": False,
+                    "name": "side",
+                },
+            ),
+        ],
+        asked=[
+            ("getAttr", ["rimShape.cv[*]"], {}),
+            ("getAttr", ["rimShape.form"], {}),
+            ("getAttr", ["sideShape.cv[*]"], {}),
         ],
     ),
     modelled(
@@ -25732,6 +26224,64 @@ CASES["modelling"] += [
         "boxShape",
     ),
 ]
+CASES["points"] += [
+    (
+        "points of a surface of no length",
+        [
+            (
+                "loft",
+                ["wavy", "wavy"],
+                dict(FREE, uniform=True, degree=1, name="folded"),
+            ),
+            ("duplicateCurve", ["nope.u[0.13]"], FREE),
+            ("duplicateCurve", ["nope.u[*]"], FREE),
+        ],
+        [
+            ("getAttr", ["folded.minMaxRangeU"], {}),
+            ("pointOnSurface", ["folded"], {"parameterU": 0, "parameterV": 0.5}),
+            (
+                "pointOnSurface",
+                ["folded"],
+                {"parameterU": 0.3, "parameterV": 0.5, "turnOnPercentage": True},
+            ),
+            ("pointOnSurface", ["nope.uv[0][0]"], {}),
+            ("listHistory", ["wavy"], {"future": True, "leaf": False}),
+            ("listHistory", ["body"], {"future": True, "leaf": False}),
+        ],
+    ),
+    (
+        "loft curves of other degrees and forms",
+        [
+            ("circle", [], dict(FREE, name="ringA", radius=2)),
+            ("circle", [], dict(FREE, name="ringB", radius=1, sections=6)),
+            ("setAttr", ["ringB.translateY", 3], {}),
+            (
+                "curve",
+                [],
+                {
+                    "degree": 1,
+                    "point": [(0, 5, 0), (3, 5, 1), (4, 5, 4)],
+                    "name": "bent",
+                },
+            ),
+            ("loft", ["ringA", "ringB"], dict(FREE, name="barrel")),
+            ("loft", ["ringA", "bent"], dict(FREE, name="spout")),
+            ("loft", ["bent", "wavy"], dict(FREE, name="ramp", degree=1)),
+        ],
+        nurbs_asked("barrel") + nurbs_asked("spout") + nurbs_asked("ramp"),
+    ),
+    (
+        "rebuild a curve with other degrees",
+        [
+            ("rebuildCurve", ["wavy"], dict(NEW, degree=degree, spans=4))
+            for degree in (4, 6, 8, 0)
+        ],
+        nurbs_asked("wavyrebuiltCurve1")
+        + nurbs_asked("wavyrebuiltCurve2")
+        + nurbs_asked("wavyrebuiltCurve3")
+        + nurbs_asked("wavyrebuiltCurve4"),
+    ),
+]
 CASES["units"] += [
     (
         "import a file in a group with its pivots",
@@ -25890,6 +26440,149 @@ CASES["modelling"] += [
         ],
     ),
 ]
+CASES["points"] += [
+    (
+        "attach curves that close or meet at both ends",
+        [
+            made("circle", name="ringA", degree=1, sections=6, radius=2),
+            made("circle", name="ringB", degree=1, sections=4, radius=1),
+            made(
+                "attachCurve",
+                "ringA",
+                "ringB",
+                name="tied",
+                method=0,
+                keepMultipleKnots=True,
+                replaceOriginal=False,
+            ),
+        ]
+        + [
+            ("curve", [], {"degree": 1, "point": points, "name": name})
+            for name, points in (
+                ("half", [(2, 0, 0), (0, 3, 0), (-2, 0, 0)]),
+                ("rest", [(-2, 0, 0), (0, -1, 0), (2, 0, 0)]),
+            )
+        ]
+        + [
+            made(
+                "attachCurve",
+                "half",
+                "rest",
+                name="shut",
+                method=0,
+                keepMultipleKnots=True,
+                replaceOriginal=False,
+            ),
+            ("duplicate", ["half"], {"name": "same"}),
+            made("attachCurve", "half", "same", method=0, replaceOriginal=False),
+        ],
+        nurbs_asked("tied") + nurbs_asked("shut"),
+    ),
+    (
+        "rebuild polygons with sides of whole fifths",
+        [
+            made("circle", name="hexagon", degree=1, sections=6, radius=2),
+            made("circle", name="square", degree=1, sections=4, radius=1),
+            (
+                "curve",
+                [],
+                {
+                    "degree": 1,
+                    "point": [(0, 0, 0), (3, 0, 0), (3, 1.4, 0), (3, 1.4, -2.2)],
+                    "name": "steps",
+                },
+            ),
+        ]
+        + [
+            made(
+                "rebuildCurve",
+                name,
+                name=name + "Fit",
+                degree=degree,
+                spans=4,
+                replaceOriginal=False,
+            )
+            for name, degree in (("hexagon", 3), ("square", 1), ("steps", 2))
+        ],
+        nurbs_asked("hexagonFit") + nurbs_asked("squareFit") + nurbs_asked("stepsFit"),
+    ),
+    (
+        "loft a section twice with other spans",
+        [
+            made(
+                "loft",
+                "wavy",
+                "wavy",
+                name="folded",
+                uniform=True,
+                degree=1,
+                sectionSpans=2,
+            )
+        ],
+        nurbs_asked("folded"),
+    ),
+    (
+        "attach a curve named twice",
+        [
+            ("curve", [], {"degree": 3, "point": points, "name": name})
+            for name, points in (
+                ("near", [(0, 0, 0), (2, 0, 1), (3, 3, 0), (0, 2, 1)]),
+                ("away", [(5, 1, 0), (7, 1, 1), (8, 4, 0), (5, 3, 1)]),
+            )
+        ]
+        + [
+            made("attachCurve", *words, name=name, method=0, replaceOriginal=False)
+            for name, words in (
+                ("tied", ("near", "near", "away")),
+                ("back", ("away", "near", "near")),
+                ("none", ("near", "near")),
+            )
+        ],
+        nurbs_asked("tied") + nurbs_asked("back"),
+    ),
+    (
+        "rebuild a curve of repeated knots with its own spans",
+        [
+            (
+                "curve",
+                [],
+                {
+                    "degree": 3,
+                    "point": [(x, x % 3, x % 2) for x in range(8)],
+                    "knot": [0, 0, 0, 1, 1, 1, 2, 3, 3, 3],
+                    "name": "creased",
+                },
+            ),
+            made(
+                "rebuildCurve", "creased", name="even", replaceOriginal=False, spans=0
+            ),
+        ],
+        nurbs_asked("even"),
+    ),
+]
+for scene in ("points", "units"):
+    CASES[scene].append(
+        (
+            "fit curves within a tolerance in the unit of the scene",
+            [
+                (
+                    "curve",
+                    [],
+                    {
+                        "degree": 1,
+                        "point": [(x, x * x % 7, x % 3) for x in range(9)],
+                        "name": "steps",
+                    },
+                )
+            ]
+            + [
+                made("fitBspline", "steps", tolerance=tolerance, name=name)
+                for name, tolerance in (("tight", 0.002), ("loose", 0.7))
+            ]
+            + [made("fitBspline", "steps", name="given")],
+            nurbs_asked("tight") + nurbs_asked("loose") + nurbs_asked("given"),
+        )
+    )
 CASES["names"] += [
     (
         "read elements of nodes of one name",
@@ -26235,6 +26928,36 @@ CASES["modelling"] += [
             made("polyMergeVertex", *LEAF_CORNER, distance=1.2),
         ],
         "leafShape",
+    ),
+]
+
+CASES["modelling"] += [
+    (
+        "loft a curve with an end of no length",
+        [
+            (
+                "curve",
+                [],
+                {
+                    "name": "low",
+                    "degree": 1,
+                    "point": [(0, 0, 0), (1, 0, 0), (2, 1, 0)],
+                },
+            ),
+            (
+                "curve",
+                [],
+                {
+                    "name": "high",
+                    "degree": 1,
+                    "point": [(0, 0, 2), (1, 1, 2), (2, 1, 2)],
+                },
+            ),
+            made("loft", "low", "high", "high", degree=1, name="wall"),
+            made("duplicateCurve", "wall.v[0.5]", name="seam2"),
+            made("loft", "low", "seam2", degree=1),
+        ],
+        [("ls", [], {"type": "nurbsSurface"})],
     ),
 ]
 
