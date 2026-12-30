@@ -197,6 +197,9 @@ scene.save_as("edited.ma")
 | `polyExtrudeFacet` | `localTranslateZ`, `divisions`, `keepFacesTogether`, `smoothingAngle` |
 | `polyExtrudeEdge` | the same, `offset` |
 | `polySmooth` | `divisions`, `smoothUVs`, on a whole mesh |
+| `polySelect` | `edgeLoop`, `edgeRing`, `edgeBorder`, `edgeLoopOrBorder`, `edgeLoopPath`, `edgeRingPath`, `edgeBorderPath`, `shortestEdgePath`, `extendToShell`, `asSelectString`, `noSelection`, `add`, `deselect`, `replace`, `toggle` |
+| `polySelectSp` | `loop`, `ring` |
+| `polySelectConstraint` | `mode` 0 or 3, `type`, `where`, `size`, `order`, `orderbound`, `length`, `lengthbound`, `disable` |
 | `polyEditUV` | `uValue`, `vValue`, `angle`, `scaleU`, `scaleV`, `pivotU`, `pivotV`, `relative`, `uvSetName`, on a mesh with no history |
 | `polyMoveVertex` | `localTranslateZ` with `constructionHistory` off |
 | `reverseCurve`, `closeCurve` | `replaceOriginal`, `constructionHistory`, and `preserveShape` off to close a curve |

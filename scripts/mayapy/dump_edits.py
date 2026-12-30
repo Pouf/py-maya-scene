@@ -25355,7 +25355,90 @@ CASES["points"] += [
         nurbs_asked("wavy"),
     ),
 ]
+WALKED = {"asSelectString": True}
 CASES["modelling"] += [
+    modelled(
+        "walk edge loops",
+        [
+            ("polySelect", ["tube"], {"edgeLoop": 6}),
+            ("polySelect", ["ball"], {"edgeLoop": 7, "add": True}),
+            ("polySelect", ["grid"], dict(WALKED, edgeLoop=9, noSelection=True)),
+        ],
+    ),
+    modelled(
+        "walk edge rings and borders",
+        [
+            ("polySelect", ["tube"], dict(WALKED, edgeRing=0)),
+            ("polySelect", ["tube"], dict(WALKED, edgeBorder=0, toggle=True)),
+            ("polySelect", ["grid"], dict(WALKED, edgeLoopOrBorder=0)),
+        ],
+    ),
+    modelled(
+        "walk between two edges",
+        [
+            ("polySelect", ["ball"], dict(WALKED, edgeLoopPath=[6, 9])),
+            ("polySelect", ["grid"], dict(WALKED, edgeRingPath=[0, 14])),
+            ("polySelect", ["tube"], dict(WALKED, edgeBorderPath=[0, 2])),
+            ("polySelect", ["grid"], dict(WALKED, shortestEdgePath=[0, 13])),
+        ],
+    ),
+    modelled(
+        "walk to a shell",
+        [("polySelect", ["pieces"], dict(WALKED, extendToShell=7))],
+    ),
+    modelled(
+        "walk from the selection",
+        [
+            ("select", ["ball.e[7]"], {}),
+            ("polySelectSp", [], {"loop": True}),
+            ("select", ["tube.e[13]"], {}),
+            ("polySelectSp", [], {"ring": True}),
+        ],
+    ),
+    modelled(
+        "select the borders of a mesh",
+        [
+            ("select", ["grid.e[*]"], {}),
+            ("polySelectConstraint", [], {"mode": 3, "type": 32768, "where": 1}),
+            ("polySelectConstraint", [], {"disable": True}),
+        ],
+    ),
+    modelled(
+        "select triangles and faces of many sides",
+        [
+            ("select", ["odd.f[*]", "ball.f[*]"], {}),
+            ("polySelectConstraint", [], {"mode": 3, "type": 8, "size": 1}),
+            ("select", ["odd.f[*]"], {}),
+            ("polySelectConstraint", [], {"size": 3}),
+            ("polySelectConstraint", [], {"disable": True, "size": 0}),
+        ],
+    ),
+    modelled(
+        "select vertices by how many edges they have",
+        [
+            ("select", ["ball.vtx[*]"], {}),
+            (
+                "polySelectConstraint",
+                [],
+                {"mode": 3, "type": 1, "order": True, "orderbound": [5, 7]},
+            ),
+            ("select", ["grid.vtx[*]"], {}),
+            ("polySelectConstraint", [], {"orderbound": [3, 2]}),
+            ("polySelectConstraint", [], {"disable": True, "order": False}),
+        ],
+    ),
+    modelled(
+        "select edges by their length",
+        [
+            ("select", ["box.e[*]"], {}),
+            (
+                "polySelectConstraint",
+                [],
+                {"mode": 3, "type": 32768, "length": True, "lengthbound": [0.6, 0.4]},
+            ),
+            ("polySelectConstraint", [], {"disable": True, "length": False}),
+        ],
+    ),
     modelled(
         "extrude faces kept together",
         [made("polyExtrudeFacet", "grid.f[1:2]", "grid.f[5]", localTranslateZ=0.5)],

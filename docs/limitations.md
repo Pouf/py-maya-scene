@@ -300,6 +300,13 @@ everything Maya knows is in a file:
 - Adding components to a set whose object group on that mesh was left empty is
   refused. `sets -clear` drops such a group, where Maya keeps it.
 - `polyChipOff` is not handled.
+- `polySelectSp` refuses loops of faces, and loops of vertices in files of
+  Maya 2023 and 2024 where 2022 and 2025 differ. `polySelectConstraint` knows
+  the modes 0 and 3 with `type`, `where`, `size`, `order` and `length`, and
+  does not limit what `select` picks. No walk goes along an edge that faces
+  walk twice the same way. In Maya `polySelect`, `polySelectSp` and a
+  `polySeparate` that finds one piece also make the border edges of the mesh
+  hard, here they change no mesh.
 - `polyInfo` takes one mesh or component with `faceToVertex` or
   `edgeToVertex`.
 - `polyEditUV` and `polyMoveVertex` refuse a mesh with a history.

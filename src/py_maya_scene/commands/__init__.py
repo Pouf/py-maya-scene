@@ -31,6 +31,7 @@ from . import (
     layer_edits,
     mesh_edits,
     mesh_queries,
+    mesh_walks,
     node_edits,
     node_removal,
     nodes,
@@ -93,6 +94,7 @@ class Commands:
         # Compounds `addAttr` holds until their children are added
         self._compounds: dict[tuple[int, str], edits.Compound] = {}
         self._selection = selection.Selection(scene)
+        self._picking = mesh_walks.Constraint()
         # The nodes whose names `lockNode -lockName` locked, which no file keeps
         self._name_locked: list[Node] = []
 
@@ -516,6 +518,43 @@ class Commands:
         made = make(self._connections(), args, flags)
         self.select(made)
         return made
+
+    def polySelect(self, *args: Any, **flags: Any) -> list[Any] | None:  # noqa: N802
+        """Select edges of the first mesh given by `edgeLoop`, `edgeRing`,
+        `edgeBorder`, `edgeLoopOrBorder`, a path between two of them or
+        `shortestEdgePath` between two vertices, and faces by
+        `extendToShell`. Returns their numbers, or their names with
+        `asSelectString`."""
+        flags = long_flags("polySelect", flags)
+        args = self._or_selected(args)
+        walked = mesh_walks.walk(self._connections(), args, flags)
+        if not (flags.get("query") or flags.get("noSelection")):
+            how = [flag for flag in mesh_walks.CHANGES if flags.get(flag)]
+            if flags.get("shortestEdgePath") is not None:
+                how = ["add"]
+            elif not walked.texts and how in ([], ["replace"]):
+                how = ["clear"]
+            self.select(walked.texts, **dict.fromkeys(how, True))
+        return walked.answer
+
+    def polySelectSp(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
+        """Select the loops of edges or vertices, or the rings of edges with
+        `ring`, that go through the components given."""
+        flags = long_flags("polySelectSp", flags)
+        args = self._or_selected(args)
+        found = mesh_walks.walk_components(self._connections(), args, flags)
+        if not flags.get("query"):
+            self.select(found, clear=not found)
+        return found or None
+
+    def polySelectConstraint(self, **flags: Any) -> None:  # noqa: N802
+        """Select the components of the meshes selected that are as asked,
+        with `mode` 3. The rest is kept for the next call."""
+        flags = long_flags("polySelectConstraint", flags)
+        words = self._selection.texts(self._node_names())
+        found = self._picking.run(self._connections(), words, flags)
+        if found is not None:
+            self.select(found, clear=not found)
 
     def polyDelFacet(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Remove faces of a mesh with no history. Needs

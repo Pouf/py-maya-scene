@@ -2686,6 +2686,34 @@ Measured in Maya 2022 and 2025 with `constructionHistory` off, on the fixture
   `polyExtrudeEdge` the last new edges, each by its own name, and `polySmooth`
   every new face after one division, nothing after several.
 
+### Walks over components
+
+Measured in Maya 2022 and 2025 on the fixture `modelling`.
+
+- **Loops** (`polySelect -edgeLoop`). A loop goes on through a vertex of four
+  edges between faces, to the edge across. A closed one names its first edge
+  again at its end.
+- **Rings** (`-edgeRing`) go to the edge across each face of four sides.
+  **Borders** (`-edgeBorder`) go breadth first from the edge, which comes last
+  too. An edge between faces gives none.
+- **Paths** (`-edgeLoopPath` and the like) are the part of a row between two
+  edges, the shorter way round a closed one. `-shortestEdgePath` keeps close to
+  the straight line between two vertices rather than short, and lists its
+  edges from the last one.
+- `-extendToShell` lists the faces joined by a vertex, the nearest first.
+- `polySelect` answers numbers, or names with `asSelectString`, and `None`
+  when it finds nothing.
+- **From a selection** (`polySelectSp`). A loop or a ring with several of its
+  edges selected is filled between them only, but for the longest gap of a
+  closed one. Maya 2025 follows vertices along borders and both ways round a
+  closed loop, Maya 2022 does not.
+- **Constraints** (`polySelectConstraint`). They hold for the session and pick
+  components when they are run with `mode` 3. `disable` puts back `mode`,
+  `where` and what is asked of the current type, not the bounds. The bounds of
+  `orderbound` and `lengthbound` may come in either order. Lengths are in
+  centimetres in the world. `size` is 1 for triangles, 2 for quads and 3 for
+  more sides.
+
 ### Rigs edited
 
 Measured in Maya 2022 and 2025 on `rig`.
