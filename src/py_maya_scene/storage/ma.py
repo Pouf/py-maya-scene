@@ -33,7 +33,7 @@ from ..ascii.values import (
     strings_words,
     surface_words,
 )
-from ..attribute_paths import check_path, root_name, split_range
+from ..attribute_paths import check_path, index_text, root_name, split_range
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import (
@@ -53,7 +53,14 @@ from ..binary.scene_chunks import (
     group_numbers,
 )
 from ..data.node_types import DEFAULT_NODES, PARENT_TYPES
-from ..mel import bare_word, number, number_literal, quote, raw_literal
+from ..mel import (
+    bare_word,
+    float_literal,
+    number,
+    number_literal,
+    quote,
+    raw_literal,
+)
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.schema import TYPE_IDS
 from ..units import Units, short_unit_name
@@ -969,7 +976,7 @@ class MaNode(NodeRecord):
             return
         self._added.append(document.insert_after(self._last(False), text))
 
-    def drop_mesh(self) -> None:
+    def drop_geometry(self) -> None:
         document = self._document
         for index in list(self._statements()):
             if document.command(index) != "setAttr":
@@ -977,7 +984,7 @@ class MaNode(NodeRecord):
             name = SetAttrStatement(document, document.tokens(index)).name
             root = root_name(name)
             data = ".uvsp" in name or ".clsp" in name
-            if root in MESH_ATTRIBUTES or root == "pt" or data:
+            if root in MESH_ATTRIBUTES or root in ("pt", "cc", "cp") or data:
                 self._drop(index)
 
     def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
@@ -1017,14 +1024,26 @@ class MaNode(NodeRecord):
     ) -> None:
         document = self._document
         found = []
+        parts = MeshStatements()
+        places: dict[str, list[int]] = {}
         for index in self._statements():
             if document.command(index) != "setAttr":
                 continue
             statement = SetAttrStatement(document, document.tokens(index))
+            parts.add(statement)
+            places.setdefault(split_range(statement.name)[0], []).append(index)
             if statement.name.startswith("fc["):
                 found.append((first_index(statement), index, statement))
         if not found:
             raise NotImplementedError("a mesh with no stored faces")
+        linear = self._storage.units.centimetres
+        if [v * linear for v in parts.numbers("vt", 3)] != mesh.points:
+            points = [v / linear for v in mesh.points]
+            self._write_numbers(places["vt"], "vt", points, 3)
+        for uv_index, uv_set in zip(uv_indices, mesh.uv_sets):
+            base = f"uvst[{uv_index}].uvsp"
+            if parts.numbers(base, 2) != uv_set[1]:
+                self._write_numbers(places[base], base, uv_set[1], 2)
         found.sort()
         faces = poly_faces_words(mesh, list(uv_indices), list(colour_indices))
         texts = [word for face in faces for word in face]
@@ -1042,6 +1061,21 @@ class MaNode(NodeRecord):
         for _, index, _ in found[1:]:
             document.remove(index)
         self._sets_before_geometry()
+
+    def _write_numbers(
+        self, places: list[int], base: str, numbers: list[float], size: int
+    ) -> None:
+        """Write the numbers of a ranged attribute in one statement in place
+        of those at `places`."""
+        document = self._document
+        count = len(numbers) // size
+        target = quote(f".{base}{index_text(0, count - 1)}")
+        kind = ' -type "float2"' if size == 2 else ""
+        words = " ".join(float_literal(value) for value in numbers)
+        text = f"\tsetAttr -s {count} {target}{kind} {words};"
+        document.replace(places[0], document.newline + text)
+        for index in places[1:]:
+            document.remove(index)
 
     def _sets_before_geometry(self) -> None:
         """Move the colour set records that come after the mesh's geometry to

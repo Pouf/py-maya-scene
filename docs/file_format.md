@@ -416,9 +416,10 @@ probes and production twins. `getAttr` gives the composed 16-value matrix.
 ### Meshes
 
 A mesh shape stores its geometry in one `MESH` chunk, named `o`, or `ci`
-when the shape has `pt` tweaks (Maya loads either name the same). `.ma`
-writes it as the `vt`, `ed`, `n`, `fc` (with the faces' `mu` and `mc`
-lists), `cd`, `cvd`, `pd` and `hfd` statements. In order:
+when the shape has `pt` tweaks. Maya loads either name the same, but for
+tweaks before a chunk named `o`, which it loses. `.ma` writes the geometry as
+the `vt`, `ed`, `n`, `fc` (with the faces' `mu` and `mc` lists), `cd`, `cvd`,
+`pd` and `hfd` statements. In order:
 
 | Part | Layout |
 |---|---|
@@ -453,6 +454,11 @@ RGBA set, but 3 for RGB and 1 (the alpha) for alpha only, in `.ma` and in
 `.mb` alike, where the attribute has 4 children. Maya 2022 and 2025 still
 split a long `.ma` range every 125 colours, as for RGBA (fixture `geometry`,
 `coloured`).
+
+A `.mb` holds the UVs of each set twice, in the `MESH` chunk and in `FLT2`
+chunks named `uvst[i].uvsp[0:n]`, and component tags twice as well, in `gtag`
+records and in the section of the `MESH` chunk. An edit of either has to change
+both.
 
 ### Mesh values
 
@@ -871,28 +877,26 @@ Measured by renaming nodes in Maya and saving:
   the joints: a transform with its matrix stored in `worldMatrix`, a joint
   with its `bindPose` connected there. `createDisplayLayer` of a name no
   node has fails and leaves no layer.
-- `expression` stores its text with each attribute named in it replaced by
-  an element of its inputs (`.I[0]`) or outputs (`.O[0]`), blanks around
-  the text dropped. An attribute written anywhere, also with `+=` or `++`,
-  is an output everywhere. Indices go in the order Maya meets attributes,
-  the value of an assignment before what it is assigned to (`a.x = a.z;
-  a.y = 1; a.z = 2;` makes `a.z` the first output). Bare names are the
-  attributes of `-object`, whose `message` goes into `objectMsg`. Maya
-  connects the inputs, the outputs and `time1.outTime` into `time` in the
-  order it first meets one of each, `time` and `frame` counting where they
-  are. A call to `rand` or `gauss`, a MEL command in backquotes and a blank
-  text connect the time last. Angles, and lengths in other units than
+- `expression` stores its text with each attribute named in it replaced by an
+  element of its inputs (`.I[0]`) or outputs (`.O[0]`), blanks around the text
+  dropped. An attribute written anywhere, also with `+=` or `++`, is an output
+  everywhere. Indices go in the order Maya meets attributes, the value of an
+  assignment before what it is assigned to (`a.x = a.z; a.y = 1; a.z = 2;` makes
+  `a.z` the first output). Bare names are the attributes of `-object`, whose
+  `message` goes into `objectMsg`. Maya connects each input, each output and
+  `time1.outTime` into `time` at its first use, `time` and `frame` counting
+  where they are. A call to `rand` or `gauss`, a MEL command in backquotes and a
+  blank text connect the time last. Angles, and lengths in other units than
   centimetres, go through a `unitConversion` node, angles only with
   `-unitConversion angularOnly`, none with `none` (`unitOption` 2 and 1).
-  `-query -string` gives the text back with the plugs connected, long
-  attribute names and elements with their indices. Errors name each place
-  the text names a plug that is wrong, twice for `+=`: "Attribute already
-  controlled by an expression, keyframe, or other connection" for a plug
-  something drives, "Attributes must be of float, integer, or boolean
-  types" for a compound, "Attribute not found or variable missing '$'"
-  and "More than one attribute name matches" for names, and a locked plug
-  fails its connection. A name ending in `#` is numbered, a namespace the
-  scene lacks goes.
+  `-query -string` gives the text back with the plugs connected, long attribute
+  names and elements with their indices. Errors name each place the text names a
+  plug that is wrong, twice for `+=`: "Attribute already controlled by an
+  expression, keyframe, or other connection" for a plug something drives,
+  "Attributes must be of float, integer, or boolean types" for a compound,
+  "Attribute not found or variable missing '$'" and "More than one attribute
+  name matches" for names, and a locked plug fails its connection. A name ending
+  in `#` is numbered, a namespace the scene lacks goes.
 - Expressions store direct attribute references compiled (`.O[0] = time *
   2;`, the names live in the connections); names inside MEL commands
   (`getAttr box.ty`) stay as text, and Maya does not update them on rename.
@@ -1310,6 +1314,25 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   numbers the types that take them, its own first. The limits and their
   `-has` flags of what holds no number are `None`. Every flag gives `None`
   for an attribute of the node type.
+- `getAttr` takes points by component or by plug (`rope.cv[2]`,
+  `rope.controlPoints[2]`). A curve, a surface or a lattice with no history
+  gives where its points are. One with a history and a mesh give what the
+  shape adds to its points, and `vrts` of a mesh its points without that, in
+  centimetres in every unit. The degrees, spans, forms and ranges of a curve
+  or a surface come from the geometry the shape shows.
+- `getAttr` of `x[*]` gives the value of each element the multi has, and of
+  `x[2:5]` that of each index of the range, the default for those the multi
+  lacks. One element gives its bare value, none raises `ValueError`. The two
+  may have a child after them (`x[*].child`). `setAttr` shares the numbers it
+  is given out among the elements in order, and raises `RuntimeError` "Not
+  enough data was provided" when they are too few. A locked or connected
+  element refuses the whole call.
+- `convertUnit` answers text, and `Unknown unit type` for a value with a unit
+  Maya does not know. An unknown `-fromUnit` or `-toUnit` raises.
+- `sound` with a file writes the `filename`, the `offset` and an `endFrame`
+  equal to the offset. Maya works out the length later. A sound of the same
+  text for a file edits the node that has it. The end of an edited sound is
+  its offset plus its source end less its source start.
 - `listConnections -skipConversionNodes` gives the plug beyond a
   conversion node. `namespaceInfo -currentNamespace` is the root one, `:`,
   and `-absoluteName` puts `:` before each name. `currentTime -query` is
@@ -1551,9 +1574,12 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   centimetres, radians and seconds. Other flags raise "The 'addAttr'
   command does not support editing this flag.", `-hasSoftMaxValue` among
   them, when they come alone, and are left out next to one it takes.
-  `-hasMaxValue false` drops the maximum. A default past the
-  limits is ignored, a hard limit past the default takes the default along
-  and the plug keeps its value. New enum names keep the old limits, and
+  `-hasMaxValue false` drops the maximum. A limit past the other one is
+  ignored, two given the wrong way round are swapped. A default past the
+  limits is ignored, a hard limit past the default takes the default along,
+  to the minimum when both are given, and the plug keeps its value. Limits
+  and defaults of what holds no number are ignored. New enum names widen the
+  old limits, an empty text takes the names out and leaves the limits, and
   Maya drops a value that follows the one before, `off=0:on=5` is stored
   as `off:on=5`. A locked node takes the edit, an attribute of the node
   type raises "is not a dynamic attribute".
@@ -1862,8 +1888,13 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   that Maya does not make itself, then those of the world.
 - `listHistory -historyAttr` and `-fastIteration` list what the command
   lists without them, `-groupLevels` may leave a node out.
-  `objectCenter` is the center of the world bounding box. The evaluation
-  manager is off in a batch session, and `cycleCheck -evaluation` too.
+  The evaluation manager is off in a batch session, and `cycleCheck
+  -evaluation` too.
+- `objectCenter` is the center of the box `xform -worldSpace -boundingBox`
+  gives, of a shape too, and with `-local` that of the `boundingBox`
+  attributes. A component counts as its shape, a pivot as its transform. Of
+  several axes it answers the first, and any other plug raises its bare
+  command error.
 - `displaySmoothness -polygonObject` 1 to 3 sets `displaySmoothMesh` of
   the meshes at or under the nodes to 0, 1 or 2, hidden ones too,
   intermediate ones never. 0 does as 1 and more than 3 as 3. Its query
@@ -2014,11 +2045,11 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   `locator1` and its shape `locatorShape1` (`locShape` for a locator named
   `loc`), puts `-position` in the shape's `localPosition`, selects the
   transform and gives its name in a list.
-- `hide` sets the visibility of the nodes off, `-allObjects` that of every
-  node under the world, the default cameras too. `showHidden` sets it on,
-  `-above` for the parents too, `-allObjects` for every DAG node. A locked
-  or connected visibility stays. `hide` takes the nodes, and those under
-  them, out of the selection, but not their plugs. With `-allObjects`
+- `hide` sets the visibility of the nodes off, `-allObjects` that of every node
+  under the world, the default cameras too. `showHidden` sets it on, `-above`
+  for the parents too, `-allObjects` for every DAG node. A locked or connected
+  visibility stays, but one a curve drives. `hide` takes the nodes, and those
+  under them, out of the selection, but not their plugs. With `-allObjects`
   nothing stays selected.
 - `createDisplayLayer` makes a layer named `displayLayer`, then
   `displayLayer1`. It takes the first free `layerManager.displayLayerId`
@@ -2059,8 +2090,9 @@ last bit when it gets Maya's tangents.
 - `ktv` holds each key's time in the scene's time unit, or the input of a
   curve of no time (`animCurveU*`), and its value. `kit` and `kot` hold
   tangent types where they differ from the curve's `tan`: 1 fixed, 2
-  linear, 3 flat, 5 step, 9 spline, 10 clamped, 16 plateau, 17 step next,
-  18 auto, and in Maya 2025, not 2022, 27 auto mix and 28 auto ease.
+  linear, 3 flat, 5 step, 6 slow, 7 fast, 9 spline, 10 clamped, 16 plateau,
+  17 step next, 18 auto, and in Maya 2025, not 2022, 27 auto mix and 28 auto
+  ease.
 - `kix`, `kiy`, `kox` and `koy` hold a tangent's x in seconds and y in
   internal units, centimetres or radians. An unweighted tangent is one
   long, a weighted one three times the step to its control point. Maya
@@ -2073,9 +2105,12 @@ last bit when it gets Maya's tangents.
 - Spline tangents point from the previous key to the next one, at an end
   to the one neighbour. Clamped tangents are spline tangents that go flat
   next to a key within 0.05 internal units in value. Plateau tangents go
-  flat at the ends, and where the control points a third of each span away
-  leave the values of the neighbouring keys. Linear tangents point to the
+  flat at the ends, and where a control point a third of a span away leaves
+  the values of the two keys of its segment, theirs or that of the tangent
+  facing them on either side. A plateau tangent that faces them never does,
+  and only the slope counts on a weighted curve. Linear tangents point to the
   neighbour on their side, and are zero at the ends when Maya reads a file.
+  Slow ones rise by 0.5772 internal units a second, fast ones by 1.732.
   Step and step next tangents are zero, flat ones point along time. Auto
   tangents are AnimX's. Weighted tangents are as long as the span on their
   side.
@@ -2107,11 +2142,56 @@ last bit when it gets Maya's tangents.
   plug it drove goes back to the value it holds, its default when it holds
   none. A range of keys may be text with a colon, open on a side that
   names no number, `":4"` or `"6:"`.
-- No key is selected once a file opens. `keyframe -query -selected`
-  answers nothing, 0 with `-keyframeCount`, and `-animation keys` changes
-  nothing. `keyframe` and `cutKey` given no node with nothing selected
-  raise `TypeError` "Error retrieving default arguments", `keyTangent`
-  answers 0. `keyframe -option over` lets a key pass others.
+- No key is selected once a file opens. With none selected `keyframe
+  -query -selected` answers nothing, 0 with `-keyframeCount`, and
+  `-animation keys` changes nothing. `keyframe` and `cutKey` given no node
+  with nothing selected raise `TypeError` "Error retrieving default
+  arguments", `keyTangent` answers 0. `keyframe -option over` lets a key pass
+  others.
+- `selectKey` picks keys of curves as the other key commands do and answers
+  how many curves had some. `-remove` and `-clear` answer how many curves had
+  keys selected before. A curve taken out of the selection and put back goes
+  last. The key commands given nothing take the keys selected, and given
+  `-time`, `-index` or `-float` with keys selected and no node they raise
+  "Cannot use -time, -index, or -float flags with keyframes selected".
+- A range of keys is a tuple of one or two numbers, a list raises
+  `TypeError`. `-index` several times picks several keys, and refuses ranges
+  that way. `-time` several times picks several times and refuses ranges too.
+- `copyKey` and `cutKey` keep keys for `pasteKey`. The tangent into the last
+  key and out of the first of a part of a curve become fixed, unless they
+  step. With `-option curve` a key goes in at each end of the range first.
+- `pasteKey` puts the first key copied where it was, or the start of the
+  range copied at the time asked. `insert`, the default, moves the keys from
+  there on later by the width pasted, `merge` keeps them, `replace` takes out
+  those of the range, `replaceCompletely` all of them. Each of the `-copies`
+  starts where the one before ends, `-connect` lifts the first value to that
+  of the curve. A plug takes the keys of the plug of its name in Maya 2025,
+  those copied in the same place in Maya 2022. Every tangent of the curve is
+  worked out again.
+- Pasted on nodes, the keys of the first node copied go to the first node
+  named and so on, those of a single node to all of them. Pasted on plugs,
+  named or picked by `-attribute`, the curves copied go to the plugs in the
+  order named, whatever their nodes. The curves of a single node start over
+  after the last, those of several nodes run out. A node with no key in the
+  range copied takes one turn and gives nothing, and Maya 2022 leaves out a
+  node with no curve at all. In Maya 2025 a plug takes the curve of its name
+  first, when only one node gave one, and that takes no turn.
+- `setKeyframe` on a curve named itself with no value puts a key on the curve
+  as `-insert` does.
+- A breakdown is a mark on a key, which `setKeyframe -breakdown` and
+  `keyframe -breakdown` set. When the keys around it move in time and it does
+  not, it keeps its share of the way between the nearest keys that are no
+  breakdown, and past the last one it moves as much. A new value without
+  `-breakdown` clears the mark.
+- `keyframe -edit -relative` raises "Cannot move keys" when a key would go
+  back past one that is not picked.
+- `filterCurve` goes through the times of the keys of the three rotates of a
+  node in order. Of the two sets of angles that give the same rotation, each
+  moved by whole turns to within half a turn of the angles before, it takes
+  the one whose three angles change least in all. A rotate with no curve
+  named, or past its last key, counts as 0. The keys of the curves named are
+  left selected, and no others, from the key nearest `startTime` to the one
+  nearest `endTime`, the later of two as near.
 - `keyTangent` leaves the curves of boolean and enum plugs with
   `-stepAttributes` off. `keyTangent -global` holds the tangent types
   new keys take, auto for both and not weighted in a batch session.
@@ -2218,23 +2298,51 @@ last bit when it gets Maya's tangents.
 - After an edit Maya works out again the tangents of the keys changed
   and of their neighbours, every tangent of the curve after `cutKey` in
   Maya 2025. A linear tangent with no key on its side then lies flat, 1
-  and 0, where a file read gives 0 and 0.
+  and 0, weighted or not, where a file read gives 0 and 0. A clamped or
+  plateau tangent there continues the other tangent of its key when that one
+  is of another type. When only the key after it changes, the one into the
+  first key takes what the other side was before that, but next to a spline
+  tangent, a clamped one next to a plateau one, and a plateau one next to a
+  flat one, which it follows.
+- The tangents of a key just set on a new curve are 0 and 0 on both sides.
+  On a lone key plateau, slow and fast ones stay so, and clamped ones stay as
+  they were with the last key removed.
 - `findKeyframe -time` looks from that time, `-curve` names the curves.
-- `keyTangent -inTangentType step` changes nothing, no tangent steps into
-  a key.
+- `keyTangent -inTangentType step` gives the in tangent the default type, no
+  tangent steps into a key.
 - `keyTangent` given an angle makes the tangent fixed, and the other one of
-  a locked key too, at the same angle. `keyframe -edit` and `keyTangent
+  a locked key too, turned by as much, both held just under upright, at
+  89.9999956742889 degrees, where the other one stays. The weight of a tangent
+  is its length over three, in frames and units. A side named alone changes
+  that side. Weights change nothing on a curve that has none but make the
+  tangents fixed. `-weightLock` changes the weighted curves alone, and raises
+  `RuntimeError` when none of them is weighted, after the other flags did
+  their work. `-weightedTangents` on gives each tangent an x of the time to
+  the next key on its side, of a second on a lone key, and keeps its slope.
+- `keyTangent -edit` returns how many curves it changed. Angles, weights and
+  `-lock` count a curve they leave as it was, and a curve with no key in the
+  range does not count.
+- `scaleKey` takes no notice of `-timeScale` for a driven key curve, nor of
+  `-floatScale` for one over time, and counts the curve all the same. The
+  fixed tangents of the keys picked get an x times the time scale and a y
+  times `-valueScale`, made one long when the curve has no weights.
+- `keyframe -edit` and `keyTangent
   -edit` answer how many curves changed, `setInfinity` an empty string.
 - `playbackOptions` lives in the `before` script of
   `sceneConfigurationScriptNode`, `playbackOptions -min 1 -max 120 -ast 1
   -aet 200 `, which Maya runs as it opens the file. Maya answers 1 for
   `-by` and 0 for `-playbackSpeed`, which the script does not set. An edit
-  answers the start of the range.
+  answers the value the first flag given has then, in the order `-min`,
+  `-max`, `-ast`, `-aet`, and sets them in that order. An end that passes
+  the other end of its range moves it to a frame away. An end of the
+  playback range moves the animation range to hold it, an end of the
+  animation range moves the playback range inside. `-min` above `-max`
+  swaps the two, and the same value for both leaves a frame between them.
 - In a session Maya keeps some values a file read gives otherwise: a linear
   in tangent of a first key stays as it was, a plug keyed at another time
-  keeps its value until the time changes, and Maya 2022 keeps the spline
-  tangent of a key that becomes the first one after `cutKey`. The commands
-  answer as Maya does once it reads the file.
+  keeps its value until the time changes. The commands answer as Maya does
+  once it reads the file. The key that becomes the first after `cutKey` keeps
+  the tangents it had in Maya 2022, Maya 2025 works them out again.
 - Maya counts the time of a key in whole ticks. `scaleKey` between new
   times lands a key on the nearest tick (32.105263095238094 at 24 frames
   a second for 30 + 40 / 19), in both formats.
@@ -2296,18 +2404,42 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
   shapes, `-pruneDagObjects` leaves out transforms and shapes, constraints
   but the first node, and what is past them, `-interestLevel` the nodes
   whose `isHistoricallyInteresting` is lower. `-future` follows the plugs
-  of a node in the order `listConnections` gives them.
+  of a node in the order `listConnections` gives them. `-allConnections`
+  follows every connection of a node, whatever affects what. The shape a
+  deformer gives in `outputGeometry[2]` has its history through
+  `input[2]` alone.
 - The history of a plug is that of its node, whatever drives the plug. The
   plug of a transform starts at the transform, that of its shape and a
   component at the shape. Several nodes give their histories one after the
   other, a node they share comes in each.
 - Skin weights live in `weightList[i].weights`, which a file writes as one
   record of sparse lists over a range of vertices. `skinPercent` answers
-  the weights in the order of the influences, `skinCluster -influence`
+  the weights in the order of the influences, nothing for a skin cluster
+  that is not in the history of the mesh, and raises "No match for skin
+  cluster." for another node, `skinCluster -influence`
   the nodes connected to `matrix`. A constraint's weights are added
   attributes `w0`, `w1` named after the targets, `-maintainOffset` answers
   the constraint's name. `camera` fields of view take a millimetre for
   0.03937 inches and leave out the lens squeeze.
+
+### Animation layers
+
+Measured in Maya 2022 and 2025 on `layers`.
+
+- A layer goes in the `parentLayer` and `childrenLayers` of the layer above,
+  the root `BaseAnimation` made with the first. It connects to it by five
+  pairs of attributes, `sl` and `chsl`, `sslo` and `csol`, `play` and `cdly`,
+  `pwth` and `fgwt`, `pmte` and `omte`.
+- A plug put in a layer gets a blend node of its kind, `inputA` what the plug
+  gave and `inputB` its value in the layer, 0 in an additive one, 1 for a
+  scale but with `scaleAccumulationMode` 0, the plug's value in a layer that
+  overrides and for a boolean or an enum. The plug goes into the layer's
+  `dagSetMembers`, an element of a multi too.
+- The three rotations of a node have a blend node each, joined into one
+  `animBlendNodeAdditiveRotation` named `<node>_rotate_<layer>` once all are
+  in the layer, and apart again when one leaves.
+- Deleting a layer deletes those under it, their blend nodes and the curves
+  into these. Each plug keeps what its blend gave.
 
 ### Curves made and frozen
 
@@ -2352,7 +2484,8 @@ Measured in Maya 2022 and 2025 on `points`.
 - A frozen locator takes the matrix on its `localPosition`, its
   `localScale` stays. An instance is left as it is with no error, and a
   shape with history gets a `transformGeometry` node between it and what
-  makes it. A group and a node under it can be named together, in that
+  makes it. The tweaks of a mesh with history go into a `polyTweak` before
+  it. A group and a node under it can be named together, in that
   order.
 - A frozen mesh keeps its vertices and takes the move of each one as a
   tweak, `.pt[i]`, in 32 bit floats: the tweak the vertex had plus the
@@ -2380,8 +2513,25 @@ Measured in Maya 2022 and 2025 on `rig`.
 - `skinPercent -transformValue` sets the influences named, then, with
   weights normalized as they change, spreads what is left over the other
   unlocked influences in proportion to their weights. Locked influences
-  keep theirs, and an influence given more than they leave gets what they
-  leave. `-zeroRemainingInfluences` sets the others to 0 and normalizes,
+  keep theirs, a locked one that is named takes its weight as the others do,
+  and influences given more than the locked ones leave, or above 1, share
+  what they leave in proportion.
+- When the others all have no weight, `skinPercent` gives what is left to
+  those nearest to the bound point, `maxInfluences` of them at most, each by
+  the inverse of its distance to its bones where they were bound. Of
+  influences as near it takes the last ones. With `bindMethod` 1 only those
+  the hierarchy reaches from the nearest one count.
+- `skinPercent -query -value` takes one point, and raises `RuntimeError`
+  "Query point weights only for a single point." for more.
+- Maya 2022 keeps the weights as given when every free influence is
+  named, whatever their sum, Maya 2025 normalizes them, and shares them
+  again by distance when all are 0. With a locked influence among those
+  named, 2025 leaves sums other than 1, or no number.
+  `-zeroRemainingInfluences` sets the others to 0, locked or not, and
+  normalizes, whatever `normalizeWeights` is, and raises `RuntimeError`
+  when no weight given is above 0. With `-normalize` off it keeps the weights
+  given, those below 0 at 0, but for Maya 2025 with `normalizeWeights` 1,
+  which normalizes them.
   `-relative` adds to the weights, `-pruneWeights` sets weights below the
   limit to 0 and normalizes, `-normalize` divides by the sum.
   `skinCluster -forceNormalizeWeights` multiplies by its inverse instead,
@@ -2396,8 +2546,11 @@ Measured in Maya 2022 and 2025 on `rig`.
   Influences get the attribute `lockInfluenceWeights` as an added
   attribute (`addAttr -ci true -sn "liw" ...`). `-removeInfluence` cuts the
   joint from `matrix`, `lockWeights`, `influenceColor` and the bind pose,
-  removes those elements and the pose's `worldMatrix`, spreads its weights
-  over the others by normalizing, and keeps `bindPreMatrix` and `dropoff`.
+  removes those elements and the pose's `worldMatrix`, and keeps
+  `bindPreMatrix` and `dropoff`. It spreads the weights of the joint over the
+  others by normalizing when `normalizeWeights` is 1, and drops them
+  otherwise. A joint named twice, or a node that is no influence, raises and
+  removes none.
 - `getAttr` of an `xform` matrix gives the matrix of its parts, the joint
   orient after the rotation.
 - `setAttr` of a multi element to its default makes the element.
@@ -2442,7 +2595,8 @@ Measured in Maya 2022 and 2025 on `rig`.
   weight times its parent's, 0 when it or its parent is muted or a sibling
   is soloed. Files hold blend nodes' outputs as values though Maya computes
   them. `animLayer -affectedLayers` lists the layers holding a plug, the
-  deepest first, then the base layer, and `-findCurveForPlug` the curve
+  deepest first, then the base layer, nothing for a plug that is not keyable,
+  and `-findCurveForPlug` the curve
   under the lowest blend node for the base layer, the second input's for
   another.
 - `bakeResults` leaves out a plug nothing drives. It keys each other plug
@@ -2485,8 +2639,11 @@ Measured in Maya 2022 and 2025 on `rig`.
 - `skinCluster` of joints and a mesh weights each vertex by the inverse of
   its distance to each joint's bone, from the joint to its child joint or
   the joint itself with none, to the power of the dropoff (4), keeps the
-  `maximumInfluences` strongest (5) and normalizes. Without
-  `toSelectedBones` the joints under those named are influences too. It
+  `maximumInfluences` strongest (5) and normalizes. A joint with no child
+  joint has its bones go to the joints right under the nodes it holds, no
+  deeper. Without `toSelectedBones` the influences are the whole skeleton
+  of each joint named, from the first joint above it down, through groups.
+  A bind pose lists the nodes above each joint before it. It
   stores the bind matrices, the mesh's world matrix in `geomMatrix`, 4 in
   each `dropoff`, `bindMethod` 1 and `useComponentsMatrix` on, and uses the
   bind pose its joints are in, or makes one, `bindPose<n>`, with their
@@ -2549,16 +2706,20 @@ Measured in Maya 2022 and 2025 on `rig`.
   inverse of the aim, chosen the same way.
 - A constraint Maya makes connects its outputs, then the driven node's
   plugs, then the targets, the order `listConnections` keeps.
-- `cluster` makes the deformer, a handle `<name>Handle` with its pivots at
-  the middle of the box of the points, in 32 bit floats as Maya holds
-  them, and a `clusterHandle` shape whose `origin` is that point, then the
-  original shape, and selects the handle. Of some vertices, it names a
+- `cluster` makes the deformer, a handle `<name>Handle` with its pivots at the
+  middle of a box, and a `clusterHandle` shape whose `origin` is that point,
+  then the original shape, and selects the handle. Of some vertices, it names a
   component tag after itself in the original's `componentTags` and in its
-  `componentTagExpression`.
+  `componentTagExpression`. A name `clusterHandleShape` starts with, as `c` or
+  `cluster`, gives the node the name `<name>HandleCluster`, while the command
+  answers the name asked and the tag has it. With some points and a name of one
+  letter, Maya 2025 raises `RuntimeError` "Problems occurred with dependency
+  graph setup." and Maya 2022 makes the cluster.
 - `polyColorSet -create` adds a set named in `clst`, makes it current and
   writes no representation for RGBA, `-delete` drops the name and keeps
   the representation, `-copy` takes the representation. `polyUVSet
-  -create` adds a name, `-copy` the UVs and each face's `mu` line, `-delete`
+  -create` adds a name, `-copy` the UVs and each face's `mu` line, in place
+  of those a set it names has, `-delete`
   removes the element and its `mu` lines but leaves the size of `uvst`,
   and refuses the first set. A `.mb` holds the names, UVs and face ids in
   its `MESH` chunk too.
@@ -2566,25 +2727,41 @@ Measured in Maya 2022 and 2025 on `rig`.
   shape whose points span -0.5 to 0.5, s first then t then u, and a
   `<name>Base` transform with a `baseLattice` shape, then the original
   shape, and selects the lattice. With `objectCentered` both transforms
-  take the box of the object's points, in 32 bit floats, in the object's
-  own space, times its world matrix, split into translation, rotation and
-  scale. Else they sit at the origin, and `scale` and `rotation` turn the
-  lattice alone. The shape's world matrix and output go to the deformer's
+  take the box of an object in its own space, times its world matrix, split
+  into translation, rotation and scale. Else they sit at the origin, and
+  `scale` and `rotation` turn the lattice alone. The box of an object
+  counts the corners of the box of every visible shape under it, locators
+  too. A flat box is made 0.001 centimetres thick in Maya 2025, 1e-12 in
+  Maya 2022. The shape's world matrix and output go to the deformer's
   `deformedLatticeMatrix` and `deformedLatticePoints`, the base's world
   matrix to `baseLatticeMatrix`. With `outsideLattice` 1 Maya also writes
   an `outsideFalloffDist` it never set, which `scene.cmds` leaves out.
+- `skinCluster` gives an influence `(1 / distance) ^ dropoffRate`, the distance
+  from the vertex to its bone, the line to its child joint. `bindMethod` 0
+  keeps the `maximumInfluences` strongest. `bindMethod` 1, the default, starts
+  from the closest joint, then takes its children, then its parent. The nine
+  channels of the transform are locked, and `obeyMaxInfluences` is stored in
+  `maintainMaxInfluences`.
 - A bind connects every influence's `worldMatrix`, then every
   `lockInfluenceWeights`, then every `objectColorRGB`. Of influences as
   strong, the first wins a place under `maximumInfluences`. Influences that
   get no weight stay, and `weightDistribution` reads 0. `-recacheBindMatrices`
-  changes nothing the file holds.
+  changes nothing the file holds. A bind selects its first joint, and raises
+  "already connected to a skinCluster" for a shape that has one.
 - A deformer made on a mesh other deformers deform goes after the last,
   whose output now feeds it, and takes the same original shape, or with
   `frontOfChain` before the first, which the original shape fed. No new
   original shape is made. `deformer -query -geometry` names the mesh at the
-  end of the chain. `reorderDeformers` puts the second deformer just before
-  the first. One that is before it already stays, Maya 2025 says nothing
-  of it, Maya 2022 raises its bare command error.
+  end of the chain. When several shapes take the output of the last deformer,
+  as those `duplicate -inputConnections` makes, it names each with the index
+  of that output over again, the second shape connected first.
+- `reorderDeformers` puts the second deformer just before the first. One that
+  is before it already stays, Maya 2025 says nothing of it, Maya 2022 raises
+  its bare command error. The same deformer twice raises "Specified deformers
+  should not be the same.", another node "ta is not a deformer.".
+- A blend shape made after another deformer gets `deformationOrder` 1, and
+  the moves of its targets are taken from the shape it gets, not from the
+  original shape. `lattice` sets `local` when `ldivisions` is given only.
 - `deltaMush` and `deformer -type deltaMush` connect the deformer as other
   deformers. `copySkinWeights` between meshes whose points match gives each
   vertex the weights of the same vertex, influences matched by name.
@@ -2598,6 +2775,8 @@ Measured in Maya 2022 and 2025 on `rig`.
   records only. Maya gives faces the colours of the sets it has read, so
   the colour set records come before the faces in a `.ma` and before the
   `MESH` chunk in a `.mb`, which a `.ma` made of it keeps.
+- `polyColorSet -delete` and `polyUVSet -delete` of the current set make the
+  first set left the current one.
 - A primitive made with no size is a centimetre wide, high and deep, or a
   centimetre in radius, whatever the scene's unit. A size given is in the
   scene's unit.
@@ -2663,15 +2842,176 @@ Measured in Maya 2022 and 2025 on `rig`.
 - `ls -intermediateObjects` keeps the nodes outside the DAG and the
   intermediate shapes.
 
+### What deformers give
+
+Measured in Maya 2022 and 2025 on `points` and `rig`. Points are in
+centimetres, `p` is a point of the geometry a deformer takes.
+
+- A deformer moves the points of its set or its component tag,
+  by its `envelope`. One whose `nodeState` is 1 gives what it takes.
+- `skinCluster` sums, over the influences, the weight times `p` through
+  `geomMatrix`, `bindPreMatrix` and `matrix`, then goes back through the
+  inverse of `geomMatrix`. Weights that do not add up to 1 are used as they
+  are but with `normalizeWeights` 2. A point with no weight stays.
+- With `skinningMethod` 1 it scales first, by the weighted sum of the scales,
+  then turns and moves by the sum of the influences as dual quaternions, each
+  taken on the side of the sum of those before it. With
+  `dqsSupportNonRigid` an influence scales about itself, else about the
+  origin. Method 2 goes from the first to the second by `blendWeights`.
+- `blendShape` adds each target's moves times its weight, the envelope, and
+  the `targetWeights` of the point. `baseWeights` count in Maya 2022, Maya
+  2025 leaves them out. Between two in-between shapes the moves are mixed by
+  the weight, past the last one they go on. With `origin` 0 the target is
+  read in the world.
+- An in-between is an item of its target, `5000 + weight * 1000`, named in
+  `inbetweenInfoGroup` with its interpolation curve. `blendShape -inBetween`
+  with `n` targets puts them at `k / n`, rounded to three decimals.
+- A target mesh that is deleted or disconnected leaves its moves in
+  `inputPointsTarget`, as 32 bit floats, and the vertices moved in
+  `inputComponentsTarget`.
+- `cluster` moves a point by its handle. A weight takes part of the scale, of
+  the rotation, by its axis and angle, and of the translation, and of
+  `rotatePivotTranslate` and `scalePivotTranslate` by the square of the
+  weight.
+- `ffd` weighs the lattice points around `p` by Bernstein polynomials, over
+  the whole lattice or `localInfluence` points a side. `outsideLattice` 0
+  leaves the points out of the lattice, 1 moves them all, 2 fades over
+  `outsideFalloffDist`, and moves them all when it is 0.
+- `delete -constructionHistory` of a deformed shape stores the points it
+  shows and the rest of the original mesh, its component tags by name. The
+  deformers, their handles and the original go, joints and the bind pose
+  stay. A skin cluster leaves translate, rotate and scale of the transform
+  unlocked.
+- When one of several meshes of a deformer loses its history, the deformer
+  stays. Maya 2022 deletes the original of that mesh, Maya 2025 leaves it
+  connected to the deformer.
+- Deleting a deformer connects what it took to what it fed. A `cluster` goes
+  with its handle, an `ffd` with its lattice but not with its base, and a
+  lattice and its base with their `ffd`. A transform left with nothing under
+  it goes with its shape, but a locked one.
+- `cluster` and `lattice` of several objects or of a group deform each shape
+  in turn, but a shape that is hidden itself. The tags a mesh has move to
+  its original. With nothing selected they have no geometry and are at the
+  origin.
+- The handle of a cluster is at the middle of a box in the world, and a
+  lattice around several things or around components is that box. Components
+  count by the points they touch, a shape by the corners of its own box, a
+  transform by those of the box of what is visible under it, `boundingBox`
+  as `group` and `xform` nest it. One of several transforms counts by its box
+  in the space of its parent instead. A hidden transform is its own origin.
+- The component tag of a deformer holds the components as they were named,
+  `vtx`, `e` or `f`, the kinds in the order first named, the numbers of each
+  sorted, UVs and face corners as their vertices. All the vertices are
+  `vtx[0:7]`, not `vtx[*]`. A tag of several kinds deforms the points of its
+  first kind only.
+- The points of curves, surfaces and lattices are named by a component tag as
+  vertices are, `cv[0:3]`, `cv[0:4][0:4]`, `pt[0:1][0:2][0:1]`. Moving points
+  of a shape with a history writes them in its `controlPoints`, added to what
+  the history gives, and a deformer made after takes them through a `tweak`
+  node.
+- `cluster -edit -geometry` and `deformer -edit -geometry` add a shape at the
+  index after the highest used, `deformer -edit -remove` connects what fed it
+  to what it fed and keeps its original. The first also writes the world
+  matrix of the shape in `geomMatrix`.
+- `percent` writes `weightList[n].weights[v]` as 32 bit floats and answers 1
+  for a vertex with none.
+
+### What utility nodes give
+
+Measured in Maya 2022 and 2025. Most nodes compute in 32 bit floats, each
+step rounded, the matrix and quaternion nodes in 64 bit ones.
+
+- `multiplyDivide` gives 100000 when it divides by 0. `condition` takes two
+  terms for equal within 1e-5. `clamp` takes at least the minimum, then at
+  most the maximum. `setRange` gives the maximum when `oldMin` equals
+  `oldMax`.
+- `plusMinusAverage`, `addMatrix` and `wtAddMatrix` with no element give
+  zeros, `multMatrix` the identity. An element missing from `blendTwoAttr`
+  counts as 0.
+- `remapValue` takes its keys by position, the first of those at one
+  position. Its smooth interpolation is half a cosine, its spline a Hermite
+  curve through the keys around, within 1e-6 of Maya's.
+- `vectorProduct` leaves a point through a matrix as it is, whatever
+  `normalizeOutput` says.
+- `decomposeMatrix` gives its quaternion with `w` positive. `quatInvert`
+  of a quaternion of no length gives no number.
+- `choice` gives the input its selector picks, or the last one before it.
+- The mathematics nodes, in Maya 2024 and later, were measured in Maya 2025.
+  `divide`, `modulo`, `log` and `asin` give 0 where there is no result, and
+  `acos` half of pi. `round` goes away from 0 at a half.
+
+### What expressions give
+
+Measured in Maya 2022 and 2025 with one expression per rule.
+
+- Attributes, `time`, `frame` and what functions return are floats. Numbers
+  written without a point and what comparisons give are integers. `5 / 2` is
+  2, a division of integers goes toward zero and `%` keeps the sign of the
+  first number. An integer past 32 bits does not wrap.
+- `a ? b : c` has the type of the branch taken, `(1 ? 1 : 2.5) / 2` is 0.
+  A function given one fails when the expression runs, but for `int` and
+  `float`, and every plug then keeps its value.
+- `if`, `while`, `for`, `do` and `? :` take the whole part of a number, 0.5
+  is off. `!`, `&&` and `||` take the number itself, 0.5 is on.
+- `int $x` cuts what it is given, a variable with no type takes that of its
+  first value, and one declared with no value starts at 0. A block has its own
+  variables. `+=`, `-=`, `*=` and `/=` turn the right side into the type of the
+  variable first, so `int $x = 5; $x *= 1.5;` leaves 5. On an attribute they
+  count in floats.
+- `sin`, `cos` and `tan` take radians, `sind`, `cosd` and `tand` degrees. An
+  angle comes in degrees through its `unitConversion` node, in radians with
+  `-unitConversion none`. `deg_to_rad` multiplies by 0.01745329 and
+  `rad_to_deg` by 57.29578. `gamma` is the logarithm of the gamma function.
+- `clamp(low, high, v)` looks at `high` first. `linstep` and `smoothstep` give
+  0 up to their first number, and past it 1 when it is above the second. With
+  two equal numbers they give 0.
+- A vector where a number is asked is its length, a number where a vector is
+  asked spreads to its three parts. `*` of two vectors is their dot product and
+  `^` their cross product, `+`, `-`, `/` and `%` go part by part. `==` compares
+  the parts, `<` and `>` the lengths. `$v *= $w` gives the dot product, spread
+  to the three parts.
+- An attribute set to a number with a fraction rounds it when it is an integer
+  or an enum, a half away from zero, and a boolean is on from 0.5.
+- A text that ends too soon or has a sign out of place, as `b.tx = (1;`,
+  raises `RuntimeError` and makes no node, and so does `return`. A last
+  statement needs no `;`.
+- An expression that fails, as by a division by 0, and one that does not set
+  an output leave the plug at the value it had in the session. A variable read
+  before it is set holds what the memory held.
+
 ### Points and boxes of shapes
 
 Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
 `transforms`.
 
+- `reverseCurve` and `reverseSurface` turn the points and the knots around,
+  the ends of the knots kept. `-direction` 0 turns along u, 1 along v, 2 along
+  both, 3 puts u in place of v. `closeCurve` without `-preserveShape` repeats
+  the first points at the end of an open curve, as many as its degree, and
+  opens a periodic one by leaving its last spans out.
+- A UV a mesh lacks is passed over, and one with faces and no UV still answers
+  `map[0]`. A colour set a mesh lacks raises "Specified color set does not
+  exist on the polygonal object", and Maya's bare command error in
+  `currentColorSet`.
+- `polyEditUV` scales, turns, then moves the UVs of the current set, in 32
+  bit floats, whatever `-uvSetName` says. `polyMoveVertex` with no history
+  puts the tweaks of the mesh into its points and moves vertices along
+  their normals in the world, those of the faces around by their angles. It
+  adds the vertices to the selection, in place of other parts of the mesh.
+- A camera's own box reaches from -0.215, -0.34 and -2 to 0.361, 1.106 and
+  1.886 centimetres, and further to hold its film gate, all scaled by its
+  `locatorScale`. The box of a cluster handle reaches half a centimetre from
+  its `origin` along each axis.
+
 - `pointPosition` gives a point in the world, with `-local` in the shape's
-  own space, tweaks added. A periodic curve's `cv[i]` counts its points
-  once, Maya answers the last one past them. A surface's points in a file
-  run along v first, the points a periodic surface repeats included.
+  own space, tweaks added. The tweaks of a lattice, `controlPoints`, are in
+  the scene's unit, its points are not. A curve, a surface or a lattice
+  whose history is deleted takes its tweaks in its points and stores neither
+  `tweak` nor `controlPoints`: Maya finds no point in a curve that stores
+  both its points and tweaks with `tweak` off. A periodic curve's `cv[i]`
+  counts its points once, Maya answers the last one past them. A surface's
+  points in a file run along v first, the points a periodic surface repeats
+  included.
 - `exactWorldBoundingBox` takes each shape's own box to the world corner by
   corner, so a turned box is wider than its points. With
   `-calculateExactly` Maya takes the points themselves only when the y axis
@@ -2702,7 +3042,9 @@ Measured in Maya 2022 and 2025 on the fixtures `points`, `geometry` and
 - The box of a curve is the box of its control points in `xform`, and of
   the points of its spans written as Bezier segments in
   `exactWorldBoundingBox`. A surface gives the points of its Bezier patches
-  in both. A locator gives its `localPosition` plus and minus its
+  there, and in `xform` and the `boundingBox` attributes its control points,
+  until something asks for its exact box, which they give from then on. A
+  locator gives its `localPosition` plus and minus its
   `localScale`, a base lattice a unit cube, a lattice its points. Maya
   reads the local scale in centimetres as a number of the scene's unit, so
   a new locator in a scene in millimetres, whose local scale shows 10,
@@ -2989,6 +3331,21 @@ reference and its edits, of a nested one it is refused.
 `file -query -reference` numbers files from the order the session made them,
 so copy numbers change once the scene opens again.
 
+### File paths
+
+Measured in Maya 2022 and 2025 on `deps`.
+
+- `filePathEditor` lists the paths of `file`, `audio`, `imagePlane` and
+  reference nodes, and with Arnold those of `aiImage`, `aiStandIn`, `aiVolume`
+  and `aiPhotometricLight`, not those of `psdFileTex`, `movie`, `cacheFile`,
+  `gpuCache` and Alembic nodes. `-listDirectories` gives each folder once,
+  double slashes made one and backslashes made slashes. `-listFiles` takes a
+  folder as it is spelled, upper and lower case apart.
+- `-replaceString` changes the first place the text is found, and gives
+  whether a path held it. The new path has single slashes, but for those that
+  start it, and none at the end. A relative one goes under the folder of the
+  project.
+
 ### Files exported
 
 Measured in Maya 2022 and 2025 on every node of 14 scenes, selected alone.
@@ -3016,6 +3373,19 @@ Without it the nodes are written as the scene's own, their names keeping the
 namespace. `file -exportAll` writes the whole scene, its references kept only
 with that flag. Maya leaves out a reference that is not loaded with all it
 holds, and gives no warning.
+
+`-channels`, `-expressions` and `-constraints` off leave out the animation
+curves, the expressions, and the constraints with what only they bring,
+`-shader` off the shading groups. `-constructionHistory` off leaves out what
+drives a node but its curves, expressions and constraints. A plug whose driver
+is left out keeps its value, a shape the points it shows, and the original
+shapes stay. A flag that is off stays off for the next exports of the session.
+`-exportAll` takes no notice of them.
+
+`-exportSelectedStrict` writes the nodes selected, without what is under or
+above them, with the curves, expressions and constraints of each and the
+connections between them. A node goes under the world when its parent is not
+taken. A set comes empty, a shading group whole.
 
 The file of a selection has none of the scene's own `fileInfo` keys. The one of
 the whole scene has them all, and `exportedFrom` with the path of the scene.

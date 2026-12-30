@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..attribute_paths import root_name
 from ..binary.scene_chunks import NAMESPACE, ReferenceEdits
 from ..convert import in_format
 from .loaded import Changes, inward
@@ -160,11 +159,7 @@ def clean(scene: Scene, node: Node) -> None:
     # One that joins two placeholders is listed twice
     links = {id(record): record for _, record, _ in scene._placeholder_links(node)}
     scene._disconnect_all(list(links.values()))
-    held = []
-    for record in node._record.attributes():
-        if root_name(record.name) == "phl":
-            held.append(record)
-    scene._remove_records(node, held)
+    scene._drop_attributes(node, ("phl",))
     empty: EditGroup = (inward(node.name, node.name.rpartition(":")[0]), [])
     node.attr("ed")._store(ReferenceEdits(node.name, [[empty], []]))
 

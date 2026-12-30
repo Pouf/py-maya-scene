@@ -5,9 +5,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from ..binary.scene_chunks import angles_quaternion
 from .attributes import _indices, internal, resolved
-from .constraints import _slerp, angles_quaternion
-from .transforms import maya_angles, quaternion_matrix
+from .transforms import maya_angles, quaternion_matrix, slerp
 
 if TYPE_CHECKING:
     from ..models.attribute import Attribute
@@ -67,5 +67,5 @@ def _blended(wiring: Wiring, node: Node, letter: str, axis: str, seen: Seen) -> 
     for side in "12":
         angles = [internal(wiring, node.attr(f"ir{a}{side}"), seen) for a in _AXES]
         turns.append(angles_quaternion(angles, order))
-    turned = _slerp(turns[0], turns[1], weight, 0)
+    turned = slerp(turns[0], turns[1], weight, 0)
     return maya_angles(quaternion_matrix(turned), order)[_AXES.index(axis)]

@@ -102,21 +102,26 @@ class AutoKeyframe:
 
 class Evaluation:
     """How Maya evaluates the scene, which changes nothing here. The
-    evaluation manager is off as in a batch session, the cycle check is kept."""
+    evaluation manager is off at first as in a batch session. Its mode and
+    the cycle check are kept."""
 
     def __init__(self) -> None:
         self.cycles = False
+        self.mode = "off"
 
     def manager(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         check_flags("evaluationManager", flags, ("query", "mode", "enabled"))
         if flags.get("query"):
             if flags.get("mode"):
-                return ["off"]
+                if self.mode == "off":
+                    return ["off"]
+                return [self.mode, "Evaluation graph is ready."]
             if flags.get("enabled"):
-                return False
+                return self.mode != "off"
             raise NotImplementedError(f"evaluationManager query of {sorted(flags)}")
-        if flags.get("mode") != "off":
+        if flags.get("mode") not in ("off", "serial", "parallel"):
             raise NotImplementedError(f"evaluationManager with {sorted(flags)}")
+        self.mode = flags["mode"]
         return True
 
     def cycle_check(self, args: tuple[Any, ...], flags: dict[str, Any]) -> bool:

@@ -25,7 +25,10 @@ from .edits import _kept, _unwire, drop_targets, given_by
 from .exports import EXPORT_FLAGS, export
 from .flags import check_flags, strings
 from .names import in_namespace
-from .node_edits import create_named, delete_reference
+from .node_edits import (
+    create_named,
+)
+from .node_removal import delete_reference
 from .references import (
     Known,
     file_names,
@@ -70,6 +73,7 @@ _ACTIONS = {
     "cleanReference": (),
     "edit": ("namespace",),
     "exportSelected": EXPORT_FLAGS,
+    "exportSelectedStrict": EXPORT_FLAGS,
     "exportAll": EXPORT_FLAGS,
 }
 # Flags on what Maya asks or reads, which nothing here does

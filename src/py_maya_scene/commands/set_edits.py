@@ -436,9 +436,14 @@ _HIDDEN_SETS = {
 
 
 def _all_sets(names: Names) -> list[str]:
-    """Every set, the last made first, with the sets of Maya's session
-    that `ls` hides. Maya gives them all whatever `type` asks."""
-    # Maya lists the sets type by type, the last made of each first
+    """Every set, type by type. Maya gives them all whatever `type` asks."""
+    found = _sets_by_type(names)
+    return found["objectSet"] + found["animLayer"] + found["shadingEngine"]
+
+
+def _sets_by_type(names: Names) -> dict[str, list[str]]:
+    """The sets of each type, the last made first, with the sets of Maya's
+    session that `ls` hides."""
     found: dict[str, list[str]] = {
         "objectSet": [],
         "animLayer": [],
@@ -450,7 +455,7 @@ def _all_sets(names: Names) -> list[str]:
         if node.type not in found:
             raise NotImplementedError(f"listSets with the {node.type} {node.name}")
         found[node.type] += [*_HIDDEN_SETS.get(node.name, ()), names.name(node)]
-    return found["objectSet"] + found["animLayer"] + found["shadingEngine"]
+    return found
 
 
 def list_sets(
@@ -463,11 +468,18 @@ def list_sets(
     check_flags("listSets", flags, ("object", "type", "allSets", "extendToShape"))
     if flags.get("allSets"):
         return _all_sets(names)
-    if "object" not in flags:
-        raise NotImplementedError(f"listSets with {sorted(flags)}")
     kind = flags.get("type")
     if kind not in (None, 1, 2):
         raise NotImplementedError(f"listSets of type {kind}")
+    if "object" not in flags:
+        if kind is None:
+            raise RuntimeError("Maya command error")
+        if kind == 1:
+            return _sets_by_type(names)["shadingEngine"] or None
+        for node in names.nodes:
+            if is_a(node, "objectSet"):
+                _check_no_deformer(wiring(), node)
+        return None
     word = str(flags["object"])
     name, dot, attribute = word.partition(".")
     if len(spread(names, (word,))) > 1:
@@ -508,6 +520,15 @@ def _blended_in(source: Plug, destination: Plug) -> bool:
     return long_name(layer, destination.attribute.partition("[")[0]) == "blendNodes"
 
 
+def _check_no_deformer(wiring: Wiring, holder: Node) -> None:
+    """Refuse a set a deformer uses, the kind `listSets -type 2` lists."""
+    for _, _, destination in wiring.entries(holder):
+        if destination.node is holder and destination.attribute.startswith(
+            ("ub[", "usedBy")
+        ):
+            raise NotImplementedError(f"listSets with the deformer set {holder.name}")
+
+
 def _sets_of(
     wiring: Wiring, node: Node, kind: Any, part: tuple[str, set[int]] | None = None
 ) -> list[str]:
@@ -531,14 +552,7 @@ def _sets_of(
         if kind == 1 and not is_a(holder, "shadingEngine"):
             continue
         if kind == 2:
-            # The sets of deformers, which a set no deformer uses is not
-            if wiring.driver(holder, "ub", "usedBy") is not None or any(
-                d.node is holder and d.attribute.startswith("ub[")
-                for _, _, d in wiring.entries(holder)
-            ):
-                raise NotImplementedError(
-                    f"listSets with the deformer set {holder.name}"
-                )
+            _check_no_deformer(wiring, holder)
             continue
         if part is not None and group:
             if not part[1] & held_by(wiring, node, part[0], holder):

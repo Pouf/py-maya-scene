@@ -14,16 +14,17 @@ from typing import (
 )
 
 from ..data.node_types import DEFAULT_NODES
+from .component_names import component_texts
 from .component_sets import members_of
 from .components import (
     as_named,
     component_of,
-    component_texts,
     components,
     holder_name,
     is_component,
 )
 from .flags import check_flags, strings
+from .held import SelectedKeys
 from .nodes import (
     _intermediate,
     is_a,
@@ -53,6 +54,13 @@ class Selected(NamedTuple):
     # for those kept as they were named
     counts: tuple[int, ...] = ()
     picked: Collection[int] = ()
+    # The path an instanced node was selected by, empty for another one
+    path: str = ""
+
+    def place(self) -> str:
+        """The path the entry goes by, the first one of a node that lost the
+        path it was selected by."""
+        return self.path if self.path in self.node.paths else self.node.path
 
     def texts(self) -> list[str]:
         if self.counts:
@@ -83,8 +91,8 @@ class Selection:
     def __init__(self, scene: Scene) -> None:
         self.scene = scene
         self._entries: list[Selected] = []
-        # The path an instanced node was selected by, when not its first
-        self._paths: dict[int, str] = {}
+        # A node selected takes the place of the keys selected
+        self.keys = SelectedKeys()
 
     def entries(self) -> list[Selected]:
         """The entries of the nodes the scene still has. A deleted node
@@ -104,19 +112,17 @@ class Selection:
                 continue
             shape = held
             if held is not None:
-                name = holder_name(names, held, held.path)
+                name = holder_name(names, held, entry.place())
                 if _intermediate(held):
                     # Its transform does not stand for it
                     name = names.name(held)
+            elif entry.path:
+                name = names.name(entry.node, entry.place())
             else:
-                name = names.name(entry.node, self._path(entry.node))
+                name = names.name(entry.node)
             texts = [name + rest for rest in entry.texts()]
             found += texts[:1] if once else texts
         return found
-
-    def _path(self, node: Node) -> str | None:
-        path = self._paths.get(id(node))
-        return path if path in node.paths else None
 
     def text(self, names: Names, index: int) -> str | None:
         """One entry of the selection as Maya's name, None when nothing is
@@ -127,7 +133,7 @@ class Selection:
     def take(self, *nodes: Node) -> None:
         """Select only `nodes`, as `createNode` does with what it makes."""
         self._entries = [Selected(node) for node in nodes]
-        self._paths = {}
+        self.keys.clear()
 
     def drop(self, nodes: list[Node]) -> None:
         """Take nodes, those under them and their components out of the
@@ -145,6 +151,14 @@ class Selection:
                 kept.append(entry)
         self._entries = kept
 
+    def drop_parts(self, shape: Node) -> None:
+        """Take the components of a shape out of the selection."""
+        kept = []
+        for entry in self.entries():
+            if not entry.component or entry.node is not shape:
+                kept.append(entry)
+        self._entries = kept
+
     def follow(self, copies: list[tuple[Node, Node, str]]) -> None:
         """Select the copies of the nodes that were selected, as `duplicate`
         and `instance` do, each a node, its copy and the path the copy is
@@ -154,15 +168,13 @@ class Selection:
         taken = [copy for copy in copies if id(copy[0]) in selected]
         if not taken:
             return
-        self.take(*[copy for _, copy, _ in taken])
-        for _, copy, path in taken:
-            if path:
-                self._paths[id(copy)] = path
+        self._entries = [Selected(copy, path=path) for _, copy, path in taken]
+        self.keys.clear()
 
     def take_paths(self, *named: tuple[Node, str]) -> None:
         """Select only instances, each node by one of its paths."""
-        self._entries = [Selected(node) for node, _ in named]
-        self._paths = {id(node): path for node, path in named}
+        self._entries = [Selected(node, path=path) for node, path in named]
+        self.keys.clear()
 
 
 def pick_walk(
@@ -259,29 +271,40 @@ class Hilited:
         ]
 
 
+def _instance(node: Node, path: str) -> str:
+    """The path of an instanced node to keep, empty for another node, which
+    has one path."""
+    return path if len(node.paths) > 1 else ""
+
+
 def _named(
     names: Names, wiring: Callable[[], Wiring], word: str, known: Counts
 ) -> Selected:
     """What a name selects, components on their shape."""
     if "." not in word:
-        return Selected(names.one(word)[0])
+        node, path = names.one(word)
+        return Selected(node, path=_instance(node, path))
     if is_component(names, word):
         shape, path, kind, _ = component_of(names, word)
-        if path != shape.path:
-            raise NotImplementedError(f"select of {word}, of an instance")
+        path = _instance(shape, path)
         kept = as_named(kind, word)
         if kept is not None:
-            return Selected(shape, f".{kept}", True)
+            return Selected(shape, f".{kept}", True, path=path)
         (asked,) = components(wiring(), [word], known)
-        return Selected(asked.node, asked.kind, True, asked.counts, asked.picked)
+        return Selected(shape, asked.kind, True, asked.counts, asked.picked, path)
     ((node, _), *more), _ = plug_owners(names, word)
     if more:
         raise ValueError(f"More than one object matches name: {word}")
     return Selected(node, f".{plug_name(node, word.partition('.')[2])}")
 
 
-# A node, what follows its name, and a number for each run of components
-_Key = Tuple["Node", str, int]
+# A node, its path as an instance, what follows its name, and a number for
+# each run of components
+_Key = Tuple["Node", str, str, int]
+
+
+def _key(entry: Selected, run: int = 0) -> _Key:
+    return entry.node, entry.path, entry.rest, run
 
 
 class _Gathering:
@@ -297,15 +320,15 @@ class _Gathering:
             self._put(entry)
 
     def _put(self, entry: Selected) -> None:
-        key = (entry.node, entry.rest, 0)
+        key = _key(entry)
         if entry.counts:
             self._serial += 1
-            key = (entry.node, entry.rest, self._serial)
+            key = _key(entry, self._serial)
         self._found[key] = (entry, dict.fromkeys(entry.picked))
 
     def _groups(self, entry: Selected) -> list[_Key]:
-        named = (entry.node, entry.rest)
-        return [key for key in self._found if key[2] and key[:2] == named]
+        named = _key(entry)[:3]
+        return [key for key in self._found if key[3] and key[:3] == named]
 
     def entries(self) -> list[Selected]:
         found = []
@@ -317,7 +340,7 @@ class _Gathering:
         """Take an entry out. Gives the components of it that were selected,
         None for a node or a plug that was not."""
         if not entry.counts:
-            gone = self._found.pop((entry.node, entry.rest, 0), None)
+            gone = self._found.pop(_key(entry), None)
             return None if gone is None else ()
         taken: set[int] = set()
         for key in self._groups(entry):
@@ -334,7 +357,7 @@ class _Gathering:
         """An entry named goes last, one selected already too, what comes
         `along` with it stays where it is."""
         if not entry.counts:
-            if along and (entry.node, entry.rest, 0) in self._found:
+            if along and _key(entry) in self._found:
                 return
             self.remove(entry)
             self._put(entry)
@@ -368,10 +391,8 @@ def select(
 ) -> None:
     """`wiring` is read for components and the members of a set only."""
     check_flags("select", flags, _SELECT_FLAGS)
-    # Nodes are then selected by their first paths
-    selection._paths = {}
     if flags.get("clear"):
-        selection._entries = []
+        selection.take()
         return
     # What the names stand for, and whether it comes along with a name
     picked: list[tuple[Selected, bool]] = []
@@ -408,10 +429,6 @@ def select(
         picked.append((entry, True))
         if flags.get("hierarchy"):
             picked += [(below, True) for below in _under(entry)]
-    for node in {entry.node for entry, _ in picked if not entry.component}:
-        if node.is_dag and len(node.paths) > 1:
-            # Maya selects it by its path, which the selection does not keep
-            raise NotImplementedError(f"select of the instanced node {node.name}")
     changing = [flag for flag in ("add", "deselect", "toggle") if flags.get(flag)]
     if not (changing or words or everything):
         return
@@ -430,6 +447,7 @@ def select(
             else:
                 found.add(entry)
     selection._entries = found.entries()
+    selection.keys.clear()
 
 
 def _under(entry: Selected) -> list[Selected]:
@@ -440,5 +458,7 @@ def _under(entry: Selected) -> list[Selected]:
     found = []
     for below in entry.node.scene._subtree(entry.node)[1:]:
         if "->" not in below.path and not _intermediate(below):
+            if len(below.paths) > 1:
+                raise NotImplementedError(f"select of the hierarchy of {below.name}")
             found.append(Selected(below))
     return found

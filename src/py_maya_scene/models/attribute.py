@@ -13,6 +13,7 @@ from ..binary.scene_chunks import (
     DataValue,
     ReferenceEdits,
     Xform,
+    float32,
     float32_or_infinity,
 )
 from ..resolvers.attribute_specs import FLOAT_KINDS, INT_KINDS, NUMBER_KINDS
@@ -540,8 +541,14 @@ class Attribute:
             if len(lists) != covered[1] - covered[0] + 1:
                 # A record of the sizes of the multis, no sparse lists
                 continue
-            found = dict(lists[index - covered[0]])
+            found = {n: self._held(v) for n, v in lists[index - covered[0]]}
         return found
+
+    def _held(self, number: float) -> float:
+        """A number of sparse lists as Maya holds it, which a `.ma` may write
+        with fewer digits."""
+        single = self._spec is not None and self._spec.kind == "float"
+        return float32(number) if single else number
 
     def _sparse_lists(
         self, record: AttributeRecord
@@ -588,7 +595,8 @@ class Attribute:
         numbers = {}
         for index in sorted(found):
             held = sorted(found[index].items())
-            numbers[index] = {place: float(number) for place, number in held}
+            rounded = float32 if child.kind == "float" else float
+            numbers[index] = {place: rounded(number) for place, number in held}
         return numbers
 
     def _element_indices(self) -> list[int]:
@@ -636,8 +644,15 @@ class Attribute:
         the scene's units, each record read once."""
         assert self._spec is not None and self._is_array()
         found = self._elements(self._spec, self._number_leaves())
+        sparse = None
+        if self._spec.kind in ("double", "float"):
+            sparse = self._sparse()
         for index in self._element_indices():
-            if index not in found:
+            if index in found:
+                continue
+            if sparse is not None:
+                found[index] = sparse.get(index, self._default(self._spec.short_name))
+            else:
                 # One number of the element, in a record of several elements
                 found[index] = Attribute(self.node, f"{self.name}[{index}]").value
         return found

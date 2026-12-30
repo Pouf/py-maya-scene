@@ -5,18 +5,27 @@ zero. Measured in Maya 2022 and 2025 on `rig`."""
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Callable, Dict, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, NamedTuple
 
 from ..binary.scene_chunks import Xform
-from .components import vertices_named
+from ..resolvers.file_attributes import maya_year
+from .component_names import ranges
+from .components import holder_name, points_named
 from .connections import instanced
-from .deformer_edits import _deformer_name, deformed, rest_shape
+from .deformer_edits import _deformer_name, deformed, deformers
 from .edits import _unwire, add_attr, connect_attr, next_name, set_attr
 from .flags import check_flags, pairs, single, strings
-from .geometry import _shape_named, points
+from .geometry import POINTS, _shape_named, points
 from .ik_edits import _position
 from .node_edits import create_named
-from .rig import _skin_cluster, _sources, _value, _weights
+from .rig import (
+    _shapes_of,
+    _skin_cluster,
+    _sources,
+    _value,
+    _weights,
+    percent_skin,
+)
 from .transforms import Placement, inverse, point, rotation, world_matrix
 
 if TYPE_CHECKING:
@@ -75,52 +84,135 @@ def _transformed(
     locked: set[int],
     flags: dict[str, Any],
     mode: int,
+    year: int,
+    near: Callable[[list[int]], Weights],
 ) -> Weights:
     """Weights with `given` set, the rest spread over the other unlocked
     influences in proportion to their weights, as Maya does when weights
-    are normalized as they change."""
+    are normalized as they change. Others with no weight take it as `near`
+    shares it."""
+    if flags.get("zeroRemainingInfluences"):
+        if flags.get("relative"):
+            raise NotImplementedError("skinPercent zeroing with relative weights")
+        kept = {index: max(value, 0.0) for index, value in given.items()}
+        if flags.get("normalize", True):
+            if not sum(kept.values()):
+                raise RuntimeError(
+                    "The value(s) passed to skinPercent appear to be invalid: at "
+                    "least one must be greater than 0."
+                )
+            return _normalized(kept)
+        if mode != 1 or year == 2022:
+            return kept
+        if year < 2025:
+            raise NotImplementedError("skinPercent zeroing with normalize off")
+        # Maya 2025 normalizes them all the same
+        return _normalized(kept) if sum(kept.values()) else near(influences)
     result = dict(weights)
     target = {}
     for index, value in given.items():
         if flags.get("relative"):
             value += weights.get(index, 0.0)
-        target[index] = min(max(value, 0.0), 1.0)
+        target[index] = max(value, 0.0)
     if mode == 0:
         result.update(target)
-        if flags.get("zeroRemainingInfluences"):
-            for index in influences:
-                if index not in target:
-                    result[index] = 0.0
         return result
     if mode != 1:
         raise NotImplementedError("skinPercent with post normalization")
     held = locked - set(target)
     available = max(0.0, 1.0 - sum(weights.get(i, 0.0) for i in held))
     total = sum(target.values())
-    if total > available:
-        if len(target) > 1:
-            raise NotImplementedError("skinPercent past the locked weights")
-        # Maya gives one influence what the locked ones leave
-        target = dict.fromkeys(target, available)
-        total = available
     others = [i for i in influences if i not in target and i not in held]
-    if flags.get("zeroRemainingInfluences"):
-        if held or not total:
-            raise NotImplementedError("skinPercent zeroing with locked weights")
-        for index in others:
-            result[index] = 0.0
-        result.update(target)
-        return _normalized(result)
+    if not others:
+        if year == 2022 and not (locked and total > available):
+            # Maya 2022 keeps the weights as given when no influence is free
+            result.update(target)
+            return result
+        if year in (2023, 2024):
+            raise NotImplementedError("skinPercent with no influence left free")
+        fixed = sum(target[i] for i in locked & set(target))
+        if fixed and total <= available:
+            if flags.get("relative"):
+                raise NotImplementedError("skinPercent with no influence left free")
+            # Maya counts the locked ones again as it normalizes the others
+            share = available / (1.0 + fixed)
+            for index, weight in target.items():
+                if index not in locked:
+                    weight *= share / (total - fixed)
+                result[index] = weight
+            return result
+    if total > available or (total and not others):
+        # Maya shares what the locked ones leave
+        target = {i: w * available / total for i, w in target.items()}
+        total = available
     remainder = available - total
     spread = sum(weights.get(i, 0.0) for i in others)
     if not spread:
-        if remainder > 1e-12:
-            raise NotImplementedError("skinPercent leaving weight to no influence")
+        if remainder > 1e-12 and not others:
+            # Maya 2025 shares the weight again
+            if held:
+                raise NotImplementedError("skinPercent setting every weight to 0")
+            return near(influences)
+        elif remainder > 1e-12:
+            for index, share in near(others).items():
+                result[index] = share * remainder
     else:
         for index in others:
             result[index] = weights.get(index, 0.0) * remainder / spread
     result.update(target)
     return result
+
+
+def _by_nearness(
+    wiring: Wiring, node: Node, vertex: int, influences: list[int]
+) -> Weights:
+    """The shares of influences by the inverse of the distance between the
+    bound point and the bones of each joint where they were bound, for the
+    nearest ones, as many as the skin cluster takes for a point."""
+    original = _original(wiring, node)
+    places_bound = wiring.once(
+        original, "points", lambda: points(wiring, original, single=True)
+    )
+    here = point(list(places_bound[vertex]), node.attr("geomMatrix").value)
+    joints = _sources(wiring, node, "ma")
+    places = {}
+    for index, joint in joints.items():
+        places[joint] = inverse(node.attr(f"bindPreMatrix[{index}]").value)[12:15]
+    indices = {joint: index for index, joint in joints.items()}
+    most = int(_value(wiring, node, "maxInfluences"))
+    hierarchy = _value(wiring, node, "bindMethod") == 1
+    distances = {}
+    bones = {}
+    for index in joints if hierarchy else influences:
+        start = places[joints[index]]
+        ends = _bone_ends(joints[index])
+        for end in ends:
+            if end not in places:
+                raise NotImplementedError(
+                    f"skinPercent with {joints[index].name}, whose bone goes to "
+                    f"{end.name}, no influence"
+                )
+        distances[index] = min(
+            _distance(here, start, places[end] if end else None)
+            for end in ends or [None]
+        )
+        if ends:
+            bones[index] = [indices[end] for end in ends]
+    near = set(influences)
+    if hierarchy and bones:
+        near -= bones.keys() - _reached(distances, bones, most)
+    if not near:
+        raise NotImplementedError("skinPercent with no influence near the point")
+    strengths = []
+    for index in near:
+        if not distances[index]:
+            raise NotImplementedError("skinPercent at the place of an influence")
+        strengths.append((1.0 / distances[index], index))
+    # Of influences as near, Maya takes the last ones
+    strengths.sort(reverse=True)
+    kept = strengths[:most]
+    total = sum(strength for strength, _ in kept)
+    return {index: strength / total for strength, index in kept}
 
 
 def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
@@ -137,7 +229,9 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     words = strings(args)
     if len(words) < 2:
         raise NotImplementedError("skinPercent of the selection")
-    node = _skin_cluster(wiring, words[0])
+    node = percent_skin(wiring, words[0], words[1:])
+    if node is None:
+        raise RuntimeError("The skinCluster does not deform the selected component(s)")
     names = wiring.names
     influences = _sources(wiring, node, "ma")
     order = sorted(influences)
@@ -151,10 +245,19 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
             raise RuntimeError(f"{name} is not an influence of {node.name}.")
         given[indices[0]] = float(value)
     weights = _all_weights(node)
-    for vertex in vertices_named(wiring, words[1:]):
+    for vertex in points_named(wiring, words[1:]):
         current = weights.get(vertex, {})
         if given:
-            current = _transformed(current, given, order, locked, flags, mode)
+            current = _transformed(
+                current,
+                given,
+                order,
+                locked,
+                flags,
+                mode,
+                maya_year(names.scene.version),
+                lambda others, at=vertex: _by_nearness(wiring, node, at, others),
+            )
         if "pruneWeights" in flags:
             if locked:
                 raise NotImplementedError("skinPercent pruning with locked weights")
@@ -162,7 +265,7 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
             current = {i: (w if w >= limit else 0.0) for i, w in current.items()}
             if mode == 1:
                 current = _normalized(current)
-        if flags.get("normalize"):
+        if flags.get("normalize") and not given:
             if locked:
                 raise NotImplementedError("skinPercent normalizing locked weights")
             current = _normalized(current)
@@ -191,6 +294,8 @@ def skin_cluster_edit(
         "weight",
         "lockWeights",
         "recacheBindMatrices",
+        "selectInfluenceVerts",
+        "addToSelection",
     )
     # Maya keeps the bind matrices it reads again as they are in the file
     check_flags("skinCluster", flags, handled)
@@ -204,14 +309,52 @@ def skin_cluster_edit(
         wiring, _sources(wiring, node, "ma")
     ):
         raise NotImplementedError("forceNormalizeWeights with locked weights")
-    for name in _listed(flags.get("removeInfluence")):
-        joint, _ = names.one(name)
+    leaving = [names.one(name)[0] for name in _listed(flags.get("removeInfluence"))]
+    influences = _sources(wiring, node, "ma")
+    for joint in leaving:
+        if joint not in influences.values():
+            raise RuntimeError(f"{joint.name} is not an influence of {node.name}.")
+    if leaving and _locked(wiring, influences):
+        raise NotImplementedError("removeInfluence with locked weights")
+    if len(set(leaving)) != len(leaving):
+        raise RuntimeError("Connection not made. Source is not connected.")
+    for joint in leaving:
         _remove_influence(wiring, node, joint)
     for name in _listed(flags.get("addInfluence")):
         joint, _ = names.one(name)
         _add_influence(wiring, node, joint, bool(flags.get("lockWeights")))
     if flags.get("forceNormalizeWeights"):
         force_normalize(wiring, node)
+
+
+def influenced(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> list[str]:
+    """The vertices the influences of `selectInfluenceVerts` move, by name."""
+    if flags.get("selectInfluenceVerts") is None:
+        return []
+    names = wiring.names
+    word = single("skinCluster", args)
+    node = _skin_cluster(wiring, word)
+    joints = [names.one(name)[0] for name in _listed(flags["selectInfluenceVerts"])]
+    asked = set()
+    for index, joint in _sources(wiring, node, "ma").items():
+        if joint in joints:
+            asked.add(index)
+    if len(asked) != len(joints):
+        raise NotImplementedError("selectInfluenceVerts of what is no influence")
+    moved = []
+    for vertex, weights in sorted(_all_weights(node).items()):
+        if any(weights.get(index) for index in asked):
+            moved.append(vertex)
+    shapes = _shapes_of(wiring, node) or []
+    if len(shapes) != 1:
+        raise NotImplementedError("selectInfluenceVerts of several geometries")
+    shape, path = names.one(shapes[0])
+    if shape.type != "mesh":
+        raise NotImplementedError(f"selectInfluenceVerts on a {shape.type}")
+    holder = holder_name(names, shape, path)
+    return [f"{holder}.{text}" for text in ranges("vtx", moved)]
 
 
 def _listed(value: Any) -> list[str]:
@@ -356,16 +499,13 @@ def _remove_influence(wiring: Wiring, node: Node, joint: Node) -> None:
     weights spread over the other influences. Maya keeps its bind matrix and
     dropoff."""
     influences = _sources(wiring, node, "ma")
-    found = [index for index, influence in influences.items() if influence is joint]
-    if not found:
-        raise RuntimeError(f"{joint.name} is not an influence of {node.name}.")
-    index = found[0]
-    if _locked(wiring, influences):
-        raise NotImplementedError("removeInfluence with locked weights")
+    index = next(i for i, influence in influences.items() if influence is joint)
     weights = _all_weights(node)
+    # The others change only when the weights are kept normalized
+    spread = _value(wiring, node, "normalizeWeights") == 1
     for vertex, current in weights.items():
         current = {i: w for i, w in current.items() if i != index}
-        weights[vertex] = _normalized(current)
+        weights[vertex] = _normalized(current) if spread else current
     _store(node, weights)
     for multi, _ in _DRIVEN:
         _cut(wiring, node, f"{multi}[{index}]", joint)
@@ -413,10 +553,11 @@ def bind(
     wiring: Callable[[], Wiring],
     args: tuple[Any, ...],
     flags: dict[str, Any],
-) -> list[str]:
-    """A skin cluster of a mesh with no history to joints, its weights by
+) -> tuple[Node, list[str]]:
+    """A skin cluster of a shape with no history to joints, its weights by
     closest distance to their bones, with the original shape, the bind
-    matrices and the bind pose Maya makes."""
+    matrices and the bind pose Maya makes. Returns the joint to select, the
+    first one, and the name of the cluster."""
     check_flags("skinCluster", flags, _BIND_FLAGS)
     if int(flags.get("weightDistribution", 0)) != 0 or flags.get(
         "removeUnusedInfluence"
@@ -438,20 +579,32 @@ def bind(
         else:
             meshes.append(node)
     if len(meshes) != 1 or not joints:
-        raise NotImplementedError("skinCluster of other than joints and one mesh")
+        raise NotImplementedError("skinCluster of other than joints and one shape")
     if not flags.get("toSelectedBones"):
         found: list[Node] = []
         for joint in joints:
-            for below in names.scene._subtree(joint):
+            # Maya takes the whole skeleton, from its first joint
+            top = joint
+            above = joint.parent
+            while above is not None:
+                if above.type == "joint":
+                    top = above
+                above = above.parent
+            for below in names.scene._subtree(top):
                 if below.type == "joint" and below not in found:
                     found.append(below)
         joints = found
     shape, _ = _shape_named(names, names.name(meshes[0]))
-    if shape.type != "mesh":
-        raise NotImplementedError(f"skinCluster of {shape.name}, no mesh")
+    if shape.type not in POINTS:
+        raise NotImplementedError(f"skinCluster of {shape.name}, a {shape.type}")
+    if any(node.type == "skinCluster" for node in deformers(wiring(), shape)):
+        holder = names.name(shape.parent or shape)
+        raise RuntimeError(
+            f"Selected geometry `{holder}` is already connected to a skinCluster"
+        )
     dropoff = float(flags.get("dropoffRate", 4.0))
-    most = int(flags.get("maximumInfluences", 5))
-    weights = _bind_weights(wiring(), shape, joints, dropoff, most)
+    most = int(flags.get("maximumInfluences", 2))
+    weights = _bind_weights(wiring(), shape, joints, dropoff, most, method == 1)
     plan = _pose_plan(wiring(), joints)
     bind_pre = []
     for joint in joints:
@@ -469,8 +622,15 @@ def bind(
     for index in range(len(joints)):
         set_attr(wiring(), (f"{name}.dropoff[{index}]", dropoff), {})
     set_attr(wiring(), (f"{name}.bindMethod", method), {})
+    set_attr(wiring(), (f"{name}.maxInfluences", most), {})
+    if flags.get("obeyMaxInfluences"):
+        set_attr(wiring(), (f"{name}.maintainMaxInfluences", True), {})
     set_attr(wiring(), (f"{name}.useComponentsMatrix", True), {})
     pose = _bind_pose(names, wiring, plan)
+    for channel in ("translate", "rotate", "scale"):
+        for axis in "XYZ":
+            plug = f"{names.name(holder)}.{channel}{axis}"
+            set_attr(wiring(), (plug,), {"lock": True})
     for joint in joints:
         if joint.attr("lockInfluenceWeights").spec is None:
             _lockable(wiring(), joint)
@@ -482,17 +642,35 @@ def bind(
     connect_attr(
         scene, wiring(), (f"{names.name(pose)}.message", f"{name}.bindPose"), {}
     )
-    return [name]
+    return joints[0], [name]
 
 
-def _bone_end(joint: Node) -> Node | None:
-    """The child joint a joint's bone goes to, None for a joint with none."""
-    children = [child for child in joint.children if child.type == "joint"]
-    if len(children) > 1:
-        raise NotImplementedError(
-            f"skinCluster to {joint.name}, which has several bones"
-        )
-    return children[0] if children else None
+def _bone_ends(joint: Node) -> list[Node]:
+    """The joints a joint's bones go to, its child joints, or with none the
+    joints right under the nodes it holds."""
+    ends = [child for child in joint.children if child.type == "joint"]
+    if not ends:
+        for child in joint.children:
+            ends += [below for below in child.children if below.type == "joint"]
+    return ends
+
+
+def _reached(
+    distances: Mapping[int, float], bones: dict[int, list[int]], most: int
+) -> set[int]:
+    """The joints with bones Maya weighs for a point when it goes by the
+    hierarchy, `most` of them from the closest one on, those a joint's bones
+    go to before the one it is under."""
+    upper = {}
+    for index, ends in bones.items():
+        for end in ends:
+            upper[end] = index
+    found = [min(bones, key=lambda index: distances[index])]
+    for index in found:
+        found += [end for end in bones.get(index, []) if end not in found]
+        if upper.get(index, index) not in found:
+            found.append(upper[index])
+    return set(found[:most])
 
 
 def _distance(point: list[float], start: list[float], end: list[float] | None) -> float:
@@ -514,28 +692,50 @@ def _length(vector: list[float]) -> float:
 
 
 def _bind_weights(
-    wiring: Wiring, shape: Node, joints: list[Node], dropoff: float, most: int
+    wiring: Wiring,
+    shape: Node,
+    joints: list[Node],
+    dropoff: float,
+    most: int,
+    hierarchy: bool,
 ) -> dict[int, list[tuple[int, float]]]:
-    """Weights by vertex, each influence the inverse of its distance to the
-    vertex to the power `dropoff`, the strongest `most` kept and normalized."""
+    """Weights by point, each influence the inverse of its distance to the
+    point to the power `dropoff`, the strongest `most` kept and normalized.
+    With `hierarchy` the joints with bones that are far from the closest one
+    in its hierarchy, or in another one, have no part in it."""
     holder = shape.parent
     if holder is None:
         raise NotImplementedError(f"skinCluster of {shape.name}, with no transform")
     place = world_matrix(wiring, holder, holder.paths[0])
-    bones = []
-    for joint in joints:
+    segments = []
+    bones = {}
+    for index, joint in enumerate(joints):
+        ends = _bone_ends(joint)
         start = _position(wiring, joint)
-        end_joint = _bone_end(joint)
-        end = None
-        if end_joint is not None:
-            end = _position(wiring, end_joint)
-        bones.append((start, end))
+        segments.append((start, [_position(wiring, end) for end in ends]))
+        bound = [joints.index(end) for end in ends if end in joints]
+        if hierarchy and bound and len(bound) < len(ends):
+            raise NotImplementedError(
+                f"skinCluster to {joint.name} and to some of the joints under it"
+            )
+        if ends:
+            bones[index] = bound
     found = {}
-    for vertex, local in enumerate(points(wiring, rest_shape(wiring, shape))):
-        here = point(list(local), place)
+    places = points(wiring, shape)
+    for vertex in points_named(wiring, [wiring.names.name(shape)]):
+        here = point(list(places[vertex]), place)
+        distances = []
+        for start, reached in segments:
+            distances.append(
+                min(_distance(here, start, end) for end in reached or [None])
+            )
+        near = set(range(len(joints)))
+        if hierarchy and bones:
+            near -= bones.keys() - _reached(dict(enumerate(distances)), bones, most)
         strengths = []
-        for index, (start, end) in enumerate(bones):
-            distance = _distance(here, start, end)
+        for index, distance in enumerate(distances):
+            if index not in near:
+                continue
             if not distance:
                 strengths = [(index, 1.0)]
                 break
@@ -550,6 +750,9 @@ def _bind_weights(
             ranked.insert(position, (index, weight))
         kept = ranked[:most]
         total = sum(weight for _, weight in kept)
+        if total <= 1e-10:
+            # Too far to share, the closest one takes all
+            kept, total = [(ranked[0][0], 1.0)], 1.0
         found[vertex] = sorted((index, weight / total) for index, weight in kept)
     return found
 
@@ -565,8 +768,8 @@ class _PosePlan(NamedTuple):
 
 def _pose_plan(wiring: Wiring, joints: list[Node]) -> _PosePlan:
     """The bind pose all the joints are members of, or what a new one
-    holds. A new pose takes each joint after the nodes above it that are no
-    influence, as Maya lists them."""
+    holds. A new pose takes each joint after the nodes above it, as Maya
+    lists them."""
     poses: dict[int, Node] = {}
     missing = False
     for joint in joints:
@@ -590,10 +793,9 @@ def _pose_plan(wiring: Wiring, joints: list[Node]) -> _PosePlan:
         while parent is not None:
             above.append(parent)
             parent = parent.parent
-        for node in reversed(above):
-            if node not in joints and node not in members:
+        for node in [*reversed(above), joint]:
+            if node not in members:
                 members.append(node)
-        members.append(joint)
     return _PosePlan(None, members, [_xform(wiring, node) for node in members])
 
 
@@ -689,12 +891,16 @@ def copy_skin_weights(
 def _world_points(wiring: Wiring, skin: Node) -> list[list[float]]:
     """The points of the mesh a skin cluster deforms, in the world, from its
     original shape."""
+    shape = _original(wiring, skin)
+    assert shape.parent is not None  # _original() refuses one with none
+    place = world_matrix(wiring, shape.parent, shape.parent.paths[0])
+    return [point(list(p), place) for p in points(wiring, shape, single=True)]
+
+
+def _original(wiring: Wiring, skin: Node) -> Node:
+    """The original shape a skin cluster takes its points from."""
     for _, source, destination in wiring.entries(skin):
         if destination.node is skin and destination.attribute.startswith("ip["):
-            shape = source.node
-            holder = shape.parent
-            if holder is None:
-                break
-            place = world_matrix(wiring, holder, holder.paths[0])
-            return [point(list(p), place) for p in points(wiring, shape, single=True)]
-    raise NotImplementedError(f"copySkinWeights of {skin.name}, with no original shape")
+            if source.node._is_shape and source.node.parent is not None:
+                return source.node
+    raise NotImplementedError(f"the points {skin.name} takes, of no original shape")

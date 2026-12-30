@@ -10,14 +10,14 @@ from ..attribute_paths import leaf_name, root_name
 from ..resolvers.file_attributes import type_chain
 from ..resolvers.type_details import affected_by
 from .components import is_component
-from .connections import connected_plugs, plug_key
+from .connections import connected_plugs, instanced, plug_key
 from .flags import check_flags, strings
 from .geometry import geometry_input, has_history, shown
-from .nodes import has_attribute, unaliased
+from .nodes import has_attribute, is_a, unaliased
 
 if TYPE_CHECKING:
     from ..models.node import Node
-    from .connections import Wiring
+    from .connections import Plug, Wiring
 
 _FLAGS = (
     "future",
@@ -49,18 +49,15 @@ def _message(node: Node, attribute: str) -> bool:
     return spec is not None and spec.kind == "message"
 
 
-def _check_layer(node: Node) -> None:
-    """Refuse the history of animation layers, which Maya walks with rules
-    of its own for each flag."""
-    if node.type == "animLayer":
-        raise NotImplementedError(f"listHistory through the layer {node.name}")
-
-
 def _affects(node: Node, given: str, other: str) -> bool:
     """Whether attribute `given` affects attribute `other` of a node, as
     Maya tells for common node types, else for any attribute of no message
     nor set membership. Nothing goes through a reference node."""
     if node.type == "reference":
+        return False
+    given, _, element = given.partition("[")
+    other, _, wanted = other.partition("[")
+    if element and wanted and element != wanted:
         return False
     if given == other or _within(node, given, other) or _within(node, other, given):
         # A plug passes on its own value
@@ -80,23 +77,37 @@ def _within(node: Node, child: str, parent: str) -> bool:
 Reach = Optional[FrozenSet[str]]
 
 
+def _reached(plug: Plug) -> str:
+    """The attribute of a plug, with the index of the mesh for the geometry a
+    deformer takes and gives, each of which goes with one of the other."""
+    name = leaf_name(plug.attribute)
+    if name in ("ig", "og") and is_a(plug.node, "geometryFilter"):
+        return f"{name}[{instanced(plug).partition('[')[2].partition(']')[0]}]"
+    return name
+
+
 def _inputs(wiring: Wiring, node: Node, reached: Reach) -> list[tuple[Node, Reach]]:
-    """The nodes that drive a node, by element index then in the order of
-    the connections, each with the attributes the connections leave from.
-    The first node, reached through no attribute, takes all of them, the
-    others those that affect an attribute they were reached through."""
-    _check_layer(node)
-    found: dict[int, tuple[tuple[int, int], Node, set[str]]] = {}
+    """The nodes that drive a node, plug by plug in the order of the
+    connections, the elements of a multi by index, each with the attributes
+    the connections leave from. The first node, reached through no
+    attribute, takes all of them, the others those that affect an attribute
+    they were reached through."""
+    found: dict[int, tuple[tuple[int, int, int], Node, set[str]]] = {}
+    first: dict[str, int] = {}
     for position, source, destination in wiring.entries(node):
         if destination.node is not node or source.node is node:
             continue
-        name = leaf_name(destination.attribute)
+        name = _reached(destination)
         if reached is not None and not any(_affects(node, name, r) for r in reached):
             continue
+        place = first.setdefault(root_name(destination.attribute), position)
         index = destination.attribute.partition("[")[2].partition("]")[0]
-        key = (int(index) if index.isdigit() else 0, position)
-        entry = found.setdefault(id(source.node), (key, source.node, set()))
-        entry[2].add(leaf_name(source.attribute))
+        key = (place, int(index) if index.isdigit() else 0, position)
+        entry = found.get(id(source.node))
+        if entry is None or key < entry[0]:
+            names = set() if entry is None else entry[2]
+            entry = found[id(source.node)] = (key, source.node, names)
+        entry[2].add(_reached(source))
     ordered = sorted(found.values(), key=lambda item: item[0])
     return [(source, frozenset(names)) for _, source, names in ordered]
 
@@ -105,20 +116,19 @@ def _outputs(wiring: Wiring, node: Node, reached: Reach) -> list[tuple[Node, Rea
     """The nodes a node drives, in the order `listConnections` gives them,
     each with the attributes the connections reach. Past the first node,
     those an attribute it was reached through affects."""
-    _check_layer(node)
     places = {key: place for place, key in enumerate(connected_plugs(wiring, node))}
     driven = []
     for position, source, destination in wiring.entries(node):
         if source.node is not node or destination.node is node:
             continue
-        name = leaf_name(source.attribute)
+        name = _reached(source)
         if reached is not None and not any(_affects(node, r, name) for r in reached):
             continue
         driven.append((places[plug_key(source)], position, destination))
     found: dict[int, tuple[Node, set[str]]] = {}
     for _, _, destination in sorted(driven, key=lambda item: item[:2]):
         entry = found.setdefault(id(destination.node), (destination.node, set()))
-        entry[1].add(leaf_name(destination.attribute))
+        entry[1].add(_reached(destination))
     return [(other, frozenset(names)) for other, names in found.values()]
 
 
@@ -126,9 +136,6 @@ def list_history(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[str] | None:
     check_flags("listHistory", flags, _FLAGS)
-    if flags.get("allConnections"):
-        # Maya lists them in an order of its own
-        raise NotImplementedError("listHistory allConnections")
     found: list[str] = []
     for word in strings(args):
         # Each object has its history whole, a node two share comes twice
@@ -145,6 +152,9 @@ def _history_of(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[str]:
     leaf = flags.get("leaf", True)
     interest = int(flags.get("interestLevel") or 0)
     prune = flags.get("pruneDagObjects")
+    every = bool(flags.get("allConnections"))
+    if every and levels:
+        raise NotImplementedError("listHistory allConnections with levels")
     name, dot, rest = word.partition(".")
     node, _ = names.one(name)
     start = _start(wiring, node) if leaf or future or dot else node
@@ -154,7 +164,7 @@ def _history_of(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[str]:
     elif dot and not has_attribute(start, rest) and not is_component(names, word):
         raise ValueError(f"No object matches name: {word}")
     through: Reach = None
-    if not future and has_history(wiring, start):
+    if not future and not every and has_history(wiring, start):
         # What else drives a shape that another node makes is left out
         through = frozenset(geometry_input(start))
     found: dict[int, Node] = {}
@@ -179,7 +189,7 @@ def _history_of(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[str]:
         for other, attribute in following if breadth else list(reversed(following)):
             # Levels count the nodes but transforms and shapes
             deeper = depth if _dag_object(other) else depth + 1
-            queue.append((other, deeper, attribute))
+            queue.append((other, deeper, None if every else attribute))
     listed = []
     for node in found.values():
         if node.attr("ihi").value < interest:

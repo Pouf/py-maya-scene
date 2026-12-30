@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import re
 from bisect import insort
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 from ..attribute_paths import leaf_name
 from ..dag_paths import parent_path
-from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.type_details import attribute_details
 from .flags import check_flags, one_string, strings
-from .held import HeldValues
+from .held import (
+    HeldValues,
+    SelectedKeys,
+)
 from .nodes import (
     check_plug,
     has_attribute,
@@ -54,8 +56,18 @@ def plug_at(node: Node, path: str, attribute: str) -> Plug:
     instance = 0
     if node.is_dag and path != node.path:
         paths = node.paths
-        instance = paths.index(path) if path in paths else 0
+        # A plug all the paths share goes by the first one
+        if path in paths and _by_path(node, attribute):
+            instance = paths.index(path)
     return Plug(node, instance, attribute)
+
+
+def _by_path(node: Node, attribute: str) -> bool:
+    """Whether a plug is in a multi with an element per instance."""
+    for part in attribute.split("."):
+        if per_instance(node, part.partition("[")[0]):
+            return True
+    return False
 
 
 def instanced(plug: Plug) -> str:
@@ -112,9 +124,14 @@ class Wiring:
         self.names = names
         # The time `getAttr -time` asks at, in the scene's unit
         self.time: float | None = None
-        # The constraints being computed, to tell a cycle
-        self.computing: set[int] = set()
+        # What is being worked out, to tell a cycle
+        self._working: set[tuple[Any, ...]] = set()
         self.held = HeldValues()
+        self.selected_keys = SelectedKeys()
+        # What was worked out since the last change, by what it is
+        self._worked: dict[tuple[Any, ...], Any] = {}
+        self._worked_at: tuple[int, int, int, float | None] = (0, 0, 0, None)
+        self._changes = 0
         self.links: list[tuple[Plug, Plug]] = []
         self._by_node: dict[int, list[int]] = {}
         # The records of the connections the file stores, by place in `links`
@@ -126,6 +143,7 @@ class Wiring:
         numbers: dict[int, str] = {}
         if before is not None:
             self.held = before.held
+            self.selected_keys = before.selected_keys
             for position, record in before._records.items():
                 if record.next_available:
                     numbers[id(record)] = before.links[position][1].attribute
@@ -206,6 +224,10 @@ class Wiring:
             if index_text.isdigit():
                 self._take(node, base, int(index_text))
 
+    def free_element(self, node: Node, attribute: str) -> int:
+        """The element after the highest one connected in a multi."""
+        return self._highest.get((id(node), attribute), -1) + 1
+
     def _free(self, node: Node, attribute: str, index: int) -> None:
         """Free an element of a multi."""
         key = (id(node), attribute)
@@ -218,7 +240,7 @@ class Wiring:
         attribute = destination.attribute
         if next_available:
             # The one after the highest element taken
-            index = self._highest.get((id(destination.node), attribute), -1) + 1
+            index = self.free_element(destination.node, attribute)
             destination = destination._replace(attribute=f"{attribute}[{index}]")
         self._take_named(destination.node, destination.attribute)
         if "og[" in source.attribute:
@@ -234,16 +256,13 @@ class Wiring:
             self._by_node.setdefault(id(destination.node), []).append(position)
         return position
 
-    def add(
-        self,
-        source: Plug,
-        destination: Plug,
-        next_available: bool,
-        record: ConnectionRecord,
+    def connect(
+        self, source: Plug, destination: Plug, next_available: bool = False
     ) -> None:
-        """Take in a connection the file just gained."""
+        """Connect two plugs in the file, with no check."""
+        record = self.names.scene._connect(source, destination, next_available)
         self._records[self._add(source, destination, next_available)] = record
-        self.held.rewired(destination.node, destination.attribute)
+        self._changed(destination)
 
     def drop(self, position: int) -> None:
         """Leave out the connection at `position`, which the file lost."""
@@ -259,7 +278,7 @@ class Wiring:
         base, _, index = element[:-1].rpartition("[")
         if element.endswith("]") and index.isdigit():
             self._free(destination.node, base, int(index))
-        self.held.rewired(destination.node, destination.attribute)
+        self._changed(destination)
 
     def cut(self, positions: list[int]) -> None:
         """Remove the connections at some positions, from the file too."""
@@ -280,6 +299,11 @@ class Wiring:
             self._by_node[id(old.node)].remove(position)
         if source.node is not destination.node:
             insort(self._by_node.setdefault(id(source.node), []), position)
+        self._changed(destination)
+
+    def _changed(self, destination: Plug) -> None:
+        """Forget what was worked out through a plug driven otherwise."""
+        self._changes += 1
         self.held.rewired(destination.node, destination.attribute)
 
     def entries(self, node: Node) -> list[tuple[int, Plug, Plug]]:
@@ -288,6 +312,35 @@ class Wiring:
         for position in self._by_node.get(id(node), []):
             source, destination = self.links[position]
             found.append((position, source, destination))
+        return found
+
+    def once(self, node: Node, part: str, work: Callable[[], Any]) -> Any:
+        """What `work` gives for a part of a node, worked out once until
+        something changes."""
+        key = (id(node), part)
+        edits = self.names.scene._edits
+        now = (edits, self._changes, self.held.changes, self.time)
+        if now != self._worked_at:
+            self._worked.clear()
+            self._worked_at = now
+        if key in self._worked:
+            found = self._worked[key]
+            if isinstance(found, NotImplementedError):
+                raise NotImplementedError(*found.args)
+            return found
+        if key in self._working:
+            # Maya then gives what it computed last
+            raise NotImplementedError(f"{node.name}, which drives what it reads")
+        self._working.add(key)
+        try:
+            found = work()
+        except NotImplementedError as problem:
+            # The error with no traceback, which would keep every frame alive
+            self._worked[key] = NotImplementedError(*problem.args)
+            raise
+        finally:
+            self._working.discard(key)
+        self._worked[key] = found
         return found
 
     def ends(self, node: Node) -> tuple[list[Plug], list[Plug]]:
@@ -317,10 +370,10 @@ class Wiring:
             if destination.node is not node:
                 continue
             try:
-                driven = node.attr(instanced(destination))
+                path = node._plug_path(instanced(destination))
             except ValueError:  # a name no attribute can have
                 continue
-            if driven._path == attribute._path:
+            if path == attribute._path:
                 return position, source
         return None
 
@@ -351,7 +404,7 @@ class Wiring:
         if attribute and node._specs():
             if not (has_attribute(node, attribute) and indexed(node, attribute)):
                 raise ValueError(f"No object matches name: {text}")
-        short = short_attribute_name(node.type, attribute, node._added_names)
+        short = node._short_name(attribute)
         return plug_at(node, path, short)
 
     def name(self, plug: Plug, indexed: bool = False) -> str:

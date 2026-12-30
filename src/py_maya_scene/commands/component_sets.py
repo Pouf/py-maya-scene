@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from .component_names import ranges
 from .components import component_of, components, counts_of, holder_name
 from .connections import instanced
 from .edits import _unwire, connect_attr
@@ -16,7 +17,10 @@ from .flags import (
     strings,
 )
 from .geometry import has_history
-from .node_edits import create_node, delete, drop_groups
+from .node_edits import (
+    create_node,
+)
+from .node_removal import delete, drop_groups
 from .nodes import (
     has_attribute,
     is_a,
@@ -24,7 +28,6 @@ from .nodes import (
     plug_owners,
     spread,
 )
-from .primitives import ranges
 
 if TYPE_CHECKING:
     from ..models.node import Node

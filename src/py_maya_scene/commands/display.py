@@ -6,7 +6,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..dag_paths import parent_path
-from .attributes import _settable, resolved
+from .attributes import _drivers, holds, resolved
 from .boxes import center
 from .edits import (
     _new_name,
@@ -17,8 +17,11 @@ from .edits import (
     set_attr,
 )
 from .flags import check_flags, strings
-from .node_edits import create_named, discard
+from .node_edits import (
+    create_named,
+)
 from .node_edits import parent as reparent
+from .node_removal import discard
 from .nodes import _intermediate, is_a, is_startup, plug_owners
 
 if TYPE_CHECKING:
@@ -116,11 +119,12 @@ def space_locator(
 
 
 def _show(wiring: Wiring, nodes: list[Node], shown: bool) -> None:
-    """Set the visibility of nodes, but where it is locked or connected,
-    which Maya leaves, or what is asked already."""
+    """Set the visibility of nodes, but where it is locked or connected, or
+    what is asked already. One a curve drives is set over it."""
     for node in nodes:
         plug = node.attr("visibility")
-        if plug.locked or not _settable(wiring, plug):
+        drivers = [source for _, source in _drivers(wiring, plug)]
+        if plug.locked or not all(holds(wiring, source) for source in drivers):
             continue
         if bool(resolved(wiring, plug)) != shown:
             set_attr(wiring, (f"{wiring.names.name(node)}.visibility", shown), {})
@@ -201,7 +205,6 @@ def reorder(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
         order.insert(position, moving[0])
     else:
         raise NotImplementedError("reorder with no place")
-    # The nodes from the first that is out of place go last, in order
     start = 0
     while start < len(order) and order[start] is siblings[start]:
         start += 1
@@ -215,8 +218,7 @@ def reorder(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
                 raise NotImplementedError(
                     f"reorder past {node.name}, above an instance"
                 )
-    for node in order[start:]:
-        scene._reparent(node, parent)
+    scene._order_children(parent, siblings, order)
 
 
 def _top_nodes(names: Names) -> list[Node]:

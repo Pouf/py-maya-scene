@@ -16,20 +16,33 @@ from typing import (
     Tuple,
 )
 
-from ..attribute_paths import index_text
 from ..binary import geometry as geo
+from ..binary.scene_chunks import float32_or_infinity
 from ..dag_paths import parent_path
+from .component_names import (
+    bracket_numbers,
+    component_texts,
+    places_of,
+    total_of,
+)
 from .flags import check_flags, single, strings
 from .geometry import (
-    _edge_vertices,
+    POINTS,
     _placed,
+    _shape_kind,
     _shape_named,
     _shape_type,
+    _sides,
     _uv_set,
+    edit_points,
     faces_of,
+    has_history,
+    point_at,
     points_of,
     stored,
     topology,
+    tweaks,
+    vertices_of,
 )
 from .names import parses
 from .nodes import (
@@ -41,7 +54,7 @@ from .nodes import (
     plug_owners,
     spread,
 )
-from .primitives import ranges
+from .nurbs import span_ends
 from .transforms import parent_matrix, pivot_named, pivot_place
 
 if TYPE_CHECKING:
@@ -50,10 +63,8 @@ if TYPE_CHECKING:
     from .connections import Wiring
     from .names import Names
 
-# The kind Maya names the points of a shape by, their plugs too
-_POINTS = {"mesh": "vtx", "nurbsCurve": "cv", "nurbsSurface": "cv"}
 # Kinds given back as named, what they pick is not worked out
-_AS_NAMED = ("vtxFace", "u", "v", "uv", "sf")
+_AS_NAMED = ("u", "v", "uv", "sf")
 
 # How many components shapes have, by shape and by kind, kept by a command
 # that names several components
@@ -68,7 +79,8 @@ class Components(NamedTuple):
     kind: str
     # How many there are along each direction
     counts: tuple[int, ...]
-    # Their numbers, those of a surface by u then v, of a lattice by u, t, s
+    # Their numbers, those of a surface by u then v, of a lattice by u, t, s,
+    # of the corners of a mesh by vertex then face
     picked: Sequence[int]
 
     def texts(self) -> list[str]:
@@ -79,107 +91,24 @@ class Components(NamedTuple):
         """One text for each component."""
         found = []
         for number in self.picked:
-            places = _places(number, self.counts)
+            places = places_of(number, self.counts)
             found.append(self.kind + "".join(f"[{place}]" for place in places))
         return found
 
 
-def _places(number: int, counts: tuple[int, ...]) -> tuple[int, ...]:
-    """The index along each direction of a component by its number."""
-    if len(counts) == 3:
-        across, up, _ = counts
-        return number % across, number // across % up, number // (across * up)
-    if len(counts) == 2:
-        return divmod(number, counts[1])
-    return (number,)
-
-
-def _total(counts: tuple[int, ...]) -> int:
-    total = 1
-    for count in counts:
-        total *= count
-    return total
-
-
-def component_texts(
-    kind: str, counts: tuple[int, ...], picked: Iterable[int]
-) -> list[str]:
-    """Components as Maya writes them, consecutive ones as one range. Those
-    with several indices keep the order they were picked in."""
-    if len(counts) == 1:
-        return ranges(kind, list(picked))
-    chosen = [_places(number, counts) for number in dict.fromkeys(picked)]
-    if len(chosen) == _total(counts):
-        return [kind + "".join(index_text(0, n - 1) for n in counts)]
+def _corners(mesh: geo.Mesh) -> list[tuple[int, int]]:
+    """The vertex and the face of each corner, face after face."""
     found = []
-    # A surface goes along v first, a lattice along s
-    first, then = (0, 1) if len(counts) == 3 else (1, 0)
-    start = 0
-    while start < len(chosen):
-        row = _run(chosen, start, first)
-        rows, end = 1, start + row
-        while True:
-            same = 0
-            while same < row and end + same < len(chosen):
-                if chosen[end + same] != _beside(chosen[start + same], then, rows):
-                    break
-                same += 1
-            if same < row:
-                break
-            rows, end = rows + 1, end + row
-        if len(counts) == 3 and row == rows == 1:
-            end = start + _run(chosen, start, 2)
-        found.append((chosen[start], chosen[end - 1]))
-        if 0 < same < row:
-            # The part of a row that went on the block stands alone
-            found.append((chosen[end], chosen[end + same - 1]))
-            end += same
-        start = end
-    texts = []
-    for low, high in found:
-        texts.append(kind + "".join(index_text(a, b) for a, b in zip(low, high)))
-    return texts
-
-
-def _beside(place: tuple[int, ...], axis: int, step: int) -> tuple[int, ...]:
-    return place[:axis] + (place[axis] + step,) + place[axis + 1 :]
-
-
-def _run(chosen: list[tuple[int, ...]], start: int, axis: int) -> int:
-    """How many components go up one by one along a direction."""
-    count = 1
-    while start + count < len(chosen) and chosen[start + count] == _beside(
-        chosen[start], axis, count
-    ):
-        count += 1
-    return count
-
-
-def _numbers_in(bracket: str, count: int, text: str) -> range:
-    """The indices one bracket of a component name picks among `count`. A
-    side left out or `*` is that end, and so is a number past it."""
-    sides = bracket_sides(bracket)
-    if sides is None:
-        raise TypeError(f"Object {text} is invalid")
-    ends = []
-    for side, end in zip(sides, (0, count - 1)):
-        if side in ("", "*"):
-            ends.append(end)
-        elif re.fullmatch(r"-?\d+", side):
-            ends.append(max(0, min(int(side), count - 1)))
-        else:
-            raise NotImplementedError(f"the component {text}")
-    if ends[0] > ends[1] or not count:
-        raise ValueError(f"No object matches name: {text}")
-    return range(ends[0], ends[1] + 1)
+    for face, loops in enumerate(faces_of(mesh)):
+        for loop in loops:
+            found += [(vertex, face) for vertex in loop]
+    return found
 
 
 def _sizes(found: Geometry, kind: str) -> tuple[int, ...]:
     """How many components of a kind a geometry has, along each direction.
-    A periodic curve or direction names its first points only. Empty for a
-    kind that is not worked out."""
-    if isinstance(found, geo.Lattice) and kind == "pt":
-        return tuple(found.divisions)
+    A periodic curve or direction names its first points only by `cv`, and
+    all those it stores by `cp`. Empty for a kind that is not worked out."""
     if isinstance(found, geo.Mesh):
         if kind == "vtx":
             return (len(found.points) // 3,)
@@ -189,6 +118,10 @@ def _sizes(found: Geometry, kind: str) -> tuple[int, ...]:
             return (sum(1 for word in found.faces if word & geo.FACE_END),)
         if kind == "map":
             return (len(_uv_set(found, None)[0]) // 2,)
+        if kind == "vtxFace":
+            return (*_sizes(found, "vtx"), *_sizes(found, "f"))
+    elif kind == ("pt" if isinstance(found, geo.Lattice) else "cp"):
+        return tuple(count for count, _ in _sides(found))
     if isinstance(found, geo.NurbsCurve):
         if kind == "cv":
             return (found.spans + (0 if found.form == 2 else found.degree),)
@@ -207,17 +140,6 @@ def counts_of(wiring: Wiring, shape: Node, kind: str) -> tuple[int, ...]:
     """`_sizes` of the geometry a shape has."""
     meshed = _shape_type(shape) == "mesh"
     return _sizes(topology(wiring, shape) if meshed else stored(wiring, shape), kind)
-
-
-def _closed(wiring: Wiring, shape: Node) -> bool:
-    """Whether a curve or a surface is periodic."""
-    kind = _shape_type(shape)
-    if kind not in ("nurbsCurve", "nurbsSurface"):
-        return False
-    found = stored(wiring, shape)
-    if isinstance(found, geo.NurbsSurface):
-        return 2 in (found.form_u, found.form_v)
-    return isinstance(found, geo.NurbsCurve) and found.form == 2
 
 
 def is_component(names: Names, text: str) -> bool:
@@ -243,7 +165,7 @@ def component_of(names: Names, text: str) -> tuple[Node, str, str, list[str]]:
     node, path = found[0]
     kind, brackets = part_name(node, text.partition(".")[2])
     if kind in ("pt", "cp"):
-        kind = _POINTS.get(_shape_type(node), kind)
+        kind = POINTS.get(_shape_type(node), kind)
     return node, path, kind, brackets
 
 
@@ -254,21 +176,50 @@ def components(
     known = {} if known is None else known
     for text in words:
         node, path, kind, brackets = component_of(wiring.names, text)
-        counts = known.get((id(node), kind))
+        sized = kind
+        plug = False
+        if kind == "cv":
+            # A plug, or one number for a surface, counts the points a
+            # periodic shape repeats too
+            flat = len(brackets) == 1 and brackets[0].strip() != "*"
+            plug = part_name(node, text.partition(".")[2])[0] == "cp"
+            if plug or (flat and _shape_type(node) == "nurbsSurface"):
+                sized = "cp"
+        counts = known.get((id(node), sized))
         if counts is None:
-            counts = known[id(node), kind] = counts_of(wiring, node, kind)
+            counts = known[id(node), sized] = counts_of(wiring, node, sized)
         picked: Sequence[int]
-        flat = len(brackets) == 1 and len(counts) > 1 and brackets[0].strip() != "*"
-        if (flat or ".cp[" in text) and _closed(wiring, node):
-            # Maya counts the points a periodic shape repeats too
-            raise NotImplementedError(f"the component {text}")
-        if len(brackets) == 1 and counts:
+        if kind == "vtxFace":
+            asked = [range(count) for count in counts]
+            for place, bracket in enumerate(brackets):
+                asked[place] = bracket_numbers(bracket, counts[place], text)
+            sides = bracket_sides(brackets[0])
+            if sides and sides[0].isdigit() and int(sides[0]) >= counts[0]:
+                raise ValueError(f"No object matches name: {text}")
+            picked = []
+            for vertex, face in _corners(topology(wiring, node)):
+                if vertex in asked[0] and face in asked[1]:
+                    picked.append(vertex * counts[1] + face)
+        elif kind == "ep" and len(brackets) < len(counts):
+            raise ValueError(f"No object matches name: {text}")
+        elif len(brackets) == 1 and counts:
             # One number counts through every direction
-            picked = _numbers_in(brackets[0], _total(counts), text)
+            total = total_of(counts)
+            if not total and kind == "map" and any(counts_of(wiring, node, "f")):
+                # Maya names a UV of a mesh with faces and no UV
+                total = 1
+            picked = bracket_numbers(brackets[0], total, text)
+            if sized != kind and not plug:
+                own = counts_of(wiring, node, kind)
+                missed = [n for n in picked if places_of(n, counts)[1] >= own[1]]
+                if missed and len(picked) > 1:
+                    raise NotImplementedError(f"the component {text}")
+                if missed:
+                    raise ValueError(f"No object matches name: {text}")
         elif len(brackets) != len(counts):
             raise NotImplementedError(f"the component {text}")
         else:
-            chosen = [_numbers_in(b, n, text) for b, n in zip(brackets, counts)]
+            chosen = [bracket_numbers(b, n, text) for b, n in zip(brackets, counts)]
             if len(counts) == 2:
                 picked = [u * counts[1] + v for u in chosen[0] for v in chosen[1]]
             else:
@@ -278,21 +229,34 @@ def components(
         yield Components(node, path, kind, counts, picked)
 
 
-def vertices_named(wiring: Wiring, words: list[str]) -> list[int]:
-    """The vertices components of a mesh name, every vertex for a whole
-    mesh."""
-    found: list[int] = []
+def points_picked(wiring: Wiring, words: list[str]) -> list[Components]:
+    """The points words name, all of them for a shape."""
+    found = []
     known: Counts = {}
     for word in words:
-        base, dot, _ = word.partition(".")
-        if not dot:
-            shape, _ = _shape_named(wiring.names, base)
-            found += range(len(topology(wiring, shape).points) // 3)
+        if "." not in word:
+            shape, path = _shape_named(wiring.names, word)
+            kind = POINTS[_shape_type(shape)]
+            counts = counts_of(wiring, shape, kind)
+            picked = range(total_of(counts))
+            found.append(Components(shape, path, kind, counts, picked))
             continue
-        ((_, _, kind, _, picked),) = components(wiring, [word], known)
-        if kind != "vtx":
+        (asked,) = components(wiring, [word], known)
+        if asked.kind != POINTS[_shape_type(asked.node)]:
             raise NotImplementedError(f"the component {word}")
-        found += picked
+        found.append(asked)
+    return found
+
+
+def points_named(wiring: Wiring, words: list[str]) -> list[int]:
+    """The places in a geometry of the points words name, all of them for a
+    shape, but for those a closed one repeats."""
+    found: list[int] = []
+    for asked in points_picked(wiring, words):
+        if len(asked.counts) == 2:
+            found += point_numbers(stored(wiring, asked.node), asked)
+        else:
+            found += asked.picked
     return list(dict.fromkeys(found))
 
 
@@ -325,16 +289,18 @@ def point_numbers(found: Geometry, asked: Components) -> Sequence[int]:
     """The places in a geometry of the points components are, the vertices
     of the edges, faces and UVs of a mesh in their order."""
     kind, picked = asked.kind, asked.picked
+    if isinstance(found, geo.Mesh) and kind == "vtxFace":
+        return list(dict.fromkeys(number // asked.counts[1] for number in picked))
+    if isinstance(found, geo.Mesh) and kind in ("e", "f"):
+        return sorted(vertices_of(found, kind, picked))
     if isinstance(found, geo.Mesh) and kind != "vtx":
         vertices: set[int] = set()
-        if kind == "e":
-            for edge in picked:
-                vertices.update(_edge_vertices(found, edge))
-        elif kind == "f":
-            faces = faces_of(found)
-            for face in picked:
-                for loop in faces[face]:
-                    vertices.update(loop)
+        if kind == "map":
+            _, ids = _uv_set(found, None)
+            holders: dict[int, int] = {}
+            for uv, (vertex, _) in zip(ids, _corners(found)):
+                holders.setdefault(uv, vertex)
+            vertices.update(holders[uv] for uv in picked if uv in holders)
         else:
             raise NotImplementedError(f"the points of {asked.node.name}.{kind}")
         return sorted(vertices)
@@ -345,7 +311,7 @@ def point_numbers(found: Geometry, asked: Components) -> Sequence[int]:
         row = found.spans_v + found.degree_v
         numbers = []
         for number in picked:
-            u, v = _places(number, asked.counts)
+            u, v = places_of(number, asked.counts)
             numbers.append(u * row + v)
         return numbers
     return picked
@@ -356,11 +322,15 @@ def positions(wiring: Wiring, text: str, world: bool) -> list[float]:
     centimetres one after the other."""
     (asked,) = components(wiring, [text])
     geometry = stored(wiring, asked.node)
-    # Maya holds the points of meshes as 32 bit floats
-    found = points_of(asked.node, geometry, isinstance(geometry, geo.Mesh))
+    if asked.kind == "ep" and isinstance(geometry, geo.NurbsCurve):
+        found, numbers = edit_points(asked.node, geometry), asked.picked
+    else:
+        # Maya holds the points of meshes as 32 bit floats
+        found = points_of(asked.node, geometry, isinstance(geometry, geo.Mesh))
+        numbers = point_numbers(geometry, asked)
     matrix = parent_matrix(wiring, asked.path) if world else None
     flat: list[float] = []
-    for index in point_numbers(geometry, asked):
+    for index in numbers:
         position = found[index]
         if matrix is not None:
             position = _placed(position, matrix)
@@ -368,11 +338,103 @@ def positions(wiring: Wiring, text: str, world: bool) -> list[float]:
     return flat
 
 
+# The names `getAttr` reads points by, and what follows for one coordinate
+_POINT_PLUG = re.compile(
+    r"(cv|ep|vtx|f|e|pt|pnts|cp|controlPoints|vt|vrts)((?:\[[^\]]*\])+)"
+    r"(?:\.(?:pnt)?([xyz])(?:Value|v)?)?"
+)
+
+
+def point_values(wiring: Wiring, word: str) -> Any:
+    """What `getAttr` gives for points of a shape. The points of a curve, a
+    surface or a lattice with no history, else what the shape adds to the
+    points, and those of a mesh without that for `vrts`. None for another
+    plug."""
+    names = wiring.names
+    holder, _, rest = word.partition(".")
+    match = _POINT_PLUG.fullmatch(rest)
+    if match is None:
+        return None
+    kind, brackets, axis = match.groups()
+    own = kind in ("vt", "vrts")
+    kind = "vtx" if own else {"pnts": "pt", "controlPoints": "cp"}.get(kind, kind)
+    named = f"{holder}.{kind}{brackets}"
+    if not is_component(names, named):
+        return None
+    try:
+        (asked,) = components(wiring, [named])
+    except ValueError:
+        raise RuntimeError("No attribute was specified.") from None
+    node = asked.node
+    found = stored(wiring, node)
+    linear = node.scene.units.size("linear")
+    values: list[tuple[float, float, float]] = []
+    if own and isinstance(found, geo.Mesh):
+        if axis is not None:
+            return None
+        if re.fullmatch(r"\[\d+\]", brackets) and int(brackets[1:-1]) > asked.picked[0]:
+            raise RuntimeError("The value for the attribute could not be retrieved.")
+        # Maya gives these in centimetres in every unit
+        for index in asked.picked:
+            x, y, z = found.points[index * 3 : index * 3 + 3]
+            values.append(
+                (float32_or_infinity(x), float32_or_infinity(y), float32_or_infinity(z))
+            )
+    elif isinstance(found, geo.NurbsCurve) and kind == "ep":
+        places = edit_points(node, found)
+        for index in asked.picked:
+            x, y, z = places[index]
+            values.append((x / linear, y / linear, z / linear))
+    elif isinstance(found, geo.Mesh) or has_history(wiring, node):
+        moved = tweaks(node)
+        for index in point_numbers(found, asked):
+            x, y, z = moved.get(index, (0.0, 0.0, 0.0))
+            if isinstance(found, geo.Mesh):
+                x, y, z = (
+                    float32_or_infinity(number * linear) / linear
+                    for number in (x, y, z)
+                )
+            values.append((x, y, z))
+    else:
+        places = points_of(node, found)
+        for index in point_numbers(found, asked):
+            x, y, z = places[index]
+            values.append((x / linear, y / linear, z / linear))
+    if axis is None:
+        return values
+    if len(values) != 1:
+        raise NotImplementedError(f"getAttr of {word}")
+    return values[0]["xyz".index(axis)]
+
+
+def point_indices(wiring: Wiring, word: str, size: bool) -> list[int] | int | None:
+    """The indices of the points of a shape, those a periodic one repeats
+    too, or how many with `size`, when a word names the plug of all of them.
+    None for another plug and for the indices of points with history."""
+    name = word.partition(".")[2]
+    if name not in ("cp", "controlPoints", "vt", "vrts"):
+        return None
+    try:
+        nodes = [node for node, _ in plug_owners(wiring.names, word)[0]]
+    except (TypeError, ValueError):
+        return None
+    if len(nodes) != 1 or _shape_kind(nodes[0]) is None:
+        return None
+    kind = "vtx" if name[0] == "v" else "pt" if nodes[0].type == "lattice" else "cp"
+    count = total_of(counts_of(wiring, nodes[0], kind))
+    if size:
+        return count
+    if kind != "vtx" and has_history(wiring, nodes[0]):
+        return None
+    return list(range(count))
+
+
 def point_position(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[float]:
     """The first point a component names, in the world, or in the shape's
-    own space with `local`. A pivot named counts as a point."""
+    own space with `local`. A pivot named counts as a point, and so does a
+    parameter of a curve or two of a surface."""
     check_flags("pointPosition", flags, ("world", "local"))
     text = single("pointPosition", args)
     linear = wiring.names.scene.units.size("linear")
@@ -380,10 +442,32 @@ def point_position(
     if pivot is not None:
         found = pivot_place(wiring, *pivot, not flags.get("local"))
         return [number / linear for number in found]
-    if component_of(wiring.names, text)[2] in ("e", "f"):
+    node, path, kind, brackets = component_of(wiring.names, text)
+    surface = _shape_type(node) == "nurbsSurface"
+    if kind in ("e", "f", "vtxFace") or (surface and kind in ("u", "v")):
         raise RuntimeError("Current selection doesn't match required selection type.")
-    found = positions(wiring, text, not flags.get("local"))
-    return [number / linear for number in found[:3]]
+    if kind not in ("u", "uv") and not (surface and kind == "ep"):
+        found = positions(wiring, text, not flags.get("local"))
+        return [number / linear for number in found[:3]]
+    geometry = stored(wiring, node)
+    if isinstance(geometry, geo.NurbsSurface) and kind == "ep":
+        (asked,) = components(wiring, [text])
+        u, v = places_of(asked.picked[0], asked.counts)
+        values = [
+            span_ends(geometry.knots_u, geometry.degree_u, geometry.spans_u)[u],
+            span_ends(geometry.knots_v, geometry.degree_v, geometry.spans_v)[v],
+        ]
+    else:
+        values = []
+        for bracket in brackets:
+            try:
+                values.append(float(bracket))
+            except ValueError:
+                raise NotImplementedError(f"pointPosition of {text}") from None
+    place = point_at(node, geometry, values)
+    if not flags.get("local"):
+        place = _placed(place, parent_matrix(wiring, path))
+    return [number / linear for number in place]
 
 
 def as_named(kind: str, text: str) -> str | None:
@@ -496,6 +580,7 @@ _MASKS = {
     34: ("f", ("mesh",)),
     35: ("map", ("mesh",)),
     46: ("pt", ("lattice",)),
+    70: ("vtxFace", ("mesh",)),
 }
 
 

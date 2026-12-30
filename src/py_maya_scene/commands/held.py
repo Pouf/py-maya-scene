@@ -30,6 +30,8 @@ class HeldValues:
 
     def __init__(self) -> None:
         self._values: dict[Key, Held] = {}
+        # How many times the values changed
+        self.changes = 0
         self._below: dict[Place, set[Key]] = {}
         # The last values read of plugs a curve over time drives
         self._read: dict[Key, tuple[Node, float]] = {}
@@ -65,6 +67,7 @@ class HeldValues:
         self._drop(key)
         above = _above(wiring, attribute.node, attribute._path[-1][0])
         self._values[key] = Held(attribute.node, value, above)
+        self.changes += 1
         for place in above:
             self._below.setdefault(place, set()).add(key)
 
@@ -109,6 +112,7 @@ class HeldValues:
 
     def clear(self) -> None:
         self._values.clear()
+        self.changes += 1
         self._below.clear()
         self._read.clear()
 
@@ -118,6 +122,7 @@ class HeldValues:
     def _drop(self, key: Key) -> None:
         held = self._values.pop(key, None)
         if held is not None:
+            self.changes += 1
             for place in held.above:
                 self._below[place].discard(key)
 
@@ -179,3 +184,37 @@ def _givers(
         # A curve over time with nothing into it reads the scene's time
         givers += [(time, "o") for time, _ in wiring.names.find("time1")]
     return givers
+
+
+class SelectedKeys:
+    """The keys `selectKey` selects, by their places in each curve, the curves
+    in the order they were selected."""
+
+    def __init__(self) -> None:
+        self._curves: dict[int, tuple[Node, list[int]]] = {}
+
+    def curves(self) -> list[Node]:
+        """The curves with selected keys, without those the scene lost."""
+        for key, (node, _) in list(self._curves.items()):
+            if id(node) not in node.scene._order:
+                del self._curves[key]
+        return [node for node, _ in self._curves.values()]
+
+    def of(self, node: Node) -> list[int]:
+        return self._curves.get(id(node), (node, []))[1]
+
+    def set(self, node: Node, places: list[int]) -> None:
+        """Select only these keys of a curve, none takes the curve out."""
+        if places:
+            self._curves[id(node)] = (node, places)
+        else:
+            self._curves.pop(id(node), None)
+
+    def clear(self) -> None:
+        self._curves.clear()
+
+    def follow(self, node: Node, before: list[int]) -> None:
+        """Keep the same keys selected once a curve is edited, `before` the
+        place each of its keys had, -1 for a new one."""
+        places = {place: index for index, place in enumerate(before)}
+        self.set(node, [places[old] for old in self.of(node) if old in places])

@@ -26,7 +26,10 @@ from .edits import (
     set_attr,
 )
 from .flags import check_flags, strings
-from .node_edits import create_named, delete, discard
+from .node_edits import (
+    create_named,
+)
+from .node_removal import delete, discard
 from .nodes import is_a
 from .rig import _constraint_under, _sources
 from .transforms import (
@@ -42,6 +45,7 @@ from .transforms import (
     rotation,
     scaling,
     translation,
+    world_matrix,
 )
 
 if TYPE_CHECKING:
@@ -259,6 +263,7 @@ def _build(
     scene = names.scene
     driven_name = names.name(driven)
     placed = Placement(wiring(), driven)
+    placed.check_joint()
     if any(placed.values["rotateAxis"]):
         raise NotImplementedError(f"{command} of {driven.name}, with a rotate axis")
     # Everything that can refuse comes before the constraint is made
@@ -398,6 +403,10 @@ def _more_targets(
     the command is given that node or the constraint itself. The flags then
     change it, and `maintainOffset` keeps the node where it is now."""
     _check_more(names, wiring(), command, node, flags)
+    if command != "scaleConstraint":
+        for target in targets:
+            # Refused before a target is added
+            world_matrix(wiring(), target, target.paths[0])
     kept = None
     if flags.get("maintainOffset"):
         kept = Placement(wiring(), _driven_node(wiring(), node))

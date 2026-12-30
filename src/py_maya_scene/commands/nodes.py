@@ -9,7 +9,7 @@ from ..attribute_paths import parse_path, root_name
 from ..dag_paths import below, last_name, parent_path
 from ..data.node_types import DEFAULT_NODES
 from ..models.referencing import SHARED
-from ..resolvers.attribute_names import long_attribute_name, short_attribute_name
+from ..resolvers.attribute_names import long_attribute_name
 from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year, type_chain
 from ..resolvers.type_details import attribute_details, plugin_attributes
@@ -66,7 +66,7 @@ _PARTS = {
     "mesh": ("vtx", "e", "f", "map", "vtxFace", "pt", "cp"),
     "nurbsCurve": ("cv", "ep", "u", "knot", "cp"),
     "nurbsSurface": ("cv", "ep", "u", "v", "uv", "sf", "cp"),
-    "lattice": ("pt",),
+    "lattice": ("pt", "cp"),
 }
 _PART = re.compile(r"(\w+)((?:\[[^\]]*\])+)")
 _INDEX = r"\s*(?:-?\d+(?:\.\d+)?|\*)?\s*"
@@ -344,7 +344,7 @@ def absent_attributes(node: Node) -> set[str]:
 def has_attribute(node: Node, attribute: str) -> bool:
     """Whether the node has the attribute, named by short or long names."""
     specs = node._specs()
-    short = short_attribute_name(node.type, attribute, node._added_names)
+    short = node._short_name(attribute)
     try:
         path = parse_path(short)
     except ValueError:
@@ -386,7 +386,7 @@ def indexed(node: Node, attribute: str) -> bool:
     index. Maya finds no plug through a multi with none, but one that
     takes the index of the instance."""
     specs = node._specs()
-    short = short_attribute_name(node.type, attribute, node._added_names)
+    short = node._short_name(attribute)
     for name, index in parse_path(short)[:-1]:
         if specs[name].multi and index is None and not per_instance(node, name):
             return False
@@ -470,13 +470,13 @@ def owner(names: Names, node_name: str, attribute: str) -> Named:
 def long_name(node: Node, attribute: str) -> str:
     """`attribute` of the node by long names."""
     added = {short: long for long, short in node._added_names.items()}
-    return long_attribute_name(node.type, attribute, added)
+    return long_attribute_name(node.type, attribute, added, node.scene.version)
 
 
 def plug_name(node: Node, attribute: str) -> str:
     """A plug as `ls` and the selection give it, by long names, a multi with
     an element per instance without its index."""
-    short = short_attribute_name(node.type, attribute, node._added_names)
+    short = node._short_name(attribute)
     found = []
     steps = zip(long_name(node, attribute).split("."), parse_path(short))
     for step, (name, index) in steps:
@@ -513,14 +513,14 @@ def part_name(node: Node, rest: str) -> tuple[str, list[str]]:
     match = _PART.fullmatch(rest)
     if match is None:
         return "", []
-    kind = short_attribute_name(node.type, match.group(1))
+    kind = node._short_name(match.group(1))
     return kind, re.findall(r"\[([^\]]*)\]", match.group(2))
 
 
 def _is_part(node: Node, rest: str) -> bool:
     """Whether what follows a node's name is a component of the node."""
     if node.is_transform:
-        return short_attribute_name(node.type, rest) in _HANDLES
+        return node._short_name(rest) in _HANDLES
     kind, brackets = part_name(node, rest)
     if kind not in _PARTS.get(node.type, ()):
         return False
@@ -546,7 +546,7 @@ def _unread(names: Names, name: str, rest: str) -> bool:
         return False
     root = root_name(rest)
     for node, _ in names.find(name):
-        spec = node._specs().get(short_attribute_name(node.type, root))
+        spec = node._specs().get(node._short_name(root))
         if spec is not None and spec.multi:
             return True
     return False
@@ -645,7 +645,7 @@ def is_member(plug: Plug) -> bool:
     member, an object group of the node."""
     first = root_name(plug.attribute)
     node = plug.node
-    return short_attribute_name(node.type, first, node._added_names) == "iog"
+    return node._short_name(first) == "iog"
 
 
 def is_startup(node: Node) -> bool:

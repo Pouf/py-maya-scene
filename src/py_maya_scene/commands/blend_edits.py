@@ -27,7 +27,10 @@ from .edits import (
     redrive,
     set_attr,
 )
-from .node_edits import create_node, discard
+from .node_edits import (
+    create_node,
+)
+from .node_removal import discard
 from .nodes import has_attribute, is_a, long_name
 
 if TYPE_CHECKING:

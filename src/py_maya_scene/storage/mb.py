@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from typing import Any, Collection, Dict, List, Sequence, Tuple, Union, cast
 
-from ..attribute_paths import root_name
+from ..attribute_paths import index_text, root_name, split_range
 from ..binary import AnyChunk, Chunk, GroupChunk, read_mb, walk, write_mb
 from ..binary import geometry as geo
 from ..binary.scene_chunks import (
@@ -226,11 +226,11 @@ class MbAttribute(AttributeRecord):
 
 
 # What a shape stores of its own geometry, by chunk tag
-def _mesh_data(name: str, tag: bytes) -> bool:
-    """Whether a record of a mesh holds its geometry rather than names."""
-    if tag == b"MESH":
-        return name in ("o", "ci")
-    return root_name(name) == "pt" or ".uvsp" in name or ".clsp" in name
+def _geometry_data(name: str, tag: bytes) -> bool:
+    """Whether a record of a shape holds its geometry rather than names."""
+    if tag in _GEOMETRY:
+        return name in ("o", "ci", "cc")
+    return root_name(name) in ("pt", "cp") or ".uvsp" in name or ".clsp" in name
 
 
 _GEOMETRY = {
@@ -415,12 +415,12 @@ class MbNode(NodeRecord):
             Chunk(b"ATAL", join_attribute("aal", byte, encode_string_array(pairs)))
         )
 
-    def drop_mesh(self) -> None:
+    def drop_geometry(self) -> None:
         kept = []
         for chunk in self._group.chunks:
             if isinstance(chunk, Chunk) and chunk.tag not in (b"CREA", b"ATTR"):
                 name = split_attribute(chunk.data)[0]
-                if _mesh_data(name, chunk.tag):
+                if _geometry_data(name, chunk.tag):
                     continue
             kept.append(chunk)
         self._group.chunks = kept
@@ -465,8 +465,30 @@ class MbNode(NodeRecord):
                     record = join_attribute(name, flags, geo.encode_mesh(mesh))
                     chunks[position] = Chunk(b"MESH", record, chunk.reserved)
                     self._sets_before_geometry(position)
+                    for index, uv_set in zip(uv_indices, mesh.uv_sets):
+                        self._write_uvs(f"uvst[{index}].uvsp", uv_set[1])
                     return
         raise NotImplementedError("a mesh with no stored geometry")
+
+    def _write_uvs(self, base: str, numbers: list[float]) -> None:
+        """Write the UVs of a set the node stores besides its mesh, in one
+        record as Maya does."""
+        chunks = self._group.chunks
+        held = []
+        for chunk in chunks:
+            if isinstance(chunk, Chunk) and chunk.tag == b"FLT2":
+                name, flags, data = split_attribute(chunk.data)
+                if split_range(name)[0] == base:
+                    held.append((chunk, flags, data))
+        written = encode_numbers(b"FLT2", numbers, ("float",))
+        if not held or b"".join(data for _, _, data in held) == written:
+            return
+        first, flags, _ = held[0]
+        name = f"{base}{index_text(0, len(numbers) // 2 - 1)}"
+        record = join_attribute(name, flags, written)
+        chunks[chunks.index(first)] = Chunk(b"FLT2", record, first.reserved)
+        for chunk, _, _ in held[1:]:
+            chunks.remove(chunk)
 
     def _sets_before_geometry(self, mesh: int) -> None:
         """Move the colour set records after the mesh's own record to before
@@ -486,8 +508,17 @@ class MbNode(NodeRecord):
         self, mesh: geo.Mesh, uv_indices: list[int], colour_indices: list[int]
     ) -> None:
         byte = flag_byte(False, False, False)
-        record = join_attribute("o", byte, geo.encode_mesh(mesh))
+        # Maya loses the tweaks a file holds before a mesh named `o`
+        name = "ci" if self._has_tweaks() else "o"
+        record = join_attribute(name, byte, geo.encode_mesh(mesh))
         self._group.chunks.append(Chunk(b"MESH", record))
+
+    def _has_tweaks(self) -> bool:
+        for chunk in self._group.chunks[1:]:
+            if isinstance(chunk, Chunk) and chunk.tag not in _NOT_VALUES:
+                if root_name(split_attribute(chunk.data)[0]) == "pt":
+                    return True
+        return False
 
     def copy_record(self, record: AttributeRecord, name: str) -> None:
         assert isinstance(record, MbAttribute)  # a record of this storage
@@ -558,7 +589,8 @@ class MbNode(NodeRecord):
         elif isinstance(value, str):
             tag, raw = b"STR ", encode_string(value)
         else:
-            if kind in NUMBER_KINDS:
+            # A plug that takes any data holds the number it was given
+            if kind in NUMBER_KINDS or (kind == "other" and len(value) == 1):
                 found: bytes | None = b"DBLE"
             elif kind == "compound":
                 found = b"CMPD"
@@ -852,7 +884,7 @@ class MbScene(SceneStorage):
 
     def _after_nodes(self) -> tuple[int, int]:
         """Where the next node goes, in the root and in the records: after
-        the last node the file creates."""
+        the last node the file creates and the parents added after it."""
         chunks = self._root.chunks
         for position in range(len(chunks) - 1, -1, -1):
             chunk = chunks[position]
@@ -863,6 +895,8 @@ class MbScene(SceneStorage):
                 break
         else:
             raise NotImplementedError("a first node")
+        while position + 1 < len(chunks) and _is_instance_group(chunks[position + 1]):
+            position += 1
         for record in range(len(self._nodes) - 1, -1, -1):
             if not self._nodes[record].is_default:
                 break

@@ -3,10 +3,10 @@ their set memberships, and `instance`, measured in Maya 2022 and 2025."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..dag_paths import parent_path
-from ..models.rename import shape_names
+from ..models.rename import shape_names, taken_elsewhere
 from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year
 from ..storage.base import RecordFlags
@@ -15,15 +15,16 @@ from .component_sets import copy_groups
 from .connections import instanced
 from .edits import _new_name, _used, connect_attr, given_by, next_name
 from .flags import check_flags, strings
-from .geometry import history, keep_made
+from .geometry import history, keep_made, keep_tags, own_tags
 from .names import in_namespace
 from .node_edits import _free_name, dag_place, last_in_dag
-from .nodes import is_member, makes_member
+from .nodes import _intermediate, is_member, makes_member
 
 if TYPE_CHECKING:
     from ..models.node import Node
     from ..models.scene import Scene
     from .connections import Wiring
+    from .geometry import History
     from .primitives import Created
 
 _FLAGS = ("name", "returnRootsOnly", "renameChildren", "parentOnly", "inputConnections")
@@ -74,6 +75,49 @@ def _driven(wiring: Wiring, node: Node, waiting: bool = False) -> list[tuple[str
     return found
 
 
+class _Fed(NamedTuple):
+    """What a copy made with the connections of its node gets in place of
+    their values."""
+
+    shaped: bool
+    # The connections into the node, each a source and a destination
+    sources: list[tuple[Any, Any]]
+    tags: list[tuple[str, list[str]]]
+
+
+def _feeding(wiring: Wiring, node: Node, given: History | None) -> _Fed:
+    sources = []
+    for source, destination in _inputs(wiring, node):
+        # The copy joins the layer, and follows the joint above it, by itself
+        joint = node.type == "joint" and instanced(destination) == "is"
+        if source.node.type != "displayLayer" and not joint:
+            sources.append((source, destination))
+    tags: list[tuple[str, list[str]]] = []
+    if given is not None:
+        tags = given.created.tags
+        if given.rest is not None:
+            tags = own_tags(given.rest)
+        year = maya_year(node.scene.version)
+        if tags and 2023 <= year < 2025:
+            raise NotImplementedError(f"duplicate of {node.name} in Maya {year}")
+        if year < 2023:
+            tags = []
+    return _Fed(given is not None, sources, tags)
+
+
+def _feed(scene: Scene, wiring: Wiring, copy: Node, fed: _Fed) -> None:
+    """Connect a copy to what drives the node it copies."""
+    if fed.shaped:
+        if copy._record.geometry() is not None:
+            scene._drop_geometry(copy)
+        if "gtag" in copy._specs() and not copy.attr("gtag")._element_indices():
+            keep_tags(copy, fed.tags)
+    name = wiring.names.name(copy)
+    for source, destination in fed.sources:
+        plug = f"{wiring.names.name(source.node)}.{source.attribute}"
+        connect_attr(scene, wiring, (plug, f"{name}.{destination.attribute}"), {})
+
+
 def _join_layer(scene: Scene, wiring: Wiring, original: Node, name: str) -> None:
     """Put the copy of a node in the display layer of the node."""
     for source, destination in _inputs(wiring, original):
@@ -100,15 +144,23 @@ def _join_joint(scene: Scene, wiring: Wiring, original: Node, copy: Node) -> Non
         connect_attr(scene, wiring, plugs, {})
 
 
-def _copied(shape: Node, made: Created) -> Created:
-    """What the copy of a shape with history gets of it. Maya 2022 leaves
-    the component tags out and Maya 2025 keeps them."""
+def _copied(shape: Node, given: History) -> tuple[Created, Node | None, bool]:
+    """What the copy of a shape with history gets of it, the arguments of
+    `keep_made`. Maya 2022 leaves the component tags out and Maya 2025 keeps
+    them."""
     year = maya_year(shape.scene.version)
-    if made.tags and year < 2023:
-        return made._replace(tags=[])
-    if made.tags and year < 2025:
+    made = given.created
+    original = given.rest
+    tagged = bool(made.tags)
+    if original is not None:
+        tagged = "gtag" in original._specs() and bool(
+            original.attr("gtag")._element_indices()
+        )
+    if tagged and 2023 <= year < 2025:
         raise NotImplementedError(f"duplicate of {shape.name} in Maya {year}")
-    return made
+    if year < 2023 or _intermediate(shape):
+        made = made._replace(tags=[])
+    return made, original, year >= 2025
 
 
 def _membership(source: Any, destination: Any) -> bool:
@@ -157,20 +209,34 @@ def duplicate(
     if len(single) < len(roots):
         if flags.get("parentOnly") or "#" in str(flags.get("name") or ""):
             raise NotImplementedError("duplicate of a node named twice, with this flag")
+    fed = bool(flags.get("inputConnections"))
     baked = {}
     driven = {}
     forms = {}
+    # What feeds the copies in place of the values and the points they keep
+    feeding: dict[int, _Fed] = {}
     for root in single:
         # Nothing is copied when a node of what was asked cannot be
         for original in [root] if flags.get("parentOnly") else _below(root):
+            for _, _, taker in wiring.entries(original):
+                if original.type == "lattice" and taker.node.type == "ffd":
+                    # Maya copies the deformer too, for no shape
+                    raise NotImplementedError(f"duplicate of {original.name}, in use")
             forms[id(original)] = scene._own_form(original)
-            driven[id(original)] = _driven(wiring, original)
             given = history(wiring, original)
+            if fed:
+                feeding[id(original)] = _feeding(wiring, original, given)
+                continue
+            driven[id(original)] = _driven(wiring, original)
             if given is not None:
                 # The copy keeps what the history makes, with no history
-                baked[id(original)] = _copied(original, given.created)
-            if flags.get("inputConnections") and _inputs(wiring, original):
-                raise NotImplementedError(f"duplicate of the inputs of {original.name}")
+                baked[id(original)] = _copied(original, given)
+    for _, sources, _ in feeding.values():
+        for source, _ in sources:
+            if id(source.node) in forms:
+                raise NotImplementedError(
+                    f"duplicate of {source.node.name} and of what it drives"
+                )
     # A node under another one named is copied with it
     tops = []
     for root in single:
@@ -195,9 +261,11 @@ def duplicate(
     for original, copy in made:
         scene._copy_records(copy, forms[id(original)])
         if id(original) in baked:
-            keep_made(copy, baked[id(original)])
-        for plug, value in driven[id(original)]:
+            keep_made(copy, *baked[id(original)])
+        for plug, value in driven.get(id(original), ()):
             copy.attr(plug)._write(value)
+        if id(original) in feeding:
+            _feed(scene, wiring, copy, feeding[id(original)])
         _join_sets(scene, wiring, original, names.name(copy))
         copy_groups(wiring, original, copy)
         _join_layer(scene, wiring, original, names.name(copy))
@@ -238,6 +306,8 @@ def _children(
             name = _copy_name(scene, names, child.name)
         else:
             name = in_namespace(names, child.name.rpartition(":")[2])
+            if taken_elsewhere(scene._names(), name):
+                name = scene._names().numbered(name)
         made_child = scene._create_node(child.type, name, copy)
         made.append((child, made_child))
         _children(scene, names, child, made_child, made, rename, False)
@@ -392,13 +462,15 @@ def add_parent(
                 "another of its paths"
             )
     made = []
-    order = scene._order
+    order = {}
+    for place, record in enumerate(scene._own_storage().nodes()):
+        order[id(record)] = place
     for node in children:
         # The file adds the parent once it made both nodes and what is under
         # them, so that the node comes last under its new parent
         both = [*scene._own_subtree(target), *scene._own_subtree(node)]
         own = [below for below in both if not below.is_referenced]
-        last = max(own, key=lambda below: order[id(below)])
+        last = max(own, key=lambda below: order[id(below._record)])
         scene._add_instance(node, target, last)
         path = f"{target.path}|{node.name}"
         for below in scene._subtree(node):

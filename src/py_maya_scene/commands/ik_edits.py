@@ -7,7 +7,7 @@ import math
 from typing import TYPE_CHECKING, Any, Callable
 
 from .edits import connect_attr, named, next_name, set_attr
-from .flags import check_flags
+from .flags import check_flags, strings
 from .node_edits import create_named
 from .transforms import point, world_matrix
 
@@ -91,6 +91,21 @@ def ik_handle(
         solver_name = names.name(found[0][0])
     connect_attr(scene, wiring(), (f"{solver_name}.message", f"{name}.ikSolver"), {})
     return handle, [name, effector_name]
+
+
+def edit_handle(
+    names: Names, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    """Turn IK handles off with `disableHandles` or on again."""
+    check_flags("ikHandle", flags, ("edit", "disableHandles", "enableHandles"))
+    off, on = bool(flags.get("disableHandles")), bool(flags.get("enableHandles"))
+    if off == on:
+        raise NotImplementedError(f"ikHandle edit with {sorted(flags)}")
+    for word in strings(args):
+        node, _ = names.one(word)
+        if node.type != "ikHandle":
+            raise NotImplementedError(f"ikHandle edit of {word}, a {node.type}")
+        set_attr(wiring, (f"{names.name(node)}.ikBlend", float(on)), {})
 
 
 def _pole(wiring: Wiring, chain: list[Node]) -> list[float]:

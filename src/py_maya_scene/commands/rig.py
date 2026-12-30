@@ -7,14 +7,15 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import TYPE_CHECKING, Any, Callable
 
 from .attributes import get_attr, internal
-from .components import vertices_named
+from .components import points_named
 from .connections import instanced
-from .constraints import _cross
 from .edits import connect_attr, legal_name, named, next_name, set_attr
 from .flags import check_flags, one_string, single, strings
+from .geometry import deformed_shapes
 from .history import list_history
 from .names import in_namespace
 from .node_edits import create_named
@@ -22,6 +23,7 @@ from .nodes import first_shape, is_a, long_name
 from .transforms import (
     IDENTITY,
     Placement,
+    cross,
     decompose,
     euler,
     inverse,
@@ -84,14 +86,25 @@ def _skin_cluster(wiring: Wiring, word: str) -> Node:
     return found[0]
 
 
+def percent_skin(wiring: Wiring, word: str, vertices: list[str]) -> Node | None:
+    """The skin cluster `skinPercent` names, None when it deforms none of the
+    shapes the vertices are of."""
+    found = wiring.names.find(word)
+    if not found or found[0][0].type != "skinCluster":
+        raise RuntimeError("No match for skin cluster.")
+    node = found[0][0]
+    for vertex in vertices:
+        shape = first_shape(wiring.names.one(vertex.partition(".")[0])[0])
+        above = list_history(wiring, (wiring.names.name(shape),), {}) or []
+        if wiring.names.name(node) not in above:
+            return None
+    return node
+
+
 def _shapes_of(wiring: Wiring, node: Node) -> list[str] | None:
     """The shapes a deformer gives their geometry, by name."""
-    names = wiring.names
-    shapes = []
-    for _, source, destination in wiring.entries(node):
-        if source.node is node and instanced(source).startswith("og["):
-            shapes.append(names.name(destination.node))
-    return shapes or None
+    shapes = deformed_shapes(wiring, node)
+    return [wiring.names.name(shape) for _, shape in shapes] or None
 
 
 def skin_cluster(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
@@ -157,10 +170,14 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     words = strings(args)
     if len(words) != 2:
         raise NotImplementedError("skinPercent of several components")
-    node = _skin_cluster(wiring, words[0])
+    node = percent_skin(wiring, words[0], words[1:])
+    if node is None:
+        return None
     names = wiring.names
-    vertices = vertices_named(wiring, words[1:])
+    vertices = points_named(wiring, words[1:])
     if len(vertices) != 1:
+        if flags.get("value"):
+            raise RuntimeError("Query point weights only for a single point.")
         raise NotImplementedError(f"skinPercent of {words[1]}")
     vertex = vertices[0]
     influences = _sources(wiring, node, "ma")
@@ -349,8 +366,8 @@ def _turned(wiring: Wiring, node: Node) -> bool:
     return any(abs(v) > 1e-12 for v in Placement(wiring, node).values["rotate"])
 
 
-def _orient(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
-    """Turn joints so x aims at their child joint and y leans to a world
+def _oriented(wiring: Wiring, node: Node, flags: dict[str, Any]) -> Callable[[], None]:
+    """What turns joints so x aims at their child joint and y leans to a world
     axis, or an end joint to the world's axes, by their joint orient, their
     children kept in place. Maya skips a joint that is turned and does
     nothing when a child joint is."""
@@ -359,6 +376,8 @@ def _orient(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
     up = _UP[str(flags["secondaryAxisOrient"])]
     names = wiring.names
     joints = [node]
+    # How each joint turned by the command goes, its axes in the world
+    turns: dict[int, list[float]] = {}
     if flags.get("children"):
         position = 0
         while position < len(joints):
@@ -377,7 +396,7 @@ def _orient(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
             if _turned(wiring, child):
                 text = f"Transform {names.name(child)} has non-zero rotations."
                 log.warning(f"Cannot perform joint orientation. {text}")
-                return
+                return lambda: None
         placed = Placement(wiring, joint)
         if any(abs(v) > 1e-12 for v in placed.values["rotateAxis"]):
             raise NotImplementedError(
@@ -385,59 +404,74 @@ def _orient(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
             )
         if any(abs(v - 1) > 1e-12 for v in placed.values["scale"]):
             raise NotImplementedError(f"joint -orientJoint of {joint.name}, scaled")
-    for joint in joints:
-        if _turned(wiring, joint):
-            log.warning(f"Skipping {names.name(joint)}: It has non-zero rotations.")
-            continue
-        path = joint.paths[0]
-        above = parent_matrix(wiring, path)
-        scale, _, above_turn = decompose(above)
-        if any(abs(v - 1) > 1e-9 for v in scale):
-            raise NotImplementedError(
-                f"joint -orientJoint of {joint.name}, under a scale"
-            )
-        here = world_matrix(wiring, joint, path)
-        kids = [
-            (child, world_matrix(wiring, child, child.paths[0]))
-            for child in joint.children
-        ]
-        turn = list(IDENTITY)
-        if kids:
-            if len(kids) > 1:
-                raise NotImplementedError(
-                    f"joint -orientJoint of {joint.name}, several children"
-                )
-            aim = [b - a for a, b in zip(here[12:15], kids[0][1][12:15])]
-            length = math.sqrt(sum(v * v for v in aim))
-            if length < 1e-12:
-                raise NotImplementedError(
-                    f"joint -orientJoint of {joint.name}, on its child"
-                )
-            x = [v / length for v in aim]
-            along = sum(a * b for a, b in zip(up, x))
-            y = [a - along * b for a, b in zip(up, x)]
-            size = math.sqrt(sum(v * v for v in y))
-            if size < 1e-9:
-                raise NotImplementedError(
-                    f"joint -orientJoint of {joint.name}, aimed up"
-                )
-            y = [v / size for v in y]
-            turn[0:3], turn[4:7], turn[8:11] = x, y, _cross(x, y)
-        write(
-            wiring,
-            joint,
-            {"jointOrient": euler(multiply(turn, inverse(above_turn)), 0)},
-        )
-        # The children keep their place and their turn in the world
-        placed_turn = list(turn)
-        placed_turn[12:15] = here[12:15]
-        back = inverse(placed_turn)
-        for child, world in kids:
-            moved = point(world[12:15], back)
-            kept = list(world)
-            kept[12:15] = [0.0, 0.0, 0.0]
-            orient = euler(multiply(kept, inverse(turn)), 0)
-            write(wiring, child, {"translate": moved, "jointOrient": orient})
+        if not _turned(wiring, joint):
+            turns[id(joint)] = _aimed(wiring, joint, up)
+
+    def change() -> None:
+        for joint in joints:
+            if id(joint) in turns:
+                _turn_joint(wiring, joint, turns[id(joint)])
+            else:
+                text = f"{names.name(joint)}: It has non-zero rotations."
+                log.warning(f"Skipping {text}")
+
+    return change
+
+
+def _aimed(wiring: Wiring, joint: Node, up: tuple[float, ...]) -> list[float]:
+    """The axes a joint gets, x at its child and y to `up`, or those of the
+    world for an end joint."""
+    scale, _, _ = decompose(parent_matrix(wiring, joint.paths[0]))
+    name = f"joint -orientJoint of {joint.name}"
+    if any(abs(v - 1) > 1e-9 for v in scale):
+        raise NotImplementedError(f"{name}, under a scale")
+    turn = list(IDENTITY)
+    if not joint.children:
+        return turn
+    if len(joint.children) > 1:
+        raise NotImplementedError(f"{name}, several children")
+    child = joint.children[0]
+    here = world_matrix(wiring, joint, joint.paths[0])[12:15]
+    there = world_matrix(wiring, child, child.paths[0])[12:15]
+    aim = [b - a for a, b in zip(here, there)]
+    length = math.sqrt(sum(v * v for v in aim))
+    if length < 1e-12:
+        raise NotImplementedError(f"{name}, on its child")
+    x = [v / length for v in aim]
+    along = sum(a * b for a, b in zip(up, x))
+    y = [a - along * b for a, b in zip(up, x)]
+    size = math.sqrt(sum(v * v for v in y))
+    if size < 1e-9:
+        raise NotImplementedError(f"{name}, aimed up")
+    y = [v / size for v in y]
+    turn[0:3], turn[4:7], turn[8:11] = x, y, cross(x, y)
+    return turn
+
+
+def _turn_joint(wiring: Wiring, joint: Node, turn: list[float]) -> None:
+    """Give a joint axes in the world by its joint orient, its child kept
+    where it is."""
+    path = joint.paths[0]
+    _, _, above_turn = decompose(parent_matrix(wiring, path))
+    here = world_matrix(wiring, joint, path)
+    kids = [
+        (child, world_matrix(wiring, child, child.paths[0])) for child in joint.children
+    ]
+    write(
+        wiring,
+        joint,
+        {"jointOrient": euler(multiply(turn, inverse(above_turn)), 0)},
+    )
+    # The children keep their place and their turn in the world
+    placed_turn = list(turn)
+    placed_turn[12:15] = here[12:15]
+    back = inverse(placed_turn)
+    for child, world in kids:
+        moved = point(world[12:15], back)
+        kept = list(world)
+        kept[12:15] = [0.0, 0.0, 0.0]
+        orient = euler(multiply(kept, inverse(turn)), 0)
+        write(wiring, child, {"translate": moved, "jointOrient": orient})
 
 
 def edit_joint(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
@@ -455,13 +489,17 @@ def edit_joint(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> 
     check_flags("joint", flags, handled)
     word = single("joint", args)
     node, _ = wiring.names.one(word)
+    # Refused before a value is set
+    turn = None
+    if flags.get("orientJoint") is not None:
+        turn = _oriented(wiring, node, flags)
     if flags.get("radius") is not None:
         set_attr(
             wiring, (f"{wiring.names.name(node)}.radius", float(flags["radius"])), {}
         )
     _joint_settings(wiring, node, flags)
-    if flags.get("orientJoint") is not None:
-        _orient(wiring, node, flags)
+    if turn is not None:
+        turn()
 
 
 def joint(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
@@ -556,17 +594,22 @@ def make_camera(
         if flag not in ("name", "lockTransform", "filmFit", *_CAMERA_VALUES):
             raise NotImplementedError(f"camera with {flag}")
     base = str(flags.get("name") or "camera")
-    if legal_name(base) != base:
-        # Maya then numbers the shape another way
-        raise NotImplementedError(f"camera named {base}, a name Maya changes")
+    stem = legal_name(base[:-1] if base.endswith("#") else base)
     scene = names.scene
     # The transform takes the name without its digits and the next
     # number, the shape the whole name, `Shape` and that number
-    transform = next_name(scene, in_namespace(names, base.rstrip("0123456789")))
+    transform = next_name(scene, in_namespace(names, stem.rstrip("0123456789")))
     number = transform[len(transform.rstrip("0123456789")) :]
-    shape = f"{in_namespace(names, base)}Shape{number}"
+    text = f"{base}Shape{number}"
+    shape = in_namespace(names, legal_name(text))
+    followed = f"{stem.rstrip('0123456789')}Shape{number}"
+    if legal_name(text) != text and legal_name(text) == followed:
+        # The shape has that name from its transform when Maya names it
+        after = int(next_name(scene, shape)[len(shape) - len(number) :])
+        shape = f"{shape[: -len(number)]}{max(after, int(number) + 1)}"
     holder = create_named(names, wiring, "transform", transform)
     made = create_named(names, wiring, "camera", shape, names.name(holder))
+    _check_film_fit(flags)
     values = {k: v for k, v in flags.items() if k != "name"}
     _edit_camera(wiring(), made, values)
     return [names.name(holder), names.name(made)]
@@ -582,6 +625,11 @@ def _locks(wiring: Wiring, node: Node) -> list[str]:
             plugs += [f"{parent}.{attribute}{axis}" for axis in "XYZ"]
     name = wiring.names.name(node)
     return plugs + [f"{name}.centerOfInterest", f"{name}.orthographicWidth"]
+
+
+def _check_film_fit(flags: dict[str, Any]) -> None:
+    if flags.get("filmFit", _FILM_FITS[0]) not in _FILM_FITS:
+        raise RuntimeError("Invalid value for filmFit.")
 
 
 def _edit_camera(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
@@ -622,6 +670,7 @@ def camera(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
             raise RuntimeError(f"{word} is not a camera.")
         node = shapes[0]
     if not flags.get("query"):
+        _check_film_fit(flags)
         _edit_camera(wiring, node, flags)
         return None
     asked = [flag for flag in flags if flag != "query"]
@@ -668,7 +717,7 @@ def blend_shape(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
     if flags.get("weight"):
         return [float(_value(wiring, node, f"w[{index}]")) for index in weights] or None
     if flags.get("target"):
-        found = []
+        placed = []
         for _, source, destination in wiring.entries(node):
             name = instanced(destination)
             if (
@@ -679,8 +728,10 @@ def blend_shape(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
                 shape = source.node
                 # Maya names a target by its transform
                 holder = shape.parent if shape._is_shape else None
-                found.append(names.name(holder if holder is not None else shape))
-        return found or None
+                shown = names.name(holder if holder is not None else shape)
+                indices = [int(number) for number in re.findall(r"\[(\d+)\]", name)]
+                placed.append((indices, shown))
+        return [shown for _, shown in sorted(placed)] or None
     raise NotImplementedError(f"blendShape query of {sorted(flags)}")
 
 

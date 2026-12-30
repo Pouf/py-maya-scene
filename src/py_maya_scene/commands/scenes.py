@@ -1,16 +1,20 @@
-"""Commands on the scene itself, `file`, `fileInfo`, `currentUnit` and `namespaceInfo`."""
+"""Commands on the scene itself: `file`, `fileInfo`, its units, namespaces, time
+and playback range."""
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..storage.base import MAYA_FILE_TYPES
-from ..units import ANGLE_NAMES, LINEAR_NAMES
+from ..units import ANGLE_NAMES, LINEAR_NAMES, short_unit_name, unit_size
 from .attributes import get_attr
+from .edits import set_attr
 from .flags import check_flags, single, strings
 from .references import file_names, find_reference, shown_file
 
 if TYPE_CHECKING:
+    from ..models.attribute import Attribute
     from ..models.scene import Scene
     from .connections import Wiring
     from .names import Names
@@ -85,10 +89,20 @@ def file_info(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> lis
 
 
 def current_time(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> float:
-    check_flags("currentTime", flags, ("query",))
-    if args or not flags.get("query"):
-        raise NotImplementedError("currentTime without query")
-    return get_attr(wiring, ("time1.outTime",), {})
+    """The scene's time in its unit, `time1.outTime`, or set it."""
+    if flags.get("query"):
+        check_flags("currentTime", flags, ("query",))
+        if args:
+            raise NotImplementedError("currentTime query of a time")
+        return get_attr(wiring, ("time1.outTime",), {})
+    check_flags("currentTime", flags, ("edit", "update"))
+    if len(args) != 1:
+        raise NotImplementedError("currentTime of no time")
+    time = float(args[0])
+    set_attr(wiring, ("time1.outTime", time), {})
+    # Maya reads the time a file opens at from the unwarped time
+    set_attr(wiring, ("time1.unwarpedTime", time), {})
+    return time
 
 
 def dirty(
@@ -139,6 +153,8 @@ def color_management_prefs(
     `defaultColorMgtGlobals` through `get` and `put`. Maya checks the names
     of spaces and views against its configuration, which is not read here,
     so only the two switches can change."""
+    if "outputTarget" in flags:
+        return _output_colours(get, put, flags)
     check_flags("colorManagementPrefs", flags, ("query", "edit", *_COLOUR_FLAGS))
     asked = [flag for flag in flags if flag in _COLOUR_FLAGS]
     if len(asked) != 1 or not (flags.get("query") or flags.get("edit")):
@@ -154,6 +170,42 @@ def color_management_prefs(
         return None
     elif given != get(plug):
         raise NotImplementedError(f"colorManagementPrefs -{asked[0]} {given!r}")
+    return None
+
+
+# What the names of the output attributes start with, by `outputTarget`
+_OUTPUTS = {"renderer": "output", "playblast": "playblastOutput"}
+
+
+def _output_colours(
+    get: Callable[[str], Any], put: Callable[[str, Any], None], flags: dict[str, Any]
+) -> Any:
+    """How colours are transformed in what is rendered or playblasted."""
+    ends = {
+        "outputTransformEnabled": "TransformEnabled",
+        "outputUseViewTransform": "UseViewTransform",
+        "outputTransformName": "TransformName",
+    }
+    check_flags("colorManagementPrefs", flags, ("query", "edit", "outputTarget", *ends))
+    asked = [flag for flag in flags if flag in ends]
+    start = _OUTPUTS.get(str(flags["outputTarget"]))
+    if start is None or len(asked) != 1:
+        raise NotImplementedError(f"colorManagementPrefs with {sorted(flags)}")
+    flag = asked[0]
+    plug = f"defaultColorMgtGlobals.{start}{ends[flag]}"
+    if flags.get("query"):
+        return get(plug)
+    if not flags.get("edit"):
+        raise NotImplementedError(f"colorManagementPrefs with {sorted(flags)}")
+    given = flags[flag]
+    if flag == "outputTransformEnabled":
+        put(plug, bool(given))
+    elif flag == "outputUseViewTransform":
+        if not given:
+            raise RuntimeError("colorManagementPrefs:")
+        put(plug, True)
+    elif given != get(plug):
+        raise NotImplementedError(f"colorManagementPrefs -{flag} {given!r}")
     return None
 
 
@@ -265,3 +317,146 @@ def namespace_info(
     if absolute:
         listed = [name if name.startswith("|") else f":{name}" for name in listed]
     return listed or None
+
+
+# The playback flags the scene configuration script node sets, short names
+_PLAYBACK = {
+    "minTime": "min",
+    "maxTime": "max",
+    "animationStartTime": "ast",
+    "animationEndTime": "aet",
+}
+
+
+# What Maya answers for the playback options files do not hold
+_PLAYBACK_DEFAULTS = {"by": 1.0, "playbackSpeed": 0.0}
+
+
+_PLAYBACK_WORD = re.compile(r"-(\w+) (-?[0-9.]+(?:e[-+]?[0-9]+)?)")
+
+
+def _configuration(names: Names) -> Attribute:
+    found = names.find("sceneConfigurationScriptNode")
+    if len(found) != 1:
+        raise NotImplementedError(
+            "playback options of a file with no sceneConfigurationScriptNode"
+        )
+    return found[0][0].attr("before")
+
+
+def playback_options(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+    """The playback range the scene configuration script node sets, which
+    Maya runs when it opens the file, or with `query` one of its values."""
+    check_flags(
+        "playbackOptions", flags, ("query", "edit", *_PLAYBACK, *_PLAYBACK_DEFAULTS)
+    )
+    script = _configuration(names)
+    text = str(script.value or "")
+    values = {}
+    for word, number in _PLAYBACK_WORD.findall(text):
+        values[word] = float(number)
+    if flags.get("query"):
+        asked = [flag for flag in flags if flag not in ("query", "edit")]
+        if len(asked) != 1:
+            raise NotImplementedError(f"playbackOptions query of {asked}")
+        (flag,) = asked
+        if flag in _PLAYBACK_DEFAULTS:
+            return _PLAYBACK_DEFAULTS[flag]
+        if _PLAYBACK[flag] not in values:
+            raise NotImplementedError(
+                f"playbackOptions {flag}, which the file does not set"
+            )
+        return values[_PLAYBACK[flag]]
+    if any(flags.get(flag) is not None for flag in _PLAYBACK_DEFAULTS):
+        raise NotImplementedError("playbackOptions edits Maya does not save")
+    given = {}
+    for flag, short in _PLAYBACK.items():
+        if flags.get(flag) is not None:
+            given[short] = float(flags[flag])
+    if any(short not in values for short in _PLAYBACK.values()):
+        raise NotImplementedError("playbackOptions of a file with part of a range")
+    _set_range(values, given)
+    words = ["playbackOptions"]
+    for short in _PLAYBACK.values():
+        if short in values:
+            value = float(values[short])
+            words.append(f"-{short} {int(value) if value.is_integer() else value}")
+    script._write(" ".join(words) + " ")
+    for short in _PLAYBACK.values():
+        if short in given:
+            return values[short]
+    return values["min"]
+
+
+def _set_range(values: dict[str, float], given: dict[str, float]) -> None:
+    """Set ends of the playback range and of the animation range around it,
+    by short name. Maya moves the others so that the first holds a frame at
+    least and stays in the second, but for an end of the playback range
+    pushed out by the other one."""
+    if "min" in given and "max" in given:
+        low, high = sorted((given["min"], given["max"]))
+        given["min"], given["max"] = low, high if high > low else low + 1
+    if "min" in given:
+        values["min"] = given["min"]
+        values["ast"] = min(values["ast"], values["min"])
+        if values["max"] <= values["min"]:
+            values["max"] = values["min"] + 1
+    if "max" in given:
+        values["max"] = given["max"]
+        values["aet"] = max(values["aet"], values["max"])
+        if values["min"] >= values["max"]:
+            values["min"] = values["max"] - 1
+    if "ast" in given:
+        values["ast"] = given["ast"]
+        if values["aet"] <= values["ast"]:
+            values["aet"] = values["ast"] + 1
+        values["min"] = max(values["min"], values["ast"])
+        if values["max"] <= values["min"]:
+            values["max"] = values["min"] + 1
+    if "aet" in given:
+        values["aet"] = given["aet"]
+        if values["ast"] >= values["aet"]:
+            values["ast"] = values["aet"] - 1
+        values["max"] = min(values["max"], values["aet"])
+        if values["min"] >= values["max"]:
+            values["min"] = values["max"] - 1
+
+
+# A number with the unit it carries
+_MEASURE = re.compile(
+    r"\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([a-zA-Z]*)\s*"
+)
+
+
+def convert_unit(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> str:
+    """A length or an angle in another unit, as text. The unit it carries
+    goes before `fromUnit`, the units of the scene stand for those not
+    given, and the unit of the scene is not written after the number."""
+    check_flags("convertUnit", flags, ("fromUnit", "toUnit"))
+    if len(args) != 1:
+        raise NotImplementedError(f"convertUnit of {len(args)} values")
+    match = _MEASURE.fullmatch(str(args[0]))
+    if match is None:
+        raise RuntimeError("Maya command error")
+    given = match.group(2) or flags.get("fromUnit")
+    asked = flags.get("toUnit")
+    if asked and unit_size(asked) is None:
+        raise RuntimeError("Maya command error")
+    if given and unit_size(given) is None:
+        if match.group(2):
+            return "Unknown unit type"
+        raise RuntimeError("Maya command error")
+    # A plain number is a length
+    kind = (unit_size(given or asked or scene.units.linear) or ("linear", 1.0))[0]
+    own = scene.units.linear if kind == "linear" else scene.units.angle
+    source, target = unit_size(given or own), unit_size(asked or own)
+    if source is None or target is None or source[0] != target[0]:
+        raise RuntimeError("Maya command error")
+    number = float(match.group(1)) * source[1] / target[1]
+    if abs(number) >= 1:
+        text = f"{number:.6f}".rstrip("0").rstrip(".")
+    else:
+        text = f"{number:.6g}"
+    text = "0" if text == "-0" else text
+    name = short_unit_name(asked or own)
+    return text if name == own else text + name

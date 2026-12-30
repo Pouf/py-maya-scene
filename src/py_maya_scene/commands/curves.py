@@ -11,13 +11,14 @@ their control point.
 from __future__ import annotations
 
 import math
+from copy import copy
 from typing import TYPE_CHECKING, Any
 
 from ..binary.scene_chunks import float32
 from ..resolvers.attribute_specs import NUMBER_KINDS
 from ..resolvers.file_attributes import maya_year
 from ..resolvers.type_details import attribute_order
-from ..units import frames_per_second
+from ..units import frames_per_second, round_half_away, scene_value
 from .animx import Key, auto_tangent, evaluate, flat_tangent
 from .connections import key_plug
 from .flags import check_flags, strings
@@ -42,6 +43,8 @@ TANGENT_TYPES = {
     2: "linear",
     3: "flat",
     5: "step",
+    6: "slow",
+    7: "fast",
     9: "spline",
     10: "clamped",
     16: "plateau",
@@ -59,6 +62,9 @@ INFINITY_TYPES = {
 }
 # Kinds of number of a curve's output, by the last letter of its type
 _OUTPUTS = {"L": "linear", "A": "angle", "T": "time", "U": None}
+# The slope of the tangent types that have one of their own, in internal units
+# a second
+_SLOPES = {"slow": 0.5772, "fast": 1.732}
 # Clamped tangents go flat next to a key this close in value, internal units
 _CLAMPED = 0.05
 
@@ -85,6 +91,7 @@ class Curve:
         self.node = node
         self.size = size
         self.fps = fps
+        self.ticks = units.size("time")
         # Maya writes `wgt` for unweighted curves only
         weighted = node.attr("wgt")
         self.weighted = bool(weighted.value) if weighted._exact_records() else True
@@ -99,7 +106,8 @@ class Curve:
         keys = node.attr("ktv")
         # A curve made a moment ago has no key yet
         pairs = keys.value if keys._element_indices() else []
-        for when, value in pairs:
+        for stored_input, value in pairs:
+            when = self.on_tick(stored_input)
             self.inputs.append(when)
             self.times.append(when / fps if self.timed else when)
             self.values.append(value * size)
@@ -133,6 +141,45 @@ class Curve:
         }
         self.breakdowns = {index: bool(value) for index, value in stored["kbd"].items()}
 
+    def on_tick(self, given: float) -> float:
+        """An input as Maya holds it, the time of a key in whole ticks."""
+        if not self.timed or math.isinf(given):
+            return given
+        return scene_value(
+            float(round_half_away(given * self.ticks)), "time", self.ticks
+        )
+
+    def span(self, flags: dict[str, Any]) -> tuple[float, float] | None:
+        """The range of inputs the `time` or the `float` flag gives, open with
+        neither, None for a range of the kind the curve does not have."""
+        own, other = ("time", "float") if self.timed else ("float", "time")
+        if flags.get(own) is not None:
+            low, high = key_range(flags[own])
+            return self.on_tick(low), self.on_tick(high)
+        if flags.get(other) is not None:
+            return None
+        return -math.inf, math.inf
+
+    def remade(
+        self,
+        inputs: list[float],
+        values: list[float],
+        types: list[tuple[str, str]],
+        tangents: list[tuple[tuple[float, float], tuple[float, float]]],
+        given: bool = False,
+    ) -> Curve:
+        """The curve with other keys, nothing stored. The tangents of the
+        other types than fixed come of the types unless they are `given`."""
+        curve = copy(self)
+        curve.inputs = inputs
+        curve.times = [when / self.fps if self.timed else when for when in inputs]
+        curve.given = values
+        curve.values = [value * self.size for value in values]
+        curve.types = types
+        curve._stored = tangents
+        curve._given = [(given, given)] * len(inputs)
+        return curve
+
     def tangents(self, index: int) -> tuple[float, float, float, float]:
         """The in and out tangents of a key, x and y each."""
         tangent_in = self._tangent(index, True)
@@ -150,7 +197,7 @@ class Curve:
             return auto_tangent(
                 inward, kind, time, value, previous, following, self.weighted
             )
-        if kind == "stepnext" or (kind == "step" and not inward):
+        if kind in ("step", "stepnext"):
             return 0.0, 0.0
         if kind == "linear":
             neighbour = previous if inward else following
@@ -159,16 +206,37 @@ class Curve:
             return self._sloped(
                 inward, time, previous, following, _slope(time, value, neighbour)
             )
-        if kind in ("flat", "step"):
+        if kind == "flat":
             return flat_tangent(inward, time, previous, following, self.weighted)
+        if kind in _SLOPES:
+            if previous is None and following is None:
+                return 0.0, 0.0
+            return self._sloped(inward, time, previous, following, _SLOPES[kind])
         slope = _spline(time, value, previous, following)
         if kind == "clamped":
             for neighbour in (previous, following):
                 if neighbour is not None and abs(value - neighbour[1]) <= _CLAMPED:
                     slope = 0.0
-        elif kind == "plateau" and not _inside(time, value, previous, following, slope):
+        elif kind == "plateau" and not (
+            _inside(time, value, previous, following, slope)
+            and self._faced(index - 1, index)
+            and self._faced(index + 1, index)
+        ):
             slope = 0.0
         return self._sloped(inward, time, previous, following, slope)
+
+    def _faced(self, index: int, other: int) -> bool:
+        """Whether the tangent of a key that faces another one keeps the curve
+        within the values of the two, a third of the way to it."""
+        inward = other < index
+        if self.types[index][0 if inward else 1] == "plateau":
+            return True
+        x, y = self._tangent(index, inward)
+        if not x:
+            return not y
+        value, end = self.values[index], self.values[other]
+        control = value + y / x * (self.times[other] - self.times[index]) / 3.0
+        return min(value, end) <= control <= max(value, end)
 
     def _neighbours(
         self, index: int
@@ -199,6 +267,8 @@ class Curve:
         as the span on its side, the other side at an end."""
         if self.weighted:
             x, _ = flat_tangent(inward, time, previous, following, True)
+            # That of a lone key spans a second
+            x = x or 1.0
             return x, slope * x
         length = math.sqrt(1.0 + slope * slope)
         return 1.0 / length, slope / length
@@ -539,33 +609,75 @@ def _place(places: dict[str, int], attribute: str) -> tuple[int, str]:
     return places.get(leaf, len(places)), attribute
 
 
-def _range(flags: dict[str, Any], name: str) -> tuple[float, float] | None:
-    given = flags.get(name)
-    if given is None:
-        return None
-    if isinstance(given, (list, tuple)) and len(given) == 1:
+def key_range(given: Any) -> tuple[float, float]:
+    """A range of keys, as one number, two, or Maya's text with a colon,
+    open on a side that names no number."""
+    while isinstance(given, (list, tuple)) and len(given) == 1:
         given = given[0]
     if isinstance(given, (int, float)):
         return float(given), float(given)
-    if isinstance(given, str) or len(given) != 2:
-        raise NotImplementedError(f"keyframe -{name} {given}")
+    if isinstance(given, str):
+        low, colon, high = given.partition(":")
+        if not colon:
+            return float(low), float(low)
+        return (float(low) if low else -math.inf, float(high) if high else math.inf)
+    if len(given) != 2 or isinstance(given[0], (list, tuple)):
+        raise NotImplementedError(f"keys picked by {given!r}")
     return float(given[0]), float(given[1])
 
 
+def _several(given: Any) -> list[Any]:
+    """What a flag that can be used several times is given each time."""
+    if isinstance(given, (list, tuple)):
+        if all(isinstance(item, (list, tuple)) for item in given):
+            return list(given)
+    return [given]
+
+
+def in_ranges(places: list[int], given: Any) -> list[int]:
+    """The places of keys that an `index` flag keeps."""
+    ranges = [key_range(one) for one in _several(given)]
+    return [i for i in places if any(low <= i <= high for low, high in ranges)]
+
+
+def check_ranges(command: str, flags: dict[str, Any]) -> None:
+    """Refuse the ranges of keys Maya refuses. It takes several indices of
+    one key each but one range only."""
+    if flags.get("index") is not None:
+        if flags.get("time") is not None or flags.get("float") is not None:
+            raise RuntimeError(f"{command}Cannot specify both an index and a time")
+        ranges = [key_range(one) for one in _several(flags["index"])]
+        if len(ranges) > 1 and any(low != high for low, high in ranges):
+            raise RuntimeError(f"{command}Invalid argument for flag '-index'")
+    if flags.get("time") is not None and not flags.get("eval"):
+        ranges = [key_range(one) for one in _several(flags["time"])]
+        if len(ranges) > 1 and any(low != high for low, high in ranges):
+            raise RuntimeError(
+                f"{command}Cannot specify more than one range with flag '-time'"
+            )
+
+
+def _range(flags: dict[str, Any], name: str) -> tuple[float, float] | None:
+    given = flags.get(name)
+    return None if given is None else key_range(given)
+
+
 def _picked(curve: Curve, flags: dict[str, Any]) -> list[int]:
-    """The keys the `time`, `float` and `index` flags keep."""
+    """The keys the `time`, `float`, `index` and `selected` flags keep."""
     kept = list(range(len(curve.inputs)))
-    own, other = ("time", "float") if curve.timed else ("float", "time")
-    span = _range(flags, own)
-    if span is None and flags.get(other) is not None and not flags.get("eval"):
-        # A range of the other kind picks no key of the curve
-        return []
-    if span is not None and not flags.get("eval"):
+    if not flags.get("eval"):
+        span = curve.span(flags)
+        if span is None:
+            # A range of the other kind picks no key of the curve
+            return []
         kept = [i for i in kept if span[0] <= curve.inputs[i] <= span[1]]
     index = flags.get("index")
     if index is not None:
-        low, high = (index, index) if isinstance(index, int) else index
-        kept = [i for i in kept if low <= i <= high]
+        kept = in_ranges(kept, index)
+    if flags.get("selected"):
+        # In the order they were selected
+        picked = set(kept)
+        kept = [i for i in flags["selected"].of(curve.node) if i in picked]
     return kept
 
 
@@ -598,12 +710,13 @@ _KEYFRAME_ANSWERS = (
 
 
 def keyframe_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-    """`keyframe -query` of curves, in the scene's units. No key is ever
-    selected, Maya keeps that selection in its session."""
+    """`keyframe -query` of curves, in the scene's units."""
     check_flags("keyframe", flags, _KEYFRAME_FLAGS)
-    if flags.get("selected"):
-        return 0 if flags.get("keyframeCount") else None
+    if flags.get("selected") is True:
+        flags = dict(flags, selected=wiring.selected_keys)
     curves = curves_named(wiring, args, flags, True)
+    if flags.get("selected"):
+        curves = [curve for curve in curves if flags["selected"].of(curve.node)]
     if flags.get("keyframeCount"):
         return sum(len(_picked(curve, flags)) for curve in curves)
     if flags.get("name"):
@@ -613,14 +726,15 @@ def keyframe_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
     asked = [flag for flag in _KEYFRAME_ANSWERS if flags.get(flag)]
     for curve in curves:
         if flags.get("eval"):
-            span = _range(flags, "time") if curve.timed else _range(flags, "float")
-            if span is None and flags.get("time" if not curve.timed else "float"):
+            span = curve.span(flags)
+            if span is None:
                 # A time asks nothing of a curve of no time, and the reverse
                 continue
-            if span is None and curve.timed:
+            if flags.get("time" if curve.timed else "float") is None:
+                if not curve.timed:
+                    # Nothing says what its driver gives
+                    continue
                 span = stored_time(wiring.names), stored_time(wiring.names)
-            if span is None:
-                raise NotImplementedError("keyframe -eval of a driven key curve")
             if span[0] != span[1]:
                 raise NotImplementedError("keyframe -eval of a range")
             given = span[0] / curve.fps if curve.timed else span[0]
@@ -663,6 +777,17 @@ _TANGENT_FLAGS = (
     "float",
     "index",
     "absolute",
+    "selected",
+)
+
+
+_TANGENT_ANSWERS = (
+    "inAngle",
+    "outAngle",
+    "inWeight",
+    "outWeight",
+    "inTangentType",
+    "outTangentType",
 )
 
 
@@ -673,16 +798,13 @@ def key_tangent_query(
     seconds and y in internal units, angles in degrees and weights in the
     scene's units."""
     check_flags("keyTangent", flags, _TANGENT_FLAGS)
-    asked = [
-        flag
-        for flag in flags
-        if flag not in ("query", "time", "float", "index", "absolute", "attribute")
-    ]
+    picking = ("query", "time", "float", "index", "absolute", "attribute", "selected")
+    asked = [flag for flag in flags if flag not in picking]
     if len(asked) != 1:
         # Maya gives these of each key in turn, in this order
-        for several in (["inTangentType", "outTangentType"], ["ix", "ox", "iy", "oy"]):
-            if sorted(asked) == sorted(several):
-                asked = several
+        for several in (_TANGENT_ANSWERS, ("ix", "ox", "iy", "oy")):
+            if asked and set(asked) <= set(several):
+                asked = [flag for flag in several if flag in asked]
                 break
         else:
             raise NotImplementedError(f"keyTangent query of {sorted(flags)}")

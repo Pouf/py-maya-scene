@@ -33,6 +33,17 @@ def xform(
     points = [word for word in words if is_component(names, word)]
     if points or any(pivots):
         asked = set(flags) - {"query", "worldSpace", "objectSpace", "absolute"}
+        if not flags.get("query") and asked <= {"translation", "relative"}:
+            if any(pivots) or len(points) != len(words) or "translation" not in flags:
+                raise NotImplementedError(f"xform of the component {words}")
+            spaces = {"worldSpace" if world else "objectSpace": True}
+            spaces["relative"] = bool(flags.get("relative"))
+            numbers = [float(number) for number in flags["translation"]]
+            for change in geometry_edits.transform_points(
+                "move", wiring, numbers, points, spaces
+            ):
+                change()
+            return None
         if len(words) > 1 or not flags.get("query") or asked != {"translation"}:
             raise NotImplementedError(f"xform of the component {words}")
         if pivots[0] is not None:

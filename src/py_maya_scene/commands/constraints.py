@@ -20,6 +20,7 @@ from .transforms import (
     _matrix,
     _transposed,
     above_node,
+    cross,
     decompose,
     inverse,
     maya_angles,
@@ -32,6 +33,7 @@ from .transforms import (
     quaternion_product,
     rotation,
     scaling,
+    slerp,
     write,
     xform,
 )
@@ -109,36 +111,13 @@ def _targets(wiring: Wiring, node: Node) -> list[int]:
     return sorted(found)
 
 
-def _slerp(start: Quaternion, end: Quaternion, share: float, spin: int) -> Quaternion:
-    """Maya's interpolation between two rotations, `spin` 0 the short way
-    and -1 the long way round."""
-    dot = sum(a * b for a, b in zip(start, end))
-    if dot < 0:
-        dot = -dot
-        end = (-end[0], -end[1], -end[2], -end[3])
-    if 1.0 - dot <= 1e-05:
-        to_start, to_end = 1.0 - share, share
-    else:
-        angle = math.acos(min(1.0, dot))
-        sine = math.sin(angle)
-        turned = (spin * math.pi + angle) * share
-        to_start = math.sin(angle - turned) / sine
-        to_end = math.sin(turned) / sine
-    return (
-        to_start * start[0] + to_end * end[0],
-        to_start * start[1] + to_end * end[1],
-        to_start * start[2] + to_end * end[2],
-        to_start * start[3] + to_end * end[3],
-    )
-
-
 def _walked(turns: list[tuple[float, Quaternion]], spin: int) -> Quaternion:
     """Rotations blended one after the other, each by its share of the
     weights."""
     total = sum(weight for weight, _ in turns)
     found = turns[0][1]
     for weight, quaternion in turns[1:]:
-        found = _slerp(found, quaternion, weight / total, spin)
+        found = slerp(found, quaternion, weight / total, spin)
     return found
 
 
@@ -313,6 +292,8 @@ class _Followed(_Target):
         self.node = node
         self.placed = Placement(wiring, node)
         self.driven = driven
+        self.placed.check_joint()
+        driven.check_joint()
         self.frame = above_node(wiring, self.placed, path)
         self._read = {}
         for short, name in _READ.items():
@@ -471,14 +452,7 @@ def _mean_scale(node: Node, targets: list[_Target], total: float) -> list[float]
 
 def evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
     """The outputs of a constraint by short name, in centimetres and radians."""
-    if id(node) in wiring.computing:
-        # Maya then gives what it computed last
-        raise NotImplementedError(f"{node.name}, which drives what it reads")
-    wiring.computing.add(id(node))
-    try:
-        return _evaluate(wiring, node)
-    finally:
-        wiring.computing.discard(id(node))
+    return wiring.once(node, "constraint", lambda: _evaluate(wiring, node))
 
 
 def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
@@ -622,14 +596,6 @@ def without_orient(wiring: Wiring, node: Node, turn: Matrix) -> Matrix:
     return multiply(turn, inverse(rotation(_three(wiring, node, "cjo"))))
 
 
-def _cross(a: list[float], b: list[float]) -> list[float]:
-    return [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-
-
 def _unit(vector: list[float]) -> list[float]:
     """A vector made one long, unless it is about that long or nothing."""
     square = sum(v * v for v in vector)
@@ -651,7 +617,7 @@ def _arc(start: list[float], end: list[float]) -> tuple[float, float, float, flo
         return (0.0, 0.0, 0.0, 1.0)
     cosine = sum(a * b for a, b in zip(start, end)) / product
     angle = math.acos(max(-1.0, min(1.0, cosine)))
-    axis = _cross(start, end)
+    axis = cross(start, end)
     if cosine < 0 and math.sqrt(sum(v * v for v in axis)) < 9.999999747378752e-06:
         # Opposite directions turn about an axis square to the start
         big = _dominant(start)
@@ -735,8 +701,8 @@ def aim_angles(
         # nothing turns the node about it
         leaning = point(world_up, _transposed(normals))
         turned_up = point(up, whole)
-        target_up = _cross(_cross(toward, leaning), toward)
-        own_up = _cross(_cross(toward, turned_up), toward)
+        target_up = cross(cross(toward, leaning), toward)
+        own_up = cross(cross(toward, turned_up), toward)
         twist = _arc(own_up, target_up)
         if abs(twist[3]) <= 9.999999747378752e-06:
             # A half turn about the direction of the targets

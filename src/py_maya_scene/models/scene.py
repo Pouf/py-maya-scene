@@ -750,14 +750,7 @@ class Scene:
                 if found is not None and id(found) in gone:
                     self._storage.remove_relationship(relationship)
                     break
-        if self._content is not None:
-            table, bindings = self._content
-            rows = [row for row, owner, _ in bindings if id(owner) in gone]
-            if rows:
-                table.remove(rows)
-                kept = [b for b in bindings if id(b[1]) not in gone]
-                self._content = (table, kept)
-                self._storage.set_metadata(table.text)
+        self._drop_rows(lambda owner, _: id(owner) in gone)
         if self._children is not None:
             for node in nodes:
                 above = node.parent
@@ -789,6 +782,23 @@ class Scene:
                 self._order.pop(id(node), None)
         self._naming += 1
 
+    def _drop_rows(self, goes: Callable[[Any, Any], bool]) -> None:
+        """Remove the rows of the externalContentTable whose owner and record
+        `goes` tells to."""
+        if self._content is None:
+            return
+        table, bindings = self._content
+        rows, kept = [], []
+        for row, owner, record in bindings:
+            if goes(owner, record):
+                rows.append(row)
+            else:
+                kept.append((row, owner, record))
+        if rows:
+            table.remove(rows)
+            self._content = (table, kept)
+            self._storage.set_metadata(table.text)
+
     def _add_instance(
         self, child: Node, parent: Node, after: Node | None = None
     ) -> None:
@@ -809,18 +819,49 @@ class Scene:
 
     def _remove_instances(self, nodes: Collection[Node]) -> None:
         """Remove the records of the extra parents of nodes to remove."""
-        if not self._instance_parents():
-            return
-        self._before_edit()
         gone = {id(node) for node in nodes}
         records = []
         for record in self._storage.instances():
             child = self._find(record.child, primary=True)
             if child is not None and id(child) in gone:
                 records.append(record)
+        if not records:
+            return
+        self._before_edit()
         self._storage.remove_instances(records)
         self._extra_parents = None
         self._paths_cache.clear()
+        self._children = None
+
+    def _drop_instance(self, child: Node, parent: Node | None) -> None:
+        """Take a node with two parents from under one of them, None for the
+        world."""
+        extra = None
+        for record in self._storage.instances():
+            if self._find(record.child, primary=True) is child:
+                extra = self._find(record.parent)
+        self._remove_instances([child])
+        if child.parent is parent:
+            self._reparent(child, extra)
+        self._naming += 1
+        # The paths left have other numbers
+        self._resets += 1
+
+    def _order_children(
+        self, parent: Node | None, children: list[Node], order: list[Node]
+    ) -> None:
+        """Put the children of a node, or the nodes under the world, in an
+        order. Those from the first out of place go last, one after the
+        other."""
+        start = 0
+        while start < len(order) and children[start] is order[start]:
+            start += 1
+        for node in order[start:]:
+            if node.parent is parent:
+                self._reparent(node, parent)
+            else:
+                assert parent is not None  # an added parent is a node
+                self._move_instance(node, parent, parent)
 
     def _move_instance(self, child: Node, old: Node, new: Node) -> None:
         """Give an instance another extra parent, last among its children."""
@@ -856,6 +897,8 @@ class Scene:
                 following.append(record)
         if following:
             storage.move_instances_last(following)
+            # The paths of the instanced nodes may have changed places
+            self._resets += 1
 
     def _reparent(self, node: Node, parent: Node | None) -> None:
         """Put a DAG node under another parent, or under the world, last
@@ -962,11 +1005,10 @@ class Scene:
             node = self._find(row.node)
             if node is not None and node.is_referenced:
                 continue
-            short = (
-                file_attribute_short_name(node.type, row.attribute) if node else None
-            )
-            if node is None or short is None:
+            if node is None:
                 continue
+            short = file_attribute_short_name(node.type, row.attribute)
+            short = short or node._added_names.get(row.attribute)
             for record in node._record.string_attributes():
                 if record.name == short:
                     bindings.append((row, node, record))
@@ -1222,6 +1264,13 @@ class Scene:
         for long_name, short_name in node._added_names.items():
             if short_name in short_names:
                 long_names.append(long_name)
+        self._drop_rows(
+            lambda owner, record: (
+                owner is node
+                and record is not None
+                and leaf_name(record.name) in short_names
+            )
+        )
         records = [record for record, _ in node._record_paths(spec.short_name)]
         node._record.remove_records(records)
         node._record.remove_attributes(long_names)
@@ -1266,12 +1315,12 @@ class Scene:
         node._record.add_mesh(mesh, uv_indices, colour_indices)
         node._forget_records()
 
-    def _drop_mesh(self, node: Node) -> None:
-        """Remove the geometry a mesh shape stores, the names of its sets
-        kept, with no check."""
+    def _drop_geometry(self, node: Node) -> None:
+        """Remove the geometry a shape stores with its tweaks, the names of
+        the sets of a mesh kept, with no check."""
         node._own()
         self._before_edit()
-        node._record.drop_mesh()
+        node._record.drop_geometry()
         node._forget_records()
 
     def _own_form(self, node: Node) -> NodeRecord:
@@ -1299,6 +1348,15 @@ class Scene:
         """Remove records of a node, with no check."""
         node._own()
         self._drop_records(node, records)
+
+    def _drop_attributes(self, node: Node, names: Collection[str]) -> None:
+        """Remove every record of some attributes of a node, with no check."""
+        gone = []
+        for record in node._record.attributes():
+            if root_name(record.name) in names:
+                gone.append(record)
+        if gone:
+            self._remove_records(node, gone)
 
     def _drop_records(self, node: Node, records: Collection[AttributeRecord]) -> None:
         """Remove records of a node, a referenced one too."""

@@ -1,14 +1,24 @@
 """`expression`: expression nodes made from their text, with the inputs,
-outputs and conversions Maya connects, measured in Maya 2022 and 2025.
-Maya evaluates expressions, `getAttr` refuses what they drive."""
+outputs and conversions Maya connects, and what they give, measured in Maya
+2022 and 2025."""
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..resolvers.attribute_specs import NUMBER_KINDS
+from ..units import frames_per_second
+from .attributes import resolved
 from .edits import _conversion, _end, _new_name, connect_attr, link, next_name
+from .expression_language import (
+    ASSIGNMENTS,
+    FUNCTIONS,
+    STEPS,
+    Token,
+    check_syntax,
+    outputs,
+    tokens,
+)
 from .flags import check_flags, strings
 from .names import in_namespace
 from .node_edits import _free_name
@@ -19,31 +29,16 @@ if TYPE_CHECKING:
     from ..models.scene import Scene
     from .connections import Plug, Wiring
 
-_TOKENS = re.compile(
-    r"""(?P<space>\s+)
-    |(?P<comment>//[^\n]*|/\*.*?\*/)
-    |(?P<string>"[^"\\]*(?:\\.[^"\\]*)*")
-    |(?P<command>`[^`]*`)
-    |(?P<variable>\$\w+(?:\[\d+\])?(?:\.[xyz])?)
-    |(?P<slot>\.[IO]\[\d+\])
-    |(?P<number>(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)
-    |(?P<name>[|:]?[A-Za-z_]\w*(?:[|:][A-Za-z_]\w*)*(?:\.[A-Za-z_]\w*(?:\[\d+\])?)*)
-    |(?P<operator><<|>>|\+\+|--|==|!=|<=|>=|&&|\|\||[-+*/%]=|.)""",
-    re.VERBOSE | re.DOTALL,
-)
 _KEYWORDS = frozenset(
     "if else while for do switch case default break continue return int float "
     "string vector matrix true false on off yes no in".split()
 )
 # Functions whose answer only depends on their arguments, and functions of
 # random numbers, which make Maya evaluate the expression at every frame
-_PLAIN_FUNCTIONS = frozenset(
-    "sin cos sqrt pow floor ceil min max abs clamp mag dot unit linstep "
-    "smoothstep deg_to_rad rad_to_deg atan2 exp log sign noise".split()
-)
+_PLAIN_FUNCTIONS = FUNCTIONS | {"noise"}
 _RANDOM_FUNCTIONS = frozenset(("rand", "gauss"))
-_ASSIGNMENTS = ("=", "+=", "-=", "*=", "/=")
-_STEPS = ("++", "--")
+# What a statement follows, nothing for the first one
+_BEFORE_STATEMENT = ("", ";", "{", "}")
 _OPENING = ("(", "[", "{", "<<")
 _CLOSING = (")", "]", "}", ">>")
 _UNIT_OPTIONS = {"all": 0, "none": 1, "angularOnly": 2}
@@ -51,38 +46,21 @@ _ANGLES = ("angle", "fangle")
 _MISSING = "Attribute not found or variable missing '$':  "
 
 
-class _Token(NamedTuple):
-    kind: str
-    text: str
-    start: int
-    end: int
-
-
 class _Use(NamedTuple):
     """An attribute the text names, where, and when Maya meets it."""
 
-    token: _Token
+    token: Token
     key: tuple[int, int, int]
     written: bool
     twice: bool
 
 
-def _tokens(text: str) -> list[_Token]:
-    found = []
-    for match in _TOKENS.finditer(text):
-        kind = match.lastgroup
-        assert kind is not None  # every alternative is named
-        if kind not in ("space", "comment"):
-            found.append(_Token(kind, match.group(), match.start(), match.end()))
-    return found
-
-
-def _end_of_value(tokens: list[_Token], position: int) -> int:
+def _end_of_value(found: list[Token], position: int) -> int:
     """The token that ends the value assigned from `position` on, the end of
     its statement."""
     depth = 0
-    for index in range(position, len(tokens)):
-        text = tokens[index].text
+    for index in range(position, len(found)):
+        text = found[index].text
         if text in _OPENING:
             depth += 1
         elif text in _CLOSING:
@@ -91,7 +69,7 @@ def _end_of_value(tokens: list[_Token], position: int) -> int:
                 return index
         elif text == ";" and depth == 0:
             return index
-    return len(tokens)
+    return len(found)
 
 
 class _Parsed(NamedTuple):
@@ -104,21 +82,26 @@ class _Parsed(NamedTuple):
 
 
 def _parse(wiring: Wiring, text: str, holder: Node | None) -> _Parsed:
-    tokens = _tokens(text)
+    found = tokens(text)
     uses = []
     timed = None
     every_frame = not text.strip()
-    for index, token in enumerate(tokens):
+    for index, token in enumerate(found):
         if token.kind == "command":
             every_frame = True
             continue
         if token.kind != "name":
             continue
-        after = tokens[index + 1].text if index + 1 < len(tokens) else ""
-        before = tokens[index - 1].text if index else ""
+        after = found[index + 1].text if index + 1 < len(found) else ""
+        before = found[index - 1].text if index else ""
         key = (index, 0, 0)
         if "." not in token.text:
             word = token.text
+            if word == "return":
+                raise RuntimeError(
+                    'Use of "return" statement is only valid within a procedure '
+                    "definition."
+                )
             if word in _KEYWORDS:
                 continue
             if word in ("time", "frame"):
@@ -131,13 +114,15 @@ def _parse(wiring: Wiring, text: str, holder: Node | None) -> _Parsed:
                 elif word not in _PLAIN_FUNCTIONS:
                     raise NotImplementedError(f"expression calling {word}")
                 continue
+            if before in _BEFORE_STATEMENT and after not in (*ASSIGNMENTS, *STEPS):
+                raise NotImplementedError(f"expression calling {word}")
             if holder is None:
                 raise RuntimeError(_MISSING + word)
-        written = after in _ASSIGNMENTS or after in _STEPS or before in _STEPS
+        written = after in ASSIGNMENTS or after in STEPS or before in STEPS
         twice = written and after != "="
-        if after in _ASSIGNMENTS:
+        if after in ASSIGNMENTS:
             # Maya meets what is assigned before what it is assigned to
-            key = (_end_of_value(tokens, index + 2), -1, -index)
+            key = (_end_of_value(found, index + 2), -1, -index)
         plug, attribute = _attribute(wiring, token.text, holder)
         uses.append((_Use(token, key, written, twice), plug, attribute))
     uses.sort(key=lambda use: use[0].key)
@@ -249,32 +234,25 @@ def expression(
                 f"Destination is locked.\nConnection failed from "
                 f"{node_name}.output[{index}] to {name}"
             )
+    stored = _internal(text, parsed, inputs, outputs, wiring)
+    check_syntax(stored)
     node = scene._create_node("expression", node_name, None)
-    node.attr("ixp").value = _internal(text, parsed, inputs, outputs, wiring)
+    node.attr("ixp").value = stored
     if option:
         node.attr("uno").value = option
-    # Maya connects the inputs, the outputs and the time in the order it
-    # first meets one of each
-    blocks = []
-    if inputs:
-        blocks.append((min(keys[name] for name in inputs), "input"))
-    if outputs:
-        blocks.append((min(keys[name] for name in outputs), "output"))
+    # Maya connects each plug, and the time, when it first meets it
+    met = [(keys[name], "input", name, index) for name, index in inputs.items()]
+    met += [(keys[name], "output", name, index) for name, index in outputs.items()]
     if parsed.timed is not None:
-        blocks.append((parsed.timed, "time"))
-    blocks.sort()
-    for _, block in blocks:
-        if block == "time":
+        met.append((parsed.timed, "time", "", 0))
+    for _, side, name, index in sorted(met):
+        if side == "time":
             connect_attr(scene, wiring, ("time1.outTime", f"{node_name}.time"), {})
             continue
-        table = inputs if block == "input" else outputs
-        for name, index in table.items():
-            plug, attribute = ends[name]
-            ours = f"{node_name}.{block}[{index}]"
-            if block == "input":
-                _wire(scene, wiring, name, ours, option, attribute)
-            else:
-                _wire(scene, wiring, ours, name, option, attribute)
+        _, attribute = ends[name]
+        ours = f"{node_name}.{side}[{index}]"
+        source, destination = (name, ours) if side == "input" else (ours, name)
+        _wire(scene, wiring, source, destination, option, attribute)
     if parsed.timed is None and parsed.every_frame:
         connect_attr(scene, wiring, ("time1.outTime", f"{node_name}.time"), {})
     if holder is not None:
@@ -356,7 +334,7 @@ def _query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
             drivers[".O" + source.attribute[3:]] = _beyond(wiring, destination, False)
     found = []
     position = 0
-    for token in _tokens(stored):
+    for token in tokens(stored):
         if token.kind != "slot":
             continue
         if token.text not in drivers:
@@ -379,3 +357,32 @@ def _beyond(wiring: Wiring, plug: Plug, is_source: bool) -> str:
             if not is_source and source.node is plug.node:
                 return wiring.name(destination, True)
     return wiring.name(plug, True)
+
+
+def computes(attribute: Attribute) -> bool:
+    """Whether the plug is an output of an expression."""
+    name, index = attribute._path[-1]
+    return attribute.node.type == "expression" and name == "out" and index is not None
+
+
+def output(wiring: Wiring, attribute: Attribute) -> float:
+    """What an expression gives one of its outputs."""
+    node = attribute.node
+    numbers = wiring.once(node, "out", lambda: _outputs(wiring, node))
+    index = attribute._path[-1][1]
+    assert index is not None  # computes() said so
+    if index[0] not in numbers:
+        raise NotImplementedError(f"{attribute}, which its expression leaves")
+    return numbers[index[0]]
+
+
+def _outputs(wiring: Wiring, node: Node) -> dict[int, float]:
+    """The numbers an expression gives, by the index of the output."""
+    if node.attr("nds").value:
+        raise NotImplementedError(f"the output of {node.name}, whose state is set")
+    return outputs(
+        node.attr("ixp").value or "",
+        lambda index: resolved(wiring, node.attr(f"in[{index}]")),
+        lambda: float(resolved(wiring, node.attr("tim"))),
+        frames_per_second(node.scene.units.time),
+    )

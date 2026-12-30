@@ -292,10 +292,10 @@ class NodeRecord(ABC):
         """Store the `attributeAliasList`, alias then attribute in turn."""
 
     @abstractmethod
-    def drop_mesh(self) -> None:
-        """Remove the records a mesh's geometry is made of, its points,
-        edges, faces, UVs, tweaks and component data, the names of its sets
-        kept, as Maya leaves a shape a deformer computes."""
+    def drop_geometry(self) -> None:
+        """Remove the records a shape's geometry is made of, its tweaks too,
+        for a mesh its points, edges, faces, UVs and component data, the
+        names of its sets kept, as Maya leaves a shape a deformer computes."""
 
     @abstractmethod
     def add_sparse(self, name: str, elements: list[list[tuple[int, float]]]) -> None:
@@ -462,7 +462,7 @@ class UnstoredNodeRecord(NodeRecord):
     def add_typed(self, name: str, value_type: str, value: Any) -> AttributeRecord:
         return self._store(self._name).add_typed(name, value_type, value)
 
-    def drop_mesh(self) -> None:
+    def drop_geometry(self) -> None:
         raise NotImplementedError(f"the file does not name {self._name}")
 
     def aliases(self) -> list[str]:

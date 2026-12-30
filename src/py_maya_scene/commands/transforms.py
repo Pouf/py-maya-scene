@@ -9,7 +9,7 @@ centimetres, as Maya gives them.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Iterable, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Sequence, Tuple
 
 from ..binary import scene_chunks as sc
 from ..dag_paths import parent_path
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 Matrix = List[float]
 Quaternion = Tuple[float, float, float, float]
+Point = Tuple[float, float, float]
 
 IDENTITY: Matrix = [float(row == column) for row in range(4) for column in range(4)]
 # `rotateOrder` > the axes in the order a rotation applies them
@@ -217,6 +218,37 @@ def opposite_turn(matrix: Sequence[float]) -> Matrix:
     return turn
 
 
+def slerp(start: Quaternion, end: Quaternion, share: float, spin: int) -> Quaternion:
+    """Maya's interpolation between two rotations, `spin` 0 the short way
+    and -1 the long way round."""
+    dot = sum(a * b for a, b in zip(start, end))
+    if dot < 0:
+        dot = -dot
+        end = (-end[0], -end[1], -end[2], -end[3])
+    if 1.0 - dot <= 1e-05:
+        to_start, to_end = 1.0 - share, share
+    else:
+        angle = math.acos(min(1.0, dot))
+        sine = math.sin(angle)
+        turned = (spin * math.pi + angle) * share
+        to_start = math.sin(angle - turned) / sine
+        to_end = math.sin(turned) / sine
+    return (
+        to_start * start[0] + to_end * end[0],
+        to_start * start[1] + to_end * end[1],
+        to_start * start[2] + to_end * end[2],
+        to_start * start[3] + to_end * end[3],
+    )
+
+
+def cross(a: list[float], b: list[float]) -> list[float]:
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
 def quaternion_product(first: Quaternion, then: Quaternion) -> Quaternion:
     """One rotation then another as quaternions, x y z w, signs kept."""
     ax, ay, az, aw = then
@@ -227,6 +259,23 @@ def quaternion_product(first: Quaternion, then: Quaternion) -> Quaternion:
         aw * bz + ax * by - ay * bx + az * bw,
         aw * bw - ax * bx - ay * by - az * bz,
     )
+
+
+def part_of_turn(turn: Quaternion, part: float, way: int) -> Quaternion:
+    """Part of a rotation, by `angleInterpolation` (0 closest, 1 positive, 2
+    negative, 3 shortest)."""
+    x, y, z, w = turn
+    side = math.sqrt(x * x + y * y + z * z)
+    if not side:
+        return 0.0, 0.0, 0.0, 1.0
+    angle = math.atan2(side, w)
+    if way == 0 and w < 0:
+        raise NotImplementedError("part of a large rotation, the closest way")
+    if way == 2 or (way == 3 and w < 0):
+        angle -= math.pi
+    half = part * angle
+    share = math.sin(half) / side
+    return x * share, y * share, z * share, math.cos(half)
 
 
 def quaternion_matrix(quaternion: Sequence[float]) -> Matrix:
@@ -315,10 +364,6 @@ class Placement:
                 inverse_scale = _sized(self._three("inverseScale"))
             self.values["inverseScale"] = inverse_scale
             self.unscale = [1.0 / value for value in inverse_scale]
-            if any(self.values["shear"]):
-                raise NotImplementedError(
-                    f"the matrix of the joint {node.name} with shear"
-                )
         self.inherits = bool(resolved(wiring, node.attr("inheritsTransform")))
         self.offset = list(IDENTITY)
         if "opm" in node._specs():
@@ -329,6 +374,11 @@ class Placement:
         for child in _children(name):
             found.append(internal(self.wiring, self.node.attr(child)))
         return found[0], found[1], found[2]
+
+    def check_joint(self) -> None:
+        """Refuse to place again a joint that has shear."""
+        if self.joint and any(self.values["shear"]):
+            raise NotImplementedError(f"a change of the joint {self.node.name}, shear")
 
     def pivot(self, name: str, above: Sequence[float]) -> list[float]:
         """Where the `rotatePivot` or the `scalePivot` goes through `above`,
@@ -371,6 +421,21 @@ class Placement:
         return product(*sizing, *turning, translation(*v["translate"]))
 
 
+def _placed(wiring: Wiring, node: Node) -> Placement:
+    """How a node is placed, for reading only."""
+    return wiring.once(node, "placement", lambda: Placement(wiring, node))
+
+
+def _in_parent(wiring: Wiring, node: Node) -> Matrix:
+    """The matrix of a node in its parent, offset parent matrix included."""
+
+    def work() -> Matrix:
+        placed = _placed(wiring, node)
+        return multiply(placed.matrix(), placed.offset)
+
+    return wiring.once(node, "in parent", work)
+
+
 def _parent(wiring: Wiring, path: str) -> tuple[Node, str] | None:
     """The parent of the node at `path` with its path, None at the top."""
     if "->" in path:
@@ -398,9 +463,8 @@ def world_matrix(wiring: Wiring, node: Node, path: str) -> Matrix:
     found = list(IDENTITY)
     current: tuple[Node, str] | None = (node, path)
     while current is not None:
-        placed = Placement(wiring, current[0])
-        found = multiply(found, multiply(placed.matrix(), placed.offset))
-        if not placed.inherits:
+        found = multiply(found, _in_parent(wiring, current[0]))
+        if not _placed(wiring, current[0]).inherits:
             break
         current = _parent(wiring, current[1])
     return found
@@ -416,7 +480,7 @@ def plug_matrix(wiring: Wiring, attribute: Attribute) -> Matrix:
     assert spec is not None  # the caller found the plug by its spec
     short = spec.short_name
     if short in ("m", "im", "xm"):
-        found = Placement(wiring, node).matrix()
+        found = _placed(wiring, node).matrix()
     else:
         index = attribute._path[-1][1]
         if index is None or index[0] >= len(node.paths):
@@ -430,9 +494,7 @@ def plug_matrix(wiring: Wiring, attribute: Attribute) -> Matrix:
             # compute from this very matrix
             found = _parent_side(wiring, node, path)
         else:
-            placed = Placement(wiring, node)
-            # The parent matrix holds the offset parent matrix
-            found = multiply(placed.matrix(), above_node(wiring, placed, path))
+            found = world_matrix(wiring, node, path)
     return inverse(found) if short in _INVERSES else found
 
 
@@ -520,19 +582,41 @@ def nearest_angles(turn: Matrix, near: Sequence[float], order: int) -> list[floa
     """The angles of a rotation, of the two sets that give it the one
     nearer the angles `near`, each angle moved by whole turns to within a
     half turn of them."""
-    first, other = _angle_sets(turn, order)
 
-    def moved(angles: list[float]) -> list[float]:
-        found = []
-        for angle, aim in zip(angles, near):
-            whole = math.floor((aim - angle + math.pi) / (2 * math.pi))
-            found.append(whole * 2 * math.pi + angle)
-        return found
+    def moved(angle: float, aim: float) -> float:
+        whole = math.floor((aim - angle + math.pi) / (2 * math.pi))
+        return whole * 2 * math.pi + angle
 
-    first = moved(first)
+    return _nearest(*_angle_sets(turn, order), near, moved)
+
+
+def closest_angles(
+    angles: list[float], near: Sequence[float], order: int
+) -> list[float]:
+    """Angles that give the same rotation, as `nearest_angles` picks them,
+    but one a half turn away stays."""
+    other = [angle + math.pi for angle in angles]
+    middle = _TURNS[order][1]
+    other[middle] = math.pi - angles[middle]
+
+    def moved(angle: float, aim: float) -> float:
+        return angle - 2 * math.pi * round((angle - aim) / (2 * math.pi))
+
+    return _nearest(angles, other, near, moved)
+
+
+def _nearest(
+    first: list[float],
+    other: list[float] | None,
+    near: Sequence[float],
+    moved: Callable[[float, float], float],
+) -> list[float]:
+    """Of two sets of angles, the one nearer the angles `near`, each angle
+    `moved` by whole turns toward them."""
+    first = [moved(angle, aim) for angle, aim in zip(first, near)]
     if other is None:
         return first
-    other = moved(other)
+    other = [moved(angle, aim) for angle, aim in zip(other, near)]
     distance = sum(abs(a - b) for a, b in zip(other, near))
     if distance < sum(abs(a - b) for a, b in zip(first, near)):
         return other
@@ -615,6 +699,7 @@ def local_values(
     up for them and the scale pivot stays as it is. A matrix `given` to the
     node leaves the rotate pivot as it is too. A joint takes no shear, so it
     moves where one is needed."""
+    placed.check_joint()
     scale, shear, turn = decompose(matrix)
     angles = _own_angles(placed, turn)
     found = {"translate": list(matrix[12:15]), "rotate": angles, "scale": scale}
@@ -664,6 +749,7 @@ def joint_holder(
     when what is above it changes by no scale or shear."""
     if not placed.joint or not placed.inherits:
         return None
+    placed.check_joint()
     if placed.offset != IDENTITY:
         raise NotImplementedError(f"parent of the joint {placed.node.name}, offset")
     change = multiply(before, inverse(target or IDENTITY))

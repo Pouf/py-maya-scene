@@ -15,7 +15,6 @@ from ..data.command_flags import COMMAND_FLAGS
 from ..mel import number_literal, quote
 from ..models.reference_saving import Given, placeholder_value, write_placeholder
 from ..models.rename import _check_free
-from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
 from ..resolvers.default_nodes import STARTUP_NODES
 from ..resolvers.file_attributes import maya_year
@@ -39,6 +38,7 @@ from .attributes import (
     _passed,
     _plug,
     default_values,
+    elements_named,
     get_attr,
     holds,
     internal,
@@ -412,9 +412,14 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
     name, values = args[0], args[1:]
     if "." not in name:
         raise RuntimeError("setAttr: No attribute was specified.")
-    plugs = spread(wiring.names, (name,))
-    if len(plugs) > 1:
-        _set_several(wiring, strings(plugs), values, flags)
+    plugs = strings(spread(wiring.names, (name,)))
+    if len(plugs) == 1:
+        try:
+            plugs = elements_named(wiring, name) or plugs
+        except (TypeError, ValueError):
+            raise RuntimeError(f"setAttr: No object matches name: {name}") from None
+    if plugs != [name]:
+        _set_several(wiring, plugs, values, flags)
         return
     try:
         attribute = _plug(wiring.names, name)
@@ -481,8 +486,8 @@ def _check_shown(attribute: Attribute, name: str) -> None:
 def _set_several(
     wiring: Wiring, words: list[str], values: tuple[Any, ...], flags: dict[str, Any]
 ) -> None:
-    """`setAttr` of the plugs a pattern stands for, the numbers given shared
-    out in the order of the plugs."""
+    """`setAttr` of the plugs a pattern or a range of elements stands for, the
+    numbers given shared out in the order of the plugs."""
     plugs = [_plug(wiring.names, word) for word in words]
     if values and ("type" in flags or not all(_is_number(v) for v in values)):
         raise NotImplementedError(f"setAttr of {words[0]} and more with a type")
@@ -866,8 +871,7 @@ def convert_from(
     middle = scene._create_node(node_type, next_name(scene, node_type), None)
     middle.attr("cf").value = factor
     given = wiring.plug(f"{middle.name}.i")
-    record = scene._connect(source, given, False)
-    wiring.add(source, given, False, record)
+    wiring.connect(source, given)
     return wiring.plug(f"{middle.name}.o")
 
 
@@ -899,8 +903,7 @@ def link(
     stored, end = _stored(plug, source), _stored(other, destination)
     if conversion is not None:
         stored = convert_from(scene, wiring, stored, conversion)
-    record = scene._connect(stored, end, next_available)
-    wiring.add(stored, end, next_available, record)
+    wiring.connect(stored, end, next_available)
 
 
 def connect_attr(
@@ -1025,6 +1028,14 @@ def _kept(wiring: Wiring, element: Attribute) -> Any:
         raise NotImplementedError(f"disconnectAttr of {element}, which keeps its input")
     if spec is None or spec.kind == "message" or spec.kind in _ANY_KINDS:
         return None
+    if spec.short_name == "igt" and element.node.type == "blendShape":
+        # The geometry module sets attributes
+        from .geometry import target_kept
+
+        return target_kept(wiring, element)
+    if spec.short_name in ("ig", "orggeom") and is_a(element.node, "geometryFilter"):
+        # No file holds the geometry a deformer was given
+        return None
     # No edit holds the geometry of a shape
     kept = element.node._is_shape and not element.node.is_referenced
     if kept and spec.kind in _SHAPE_KINDS and _drivers(wiring, element):
@@ -1034,7 +1045,7 @@ def _kept(wiring: Wiring, element: Attribute) -> Any:
         # Maya leaves the shape as its source made it, a mesh without the
         # component tags of a creator
         given = history(wiring, element.node)
-        if given is None:
+        if given is None or given.creator is None or given.original is not None:
             raise NotImplementedError(
                 f"disconnectAttr of {element}, which keeps its {spec.kind}"
             )
@@ -1074,6 +1085,10 @@ def write_kept(element: Attribute, value: Any) -> None:
         from .geometry import keep_made
 
         keep_made(element.node, value)
+    elif element.spec is not None and element.spec.short_name == "igt":
+        from .geometry import keep_target
+
+        keep_target(element, value)
     elif isinstance(value, Given):
         index = element._path[-1][1]
         assert index is not None  # a placeholder is an element
@@ -1260,7 +1275,7 @@ def alias_attr(
             "Possibly because an attribute of that name already exists."
         )
     # A multi with an element per instance is named with its index
-    short = short_attribute_name(node.type, attribute, node._added_names)
+    short = node._short_name(attribute)
     target = _long_plug(node, instanced(plug_at(node, path, short)))
     aliases = {name: aliased for name, aliased in aliases.items() if aliased != target}
     aliases[alias] = target
@@ -1728,12 +1743,12 @@ def _added_of(names: Names, args: tuple[Any, ...]) -> tuple[Node, str, Attr | No
         raise ValueError(f"No object matches name: {name}")
     if not has_attribute(node, attribute):
         raise ValueError(f"No object matches name: {name}")
-    short = short_attribute_name(node.type, attribute, node._added_names)
+    short = node._short_name(attribute)
     return node, attribute, node._added_attr(short)
 
 
 def _is_added(node: Node, name: str) -> bool:
-    short = short_attribute_name(node.type, name, node._added_names)
+    short = node._short_name(name)
     return node._added(short) is not None
 
 
@@ -1772,10 +1787,8 @@ def query_attr(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> An
     (flag,) = flags
     _, attribute, attr = _added_of(names, args)
     if attr is None:
-        if flag == "exists":
-            raise NotImplementedError(f"addAttr query exists of {attribute}")
         # Maya tells nothing of an attribute of the node type
-        return None
+        return False if flag == "exists" else None
     at, data_types = _type_names(attr)
     numeric = data_types[-1] == "TdataNumeric"
     if flag == "exists":
@@ -1833,6 +1846,22 @@ def _enum_text(text: str) -> str:
     return ":".join(parts)
 
 
+def _limits_kept(attr: Attr, flags: dict[str, Any]) -> dict[str, Any]:
+    """The flags of `addAttr -edit` without the limit Maya ignores, one past
+    the other limit of the attribute. Two that cross are swapped."""
+    low, high = flags.get("minValue"), flags.get("maxValue")
+    if low is not None and high is not None:
+        if float(low) > float(high):
+            return dict(flags, minValue=high, maxValue=low)
+        return flags
+    dropped = None
+    if low is not None and attr.has(sc.MAXIMUM):
+        dropped = "minValue" if float(low) > float(attr.maximum or 0) else None
+    if high is not None and attr.has(sc.MINIMUM):
+        dropped = "maxValue" if float(high) < float(attr.minimum or 0) else None
+    return {name: value for name, value in flags.items() if name != dropped}
+
+
 def edit_attr(
     scene: Scene, names: Names, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> None:
@@ -1840,7 +1869,7 @@ def edit_attr(
     centimetres, radians and seconds."""
     check_flags("addAttr", flags, (*_ADD_FLAGS, *_HAS_LIMITS))
     if "indexMatters" in flags:
-        raise NotImplementedError("addAttr edit indexMatters")
+        raise RuntimeError("IndexMatters applies only to multi-attributes.")
     edited = {}
     for flag, value in flags.items():
         if flag in _EDITABLE:
@@ -1854,8 +1883,12 @@ def edit_attr(
         raise RuntimeError(
             f"'{attribute}' is not a dynamic attribute of node '{node.name}'."
         )
-    if _type_names(attr)[1][-1] != "TdataNumeric" and set(flags) - {"niceName"}:
-        raise NotImplementedError(f"addAttr edit of the limits of {attribute}")
+    if _type_names(attr)[1][-1] != "TdataNumeric":
+        if "hasMinValue" in flags or "hasMaxValue" in flags:
+            raise RuntimeError(_UNEDITABLE)
+        # Maya takes no notice of the limits and the default of the others
+        kept_flags = ("niceName", "category", "enumName")
+        flags = {flag: value for flag, value in flags.items() if flag in kept_flags}
     if "niceName" in flags:
         nice = str(flags["niceName"])
         attr = attr._replace(nice_name=nice, flags=_with(attr, sc.NICE_NAME, True))
@@ -1864,34 +1897,39 @@ def edit_attr(
             raise RuntimeError(
                 "The -en/-enumName flag is only valid with attributes of type enum."
             )
-        text = _enum_text(str(flags["enumName"]))
-        if not text:
-            raise NotImplementedError("addAttr edit with no enum names")
-        attr = attr._replace(enum_names=text, flags=_with(attr, sc.ENUM_NAMES, True))
+        text = _enum_text(str(flags["enumName"])) if flags["enumName"] else ""
+        attr = attr._replace(
+            enum_names=text or None, flags=_with(attr, sc.ENUM_NAMES, bool(text))
+        )
         # The limits widen to the new fields
-        values = _enum_fields(text)
+        values = list(_enum_fields(text)) if text else []
         if attr.minimum is not None:
-            attr = attr._replace(minimum=min(attr.minimum, *values))
+            attr = attr._replace(minimum=min([attr.minimum, *values]))
         if attr.maximum is not None:
-            attr = attr._replace(maximum=max(attr.maximum, *values))
+            attr = attr._replace(maximum=max([attr.maximum, *values]))
     for flag, field, bit in (
         ("hasMinValue", "minimum", sc.MINIMUM),
         ("hasMaxValue", "maximum", sc.MAXIMUM),
     ):
-        if flags.get(flag):
-            # Maya drops the maximum for `-hasMaxValue true`
-            raise NotImplementedError(f"addAttr edit {flag} on")
-        if flag in flags and field == "minimum":
-            attr = attr._replace(minimum=None, flags=_with(attr, bit, False))
-        elif flag in flags:
-            attr = attr._replace(maximum=None, flags=_with(attr, bit, False))
+        if flag not in flags:
+            continue
+        # Maya takes away a limit that is there and gives 0 to one that is
+        # not, whether the flag is on or off
+        given = not attr.has(bit)
+        switched = _with(attr, bit, given)
+        if field == "minimum":
+            attr = attr._replace(minimum=0.0 if given else None, flags=switched)
+        else:
+            attr = attr._replace(maximum=0.0 if given else None, flags=switched)
     if "category" in flags:
-        if attr.categories:
-            raise NotImplementedError(f"addAttr edit of the categories of {attribute}")
-        categories = tuple(strings((flags["category"],)))
+        categories = list(attr.categories or ())
+        for category in strings((flags["category"],)):
+            if category not in categories:
+                categories.append(category)
         attr = attr._replace(
-            categories=categories, flags=_with(attr, sc.CATEGORIES, True)
+            categories=tuple(categories), flags=_with(attr, sc.CATEGORIES, True)
         )
+    flags = _limits_kept(attr, flags)
     default = float(attr.default or 0)
     for flag, (field, bit) in _ADD_LIMITS.items():
         if flag not in flags:
@@ -1906,27 +1944,31 @@ def edit_attr(
             attr = attr._replace(soft_minimum=number)
         else:
             attr = attr._replace(soft_maximum=number)
-        # A hard limit past the default takes the default along
-        if flag == "minValue" and default < number:
-            default = number
-        if flag == "maxValue" and default > number:
-            default = number
     low = attr.minimum if attr.has(sc.MINIMUM) else None
     high = attr.maximum if attr.has(sc.MAXIMUM) else None
-    if low is not None and high is not None and low > high:
-        raise NotImplementedError("addAttr edit of limits that cross")
+    # A hard limit past the default takes the default along, the low one when
+    # both are given
+    if low is not None and "minValue" in flags and default < low:
+        default = low
+    if high is not None and "maxValue" in flags and default > high:
+        default = low if low is not None and "minValue" in flags else high
     if "defaultValue" in flags:
-        given = float(flags["defaultValue"])
+        if attr.has(sc.MULTI):
+            raise RuntimeError(
+                "The default value of multi-attributes cannot be changed."
+            )
+        asked = float(flags["defaultValue"])
         # Maya ignores a default past the limits
-        if (low is None or given >= low) and (high is None or given <= high):
-            default = given
+        if (low is None or asked >= low) and (high is None or asked <= high):
+            default = asked
     kept = None
     if default != float(attr.default or 0):
-        if attr.has(sc.MULTI):
+        if attr.has(sc.MULTI) and node.attr(attribute)._element_indices():
             raise NotImplementedError(f"addAttr edit of the default of {attribute}")
         # The plug keeps the value it had, which a file stores once it is
         # not the default
-        kept = node.attr(attribute).value
+        if not attr.has(sc.MULTI):
+            kept = node.attr(attribute).value
     flags_bytes = _with(attr, sc.DEFAULT, bool(default))
     attr = attr._replace(default=default or None, flags=flags_bytes)
     scene._edit_attribute(node, attr)
@@ -1945,6 +1987,7 @@ def delete_attr(
             for node in plugs
             for name in strings((flags["attribute"],))
         ]
+    going: list[tuple[Node, Attribute]] = []
     for text in plugs:
         node_name, _, name = text.partition(".")
         node, path = wiring.names.one(node_name)
@@ -1969,15 +2012,21 @@ def delete_attr(
             )
         if locked(wiring, attribute):
             raise RuntimeError(f"'{text}' is locked and may not be removed.\n{nothing}")
-        if added.used_as_filename:
-            raise NotImplementedError(f"deleteAttr of {text}, which holds a file name")
+        if any(n is node and a._path == attribute._path for n, a in going):
+            raise NotImplementedError(f"deleteAttr of {text}, named twice")
+        _links(wiring, node, attribute)
+        going.append((node, attribute))
+    # Maya deletes none when it refuses one
+    for node, attribute in going:
         _drop_attribute(scene, wiring, node, attribute)
 
 
-def _drop_attribute(
-    scene: Scene, wiring: Wiring, node: Node, attribute: Attribute
-) -> None:
-    """Remove an attribute a node's file adds, with its connections."""
+def _links(
+    wiring: Wiring, node: Node, attribute: Attribute
+) -> list[tuple[int, Attribute, bool]]:
+    """The connections of an attribute and of what is under it, by place,
+    with the plug each drives and whether that is the attribute's. Refused
+    for one into a locked plug, which would stay."""
     cut = []
     for position, source, destination in wiring.entries(node):
         ends = []
@@ -1993,7 +2042,14 @@ def _drop_attribute(
                 f"'{wiring.name(destination)}'.  Destination is locked."
             )
         cut.append((position, driven, ends[1]))
-    for position, driven, own in cut:
+    return cut
+
+
+def _drop_attribute(
+    scene: Scene, wiring: Wiring, node: Node, attribute: Attribute
+) -> None:
+    """Remove an attribute a node's file adds, with its connections."""
+    for position, driven, own in _links(wiring, node, attribute):
         # The plug that goes has no value to keep
         _unwire(scene, wiring, position, driven, keep=not own)
     scene._remove_attribute(node, attribute)

@@ -55,6 +55,22 @@ _FPS = {
 _RATE = re.compile(r"([0-9]+(?:\.[0-9]+)?)fps")
 
 
+# The parts of a degree `convertUnit` knows, minutes and seconds of arc
+_ARCS = {"min": math.pi / 10800, "sec": math.pi / 648000}
+
+
+def unit_size(name: str) -> tuple[str, float] | None:
+    """The kind of a unit of length or angle, `linear` or `angle`, and its
+    size in centimetres or radians, None for another word."""
+    short = short_unit_name(name)
+    if short in _CENTIMETRES:
+        return "linear", _CENTIMETRES[short]
+    for table in (_RADIANS, _ARCS):
+        if short in table:
+            return "angle", table[short]
+    return None
+
+
 def short_unit_name(name: str) -> str:
     """The short name of a linear or angle unit given by either name (`meter` > `m`)."""
     for names in (LINEAR_NAMES, ANGLE_NAMES):

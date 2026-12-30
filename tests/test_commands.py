@@ -14,7 +14,7 @@ import pytest
 
 import py_maya_scene
 from py_maya_scene.binary import geometry as geo
-from py_maya_scene.commands import geometry_edits, references
+from py_maya_scene.commands import nurbs, references
 from py_maya_scene.data.command_flags import COMMAND_FLAGS
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
@@ -30,13 +30,14 @@ SESSION_PLUG = re.compile(r"defaultShaderList1\.shaders\[[0-9]+\]")
 # The flags of `referenceQuery` that list the edits of a reference
 LISTED_EDITS = ("editStrings", "editNodes", "editAttrs")
 # Maya lists the connections of a plug, and so the members of a set, in an
-# order files do not give
+# order files do not give. It lists files in one of its own
 UNORDERED = (
     "listConnections",
     "connectionInfo",
     "sets",
     "editDisplayLayerMembers",
     "listHistory",
+    "filePathEditor",
 )
 # Maya gives the data type of an added compound twice in a `.mb` file, once
 # in a `.ma` one
@@ -145,6 +146,8 @@ def _of_set(scene: py_maya_scene.Scene, call: dict[str, Any]) -> bool:
 # Numbers Maya computes from several others, which may differ from ours in
 # their last bits: matrices, places in the world and what moving a node sets
 COMPUTED = re.compile(r"atrix\b|atrix\[")
+# The points of curves, surfaces and lattices
+POINTS = re.compile(r"\.(cv|ep|cp|pt|controlPoints)\[")
 # Nodes of Maya's session that patterns find too and no file holds
 HIDDEN = re.compile(r"\w+Filter\d*|selectionListOperator\d+|internal_\w+Shader")
 # The plugs a constraint drives, computed too in a scene that has some
@@ -159,10 +162,11 @@ MOVING = (
     "bakeResults",
     "lattice",
     "circle",
+    "filterCurve",
 )
 ZERO = re.compile(r"-0\.0(?![0-9e])")
 # Skin weights Maya spreads over influences in another order of operations
-WEIGHING = ("skinPercent", "skinCluster")
+WEIGHING = ("skinPercent", "skinCluster", "expression")
 
 
 def _moving(call: dict[str, Any]) -> bool:
@@ -190,8 +194,15 @@ def _tweaking(call: dict[str, Any]) -> bool:
 
 
 # Numbers Maya computes from the points of meshes, which it holds as 32 bit
-# floats, from the UVs a `.ma` writes with fewer digits, and tangent angles
-SINGLE = ("pointPosition", "polyEvaluate", "exactWorldBoundingBox", "keyTangent")
+# floats, from the UVs a `.ma` writes with fewer digits, tangent angles and
+# lengths, which it adds up from pieces
+SINGLE = (
+    "pointPosition",
+    "polyEvaluate",
+    "exactWorldBoundingBox",
+    "keyTangent",
+    "arclen",
+)
 
 
 def _close(want: Any, got: Any, tolerance: float = 1e-9) -> bool:
@@ -232,8 +243,9 @@ def _computed(call: dict[str, Any]) -> bool:
     if call["flags"].get("eval") or call["flags"].get("time") is not None:
         # Values of curves between keys
         return True
+    words = json.dumps(call["args"])
     return call["command"] == "getAttr" and bool(
-        COMPUTED.search(json.dumps(call["args"]))
+        COMPUTED.search(words) or POINTS.search(words)
     )
 
 
@@ -249,6 +261,9 @@ def _agrees(
         return kind == "error" and got == call["error"][0]
     if kind != "result":
         return False
+    if "NaN" in json.dumps(call["result"]):
+        # Maya 2022 gives what the memory held for a hue out of range
+        return True
     # Paths are stored with the variable Maya saved them with, or shown whole
     text = json.dumps(call["result"]).replace("$PY_MAYA_SAMPLES", folder)
     want = json.loads(SESSION_PLUG.sub("*", text))
@@ -256,15 +271,19 @@ def _agrees(
     got = json.loads(SESSION_PLUG.sub("*", got))
     if call["command"] == "ls" and call["flags"].get("selection") and want:
         want = [name for name in want if not HIDDEN.fullmatch(str(name))]
+    if call["command"] == "evaluationManager" and isinstance(want, list):
+        # The rest tells whether the session evaluated something before
+        want, got = want[:1], got[:1]
     if call["command"] == "referenceQuery":
         # Maya goes by the first connection each plug had in the session
         unordered = any(call["flags"].get(flag) for flag in LISTED_EDITS)
+    paired = call["flags"].get("connections") or call["flags"].get("withAttribute")
     if (
         (unordered or call["command"] in UNORDERED)
         and isinstance(want, list)
         and isinstance(got, list)
     ):
-        size = 2 if call["flags"].get("connections") else 1
+        size = 2 if paired else 1
         return _groups(got, size) == _groups(want, size)
     if close or _computed(call):
         return _close(want, got, max(close, _tolerance(call)))
@@ -532,52 +551,78 @@ SESSION_2022 = {
 }
 REFUSED = {
     "curves": [
-        "set a weight",
-        "delete what drives a plug, a node of its own",
         "delete what drives a plug, a node with inputs",
         "delete what drives a plug, a keyed node",
         "key a plug driven through its compound",
         "cut a weighted curve by option",
         "cut and close the gap",
+        "paste a part of a curve, scaled",
+        "paste a part of a curve, fitted",
     ],
-    "layers": ["delete the base layer"],
+    "deps": [],
+    "layers": [],
     "rig": [
         "scaleConstraint staged then turned 1",
         "scaleConstraint staged on two targets 1",
         "list an aliased multi with no multi flag",
         "list history through every connection",
+        "list every connection by levels",
         "about the API version",
-        "delete every joint of a skin",
+        "disconnect a skinned mesh",
+        "remove an influence with normalizeWeights 2",
     ],
     "points": [
-        "duplicate with input connections",
         "create a colour set on a skinned mesh",
+        "reorderDeformers bs ta cu",
+        "an expression with a condition, b.tx = sqrt(a.tx > 1 ? 4 : 9);",
+        "an expression with a condition, b.tx = abs(3); "
+        "b.ty = abs(a.tx > 1 ? 4 : 9); b.tz = 5;",
+        "an expression with a condition, float $i = 3.5; "
+        "while ($i) { b.tx = b.tx + 1; $i = $i - 1; }",
         "instance then parent under a node",
         "instance a mesh with shaded faces",
         "instance then parent relative",
         "list an ordered selection with components",
         "parent a transform under a second one",
         "parent a shape twice under a transform",
-        "remove an instance of a shape",
-        "remove the first instance of a shape",
-        "remove the only parent of a shape",
         "remove an instance made of a transform",
         "reorder next to an instance",
         "smooth a curve for display",
         "delete the history of a driven cube",
-        "delete the history of a skinned mesh",
-        "freeze a cube with history",
         "freeze an instance",
         "freeze a rotation driven whole",
         "rotate vertices before and after their node",
         "instance a joint with no child",
         "add a parent to nodes of the world and of a group",
+        "move UVs of a mesh with a creator",
+        "scale vertices with history",
+        "centers in the world",
+        "values of matrix nodes",
+        "values of quaternion nodes",
+        "take a mesh from its first deformer",
+        "duplicate with the nodes above",
+        "list history by levels",
+        "duplicate animated nodes with what drives them",
+        "animate points",
+        "duplicate a deformed lattice",
+        "duplicate a lattice",
+        "frozen deformed shapes",
+        "move points of deformed shapes",
+        "move points of a made curve",
+        "cluster tweaked curves",
+        "deform tweaked curves",
     ],
-    "instances": ["select components of a second instance"],
-    "refedits": ["remove a connection edit"],
+    "instances": [],
+    "refedits": [
+        "remove a connection edit",
+    ],
     "refs_nested": [],
-    "stage": ["move nodes between references and the scene"],
-    "underworld": ["walk from a curve on a surface"],
+    "stage": [
+        "move nodes between references and the scene",
+    ],
+    "underworld": [
+        "walk from a curve on a surface",
+    ],
     "names": [
         "connect a name of two",
         "create an unknown type",
@@ -589,10 +634,7 @@ REFUSED = {
         "turn relative names on in a namespace",
         "name the colour spaces",
         "name a colour space Maya lacks",
-        "make a sound",
         "make sounds with no file",
-        "change a sound",
-        "evaluate in parallel",
         "evaluate in a mode Maya lacks",
         "leave a constraint no weight nor rest position",
     ],
@@ -600,8 +642,6 @@ REFUSED = {
         "connect in a loop",
         "connect a compound to a number",
         "connect a message to a number",
-        "connect to an output",
-        "connect an output",
         "expression on a missing object",
         "add a proxy of a compound",
         "deform a mesh with components in sets",
@@ -613,6 +653,8 @@ REFUSED = {
         "matrix of a computed plug",
     ],
 }
+# Those refused in Maya 2022 only, which lacks the nodes
+REFUSED_2022 = {"points": ["values of mathematics nodes"]}
 
 
 ELEMENT = re.compile(r"\[[0-9]+\]")
@@ -635,6 +677,17 @@ def _read_again(call: dict[str, Any], got: Any) -> tuple[dict[str, Any], Any]:
     return call, got
 
 
+LOOSE = (
+    "cluster",
+    "group",
+    "lattice",
+    "makeIdentity",
+    "polyEditUV",
+    "polyMoveVertex",
+    "polySphere",
+)
+
+
 def _differing(
     scene: py_maya_scene.Scene,
     calls: list[dict[str, Any]],
@@ -649,18 +702,22 @@ def _differing(
     different = []
     made = (edits or []) + calls
     close = 0.0
+    weighed = False
     for call in made:
         if call["command"] in WEIGHING and not call["flags"].get("query"):
             close = 1e-12
     if any(_moving(call) for call in made):
         close = 1e-9
     for call in made:
-        loose = call["command"] in ("group", "polySphere", "makeIdentity")
+        loose = call["command"] in LOOSE
         if loose or _tweaking(call) or call["flags"].get("centerPivots"):
             # Pivots at the center of a box, the points of spheres and those of
-            # frozen or moved meshes come from 32 bit float math Maya rounds
-            # otherwise
+            # frozen, moved or deformed shapes come from 32 bit float math Maya
+            # rounds otherwise
             close = 1e-6
+        if call["command"] == "skinCluster" and call["args"]:
+            # So do weights by the distance to a joint
+            weighed = weighed or not {"query", "edit"} & set(call["flags"])
     # Selecting a set selects its members, in an order files do not give
     members = False
     for call in calls:
@@ -680,6 +737,11 @@ def _differing(
         selected = members and call["flags"].get("selection")
         unordered = _of_set(scene, call) or bool(selected)
         near = max(close, _given(call, constrained))
+        if call["command"] == "xform" and ".vtx[" in str(call["args"]):
+            # Vertices deformers moved, 32 bit floats
+            near = max(near, 1e-6)
+        if weighed and call["command"] == "skinPercent":
+            near = max(near, 1e-6)
         if not _agrees(call, kind, got, folder, unordered, near):
             text = json.dumps(call)[:300]
             different.append(f"{stage}: {text} gave {kind} {json.dumps(got)[:300]}")
@@ -710,10 +772,19 @@ SELECTING = ("listRelatives", "listConnections", "listAttr", "lockNode", "filter
 
 # Cases whose answers Maya does not save, the values set on plugs a connection
 # drives, which last until Maya computes them, the input a driven key loses,
-# the numbers of the elements of a set, which it gives again, that a plug of an
+# the numbers of the members of a set or a layer, which it gives again, that a plug of an
 # unloaded reference drives another one, the place of a node among those of
-# references, and the copy numbers of a file referenced twice.
+# references, the copy numbers of a file referenced twice, and the components
+# selected.
 UNSAVED = {
+    "filter curves with other keys selected",
+    "filter a range of some curves",
+    "count selected components with no flag",
+    "select corners",
+    "hide a node whose visibility is animated",
+    "take a plug out of a layer",
+    "take a rotation out of a layer",
+    "take rotations out of a layer",
     "animated",
     "animated time",
     "move a driven node",
@@ -745,7 +816,9 @@ def _of_session(call: dict[str, Any]) -> bool:
         return True
     if call["command"] == "undoInfo":
         return True
-    if call["command"] == "polyEvaluate" and not call["args"]:
+    if call["command"] == "keyframe" and call["flags"].get("selected"):
+        return True
+    if call["command"] in ("polyEvaluate", "polyEditUV") and not call["args"]:
         return True
     if call["command"] == "polyEvaluate" and "Component" in str(call["flags"]):
         # The components selected
@@ -892,7 +965,11 @@ def test_edits_answer_like_maya(path: Path, extension: str) -> None:
     and the file it converts to answering what Maya answered after it."""
     refused, different = _replay_edits(path, extension)
     assert different == []
-    assert refused == REFUSED[path.name.replace(".edits.json", "")]
+    scene = path.name.replace(".edits.json", "")
+    expected = REFUSED[scene]
+    if path.parent.name == "maya2022":
+        expected = expected + REFUSED_2022.get(scene, [])
+    assert sorted(refused) == sorted(expected)
 
 
 @pytest.mark.parametrize("extension", FORMATS)
@@ -1319,9 +1396,8 @@ def test_refused_edits_write_nothing() -> None:
     """An edit a command refuses leaves the file as it was, whatever the
     command would have made first."""
     refusals: tuple[tuple[str, str, tuple[str, ...], dict[str, Any]], ...] = (
-        ("points", "duplicate", ("skinned",), {}),
+        ("rig", "duplicate", ("body",), {"upstreamNodes": True}),
         ("points", "createDisplayLayer", ("nope",), {"name": "broken"}),
-        ("points", "group", ("skinned",), {}),
         ("rig", "aimConstraint", ("leader", "limited"), {"worldUpType": "object"}),
         ("rig", "blendShape", ("bump", "blob"), {"origin": "user"}),
         (
@@ -1372,12 +1448,79 @@ def test_session_commands_answer_as_a_batch_session(tmp_path: Path) -> None:
     assert Path(folder) == Path(tempfile.gettempdir())
 
 
+def test_baked_shapes_store_no_tweaks(tmp_path: Path) -> None:
+    """Maya finds no point in a curve that has tweaks next to its points and
+    no history."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "points.ma")
+    cmds = scene.cmds
+    cmds.cluster("wavy")
+    cmds.move(1, 1, 1, "wavy.cv[1]", relative=True)
+    cmds.cluster("cageLattice")
+    cmds.move(1, 2, 3, "cageLattice.pt[1][1][0]", relative=True)
+    cmds.delete("wavy", "cageLattice", constructionHistory=True)
+    scene.save_as(tmp_path / "baked.ma")
+    again = py_maya_scene.parse(tmp_path / "baked.ma")
+    for name in ("wavy|curveShape1", "cageLatticeShape"):
+        stored = [attribute.name for attribute in again.node(name).attributes]
+        assert "cp" not in stored
+        assert "tw" not in stored
+    points = again.cmds.xform(
+        "wavy.cv[1]", query=True, objectSpace=True, translation=True
+    )
+    assert points == pytest.approx([11, 9, 1], abs=1e-6)
+
+
+def test_baked_mesh_keeps_its_tweaks_in_a_mb(tmp_path: Path) -> None:
+    """A mesh record after the tweaks has the name Maya reads them with."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "points.mb")
+    cmds = scene.cmds
+    cmds.polyCube(name="box")
+    cmds.move(0, 1, 0, "box.vtx[0]", relative=True)
+    cmds.makeIdentity("box", apply=True)
+    cmds.move(0, 0, 1, "box.vtx[1]", relative=True)
+    cmds.delete("box", constructionHistory=True)
+    scene.save_as(tmp_path / "baked.mb")
+    data = (tmp_path / "baked.mb").read_bytes()
+    records = data[data.index(b"boxShape\x00") :]
+    assert records.index(b"pt[0:1]\x00") < records.index(b"MESH")
+    mesh = records[records.index(b"MESH") :][:40]
+    assert b"ci\x00" in mesh
+
+
 def test_periodic_surface_points_repeat() -> None:
     """A surface closed along v stores its first three rows again at the
     end, which follow the points they repeat."""
     points = [0.0] * (4 * 11 * 3)
     tube = geo.NurbsSurface(3, 3, 1, 8, 0, 2, False, 3, [], [], points, b"N")
-    assert geometry_edits._repeats(tube, 1 * 11 + 2) == [13, 21]
-    assert geometry_edits._repeats(tube, 1 * 11 + 5) == [16]
+    assert nurbs.repeats(tube, 1 * 11 + 2) == [13, 21]
+    assert nurbs.repeats(tube, 1 * 11 + 5) == [16]
     ring = tube._replace(form_u=2, spans_u=4, degree_u=3, form_v=0)
-    assert geometry_edits._repeats(ring, 2 * 11 + 5) == [27, 6 * 11 + 5]
+    assert nurbs.repeats(ring, 2 * 11 + 5) == [27, 6 * 11 + 5]
+
+
+def test_deleted_attribute_leaves_the_file_table(tmp_path: Path) -> None:
+    """The externalContentTable lists the path of an added attribute, which
+    goes with it."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "deps.ma", load_references=False)
+    cmds = scene.cmds
+    holder = cmds.ls(type="file")[0]
+    cmds.addAttr(holder, longName="pic", dataType="string", usedAsFilename=True)
+    cmds.setAttr(f"{holder}.pic", "C:/pic.png", type="string")
+    scene.save_as(tmp_path / "with.ma")
+    text = (tmp_path / "with.ma").read_text(encoding="cp1252")
+    row = rf"\"{holder}\" \"fileTextureName\""
+    assert text.count(row) == 1
+    text = text.replace(row, rf"\"{holder}\" \"pic\"")
+    (tmp_path / "with.ma").write_text(text, encoding="cp1252")
+    scene = py_maya_scene.parse(tmp_path / "with.ma", load_references=False)
+    scene.cmds.deleteAttr(f"{holder}.pic")
+    scene.save_as(tmp_path / "without.ma")
+    assert "pic" not in (tmp_path / "without.ma").read_text(encoding="cp1252")
+
+
+def test_matrix_answers_are_copies() -> None:
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "points.ma").cmds
+    cmds.createNode("multMatrix", name="chain")
+    before = cmds.getAttr("chain.matrixSum")
+    before[12] = 99.0
+    assert cmds.getAttr("chain.matrixSum")[12] == 0
