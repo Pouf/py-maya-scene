@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """Record the attributes `listAttr -settable` leaves out for each node type
-(`maya<version>_settable.jsonl`).
+and those `listAttr -array` lists (`maya<version>_settable.jsonl`).
 
     "C:/Program Files/Autodesk/Maya2025/bin/mayapy.exe" scripts/mayapy/dump_settable.py build/schema
 
-Maya keeps whether an attribute is settable with the attribute, and no
-other query tells it, so a node of each type is created and asked. Only the
+Maya keeps whether an attribute is settable or an array with the attribute,
+and no other query tells it, so a node of each type is created and asked. Only the
 types `dump_node_creation.py` created with no error are tried, from its
-`maya<version>_nodes.jsonl`. One JSON line per node type, the short names
-left out, inherited ones included. A run resumes after the last type
+`maya<version>_nodes.jsonl`. One JSON line per node type, the short names,
+inherited ones included. A run resumes after the last type
 started and skips it. Run the script again until it prints `settable done`.
 Runs under Python 2.7 (Maya 2018).
 """
@@ -38,9 +38,7 @@ def created_types(path):
     return found
 
 
-def left_out(node_type):
-    cmds.file(new=True, force=True)
-    node = cmds.createNode(node_type)
+def left_out(node):
     settable = set(cmds.listAttr(node, settable=True, shortNames=True) or [])
     found = []
     for name in cmds.listAttr(node, shortNames=True) or []:
@@ -65,7 +63,10 @@ with io.open(path, "ab") as handle:
         handle.flush()
         entry = {"type": node_type}
         try:
-            entry["unsettable"] = left_out(node_type)
+            cmds.file(new=True, force=True)
+            node = cmds.createNode(node_type)
+            entry["unsettable"] = left_out(node)
+            entry["arrays"] = cmds.listAttr(node, array=True, shortNames=True) or []
         except Exception as error:
             entry["error"] = "%s %s" % (type(error).__name__, str(error).strip())
         handle.write(json.dumps(entry, sort_keys=True).encode("ascii") + b"\n")

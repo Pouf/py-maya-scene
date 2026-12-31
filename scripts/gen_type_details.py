@@ -61,17 +61,19 @@ def details_text(attributes: dict[str, dict[str, Any]]) -> str:
     return json.dumps(kept, separators=(",", ":")) if kept else ""
 
 
-def mark_unsettable(
+def mark(
     details: dict[str, dict[str, dict[str, Any]]],
     parents: dict[str, str],
     lines: list[str],
+    key: str,
+    flag: str,
 ) -> None:
-    """Add the flag `n` to the attributes `listAttr -settable` leaves out, on
-    the type that declares each. Every node type lists the attributes it
-    inherits, so a type says the same of them as its parents."""
+    """Add a flag to the attributes listed under `key`, on the type that
+    declares each. Every node type lists the attributes it inherits, so a
+    type says the same of them as its parents."""
     for line in lines:
         entry = json.loads(line)
-        for listed in entry.get("unsettable", ()):
+        for listed in entry.get(key, ()):
             # An attribute under a multi is listed after its multis
             short_name = listed.rpartition(".")[2]
             current: str | None = entry["type"]
@@ -80,8 +82,8 @@ def mark_unsettable(
             if current is None:
                 continue
             found = details[current][short_name]
-            if "n" not in found.get("f", ""):
-                found["f"] = found.get("f", "") + "n"
+            if flag not in found.get("f", ""):
+                found["f"] = found.get("f", "") + flag
 
 
 def base_name(name: str) -> str:
@@ -199,7 +201,8 @@ def main(paths: list[str]) -> None:
         settable = Path(f"{path}_settable.jsonl")
         if settable.exists():
             lines = settable.read_text(encoding="ascii").splitlines()
-            mark_unsettable(dump["details"], parents, lines)
+            mark(dump["details"], parents, lines, "unsettable", "n")
+            mark(dump["details"], parents, lines, "arrays", "a")
         details = {}
         for name, attributes in dump["details"].items():
             details[name] = details_text(attributes)
