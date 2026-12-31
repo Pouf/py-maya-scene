@@ -311,6 +311,8 @@ def import_nodes(
         node._changes = None
     for link in source.connections():
         record = main.add_connection(link.source, link.destination, link.next_available)
+        if link.locked:
+            record.set_locked(True)
         scene._index_link(record)
     for relationship in source.relationships():
         main.add_relationship(relationship.kind, relationship.node, relationship.plugs)

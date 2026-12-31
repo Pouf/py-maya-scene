@@ -229,7 +229,7 @@ def _plain(scene: Scene, node: Node | None) -> bool:
     while node is not None:
         if node.type not in ("transform", "joint"):
             return False
-        driven = scene._driven_plugs(node)
+        driven = [plug for plug, _ in scene._driven_plugs(node)]
         for name, rest in _PLACING.items():
             if name == "jo" and node.type != "joint":
                 continue

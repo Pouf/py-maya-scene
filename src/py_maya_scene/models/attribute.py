@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from typing import Iterable
 
     from ..resolvers.attribute_specs import AttributeSpec
-    from ..storage.base import AttributeRecord, AttributeValue
+    from ..storage.base import AttributeRecord, AttributeValue, ConnectionRecord
     from .node import Node
 
 # Mesh vertices, edges, faces and normals, which `.mb` keeps in the mesh's
@@ -682,11 +682,12 @@ class Attribute:
                 values.append(self._convert(sources[-1][2], child_spec.kind, internal))
         return tuple(values)
 
-    def _write(self, value: Any, kept: bool = False) -> None:
+    def _write(self, value: Any, kept: bool = False, bounded: bool = True) -> None:
         """Store a value with no lock or connection check, as a plug keeps
         the value its source gave once disconnected. `kept` is for an
         element of a multi the node keeps that files store all the same, the
-        ids of a layer manager."""
+        ids of a layer manager. Not `bounded` takes a number out of the
+        attribute's limits, as commands with checks of their own do."""
         spec = self._spec
         if spec is not None and not spec.storable:
             raise ValueError(f"{self} is not stored, Maya computes it")
@@ -733,7 +734,7 @@ class Attribute:
         for position, key in enumerate(sorted(numbers)):
             change = numbers[key] != reads[position]
             files[key] = self._to_file(
-                numbers[key], number_specs[position], internal, change
+                numbers[key], number_specs[position], internal, change and bounded
             )
             if change:
                 changed.append(key)
@@ -1087,7 +1088,7 @@ class Attribute:
 
     def _is_connected(self) -> bool:
         """Whether a connection drives the attribute, one of its parents or children."""
-        for attribute in self.node.scene._driven_plugs(self.node):
+        for attribute, _ in self.node.scene._driven_plugs(self.node):
             if _overlap(self._path, self.node._plug_path(attribute)):
                 return True
         return False
@@ -1139,7 +1140,18 @@ class Attribute:
     @property
     def locked(self) -> bool:
         """True when the attribute or one of its compound or multi parents is locked."""
-        return any(self._stated_flags()[0].values())
+        return self._lock_level() > 0
+
+    def _lock_level(self) -> int:
+        """The length of the path of what locks the attribute, itself first
+        and then its closest parent, 0 when nothing does."""
+        levels = [level for level, on in self._stated_flags()[0].items() if on]
+        for name, record in self.node.scene._driven_plugs(self.node):
+            if record.locked and not record.next_available:
+                path = self.node._plug_path(name)
+                if path == self._path[: len(path)]:
+                    levels.append(len(path))
+        return max(levels, default=0)
 
     @locked.setter
     def locked(self, value: bool) -> None:
@@ -1173,6 +1185,15 @@ class Attribute:
         on = _flag(value)
         self._set_flags(RecordFlags(None, False if on else None, on))
 
+    def _link(self, levels: int) -> ConnectionRecord | None:
+        """The connection into the plug the first `levels` of the path name,
+        which holds its lock when it has one."""
+        path = self._path[:levels]
+        for name, record in self.node.scene._driven_plugs(self.node):
+            if self.node._plug_path(name) == path and not record.next_available:
+                return record
+        return None
+
     def _current_flags(self) -> RecordFlags:
         """The attribute's own lock, keyable and channel box states, the spec's
         where no record states them."""
@@ -1182,7 +1203,9 @@ class Attribute:
             keyable = spec is not None and spec.keyable
         if channel_box is None:
             channel_box = spec is not None and spec.channel_box
-        return RecordFlags(locks.get(len(self._path), False), keyable, channel_box)
+        link = self._link(len(self._path))
+        lock = locks.get(len(self._path), False) or (link is not None and link.locked)
+        return RecordFlags(lock, keyable, channel_box)
 
     def _set_flags(self, flags: RecordFlags) -> None:
         if self._spec is None:
@@ -1218,10 +1241,19 @@ class Attribute:
         if self.node.is_referenced:
             self.node._note_flags(self, current, state)
         self.node.scene._before_edit()
+        link = self._link(len(self._path))
+        on_link = link is not None and not self.node.is_referenced
+        if link is not None and flags.locked is not None:
+            if on_link or not flags.locked:
+                link.set_locked(flags.locked)
+            if on_link and flags.locked:
+                flags = flags._replace(locked=None)
         for record in records:
             record.set_flags(flags)
-        if not records or self._current_flags() != state:
+        if self._current_flags() != state:
             # A flags record of its own with the whole state. No record holds
             # the plug, or the records cannot hold the flag, like a lock on a
             # size record or keyable off on a `.mb` data record
+            if on_link:
+                state = state._replace(locked=False)
             self._add_record_with(None, state)

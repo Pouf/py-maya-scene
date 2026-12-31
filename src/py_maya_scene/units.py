@@ -80,6 +80,29 @@ def short_unit_name(name: str) -> str:
     return name
 
 
+# A number with the unit it carries, as flags take it
+_MEASURED = re.compile(r"([-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[-+]?[0-9]+)?)([a-z]*)")
+
+
+def measured(units: Units, text: str, kind: str) -> float | None:
+    """`text` (`5cm`, `1sec` or a plain number) in scene units, `kind` being
+    `linear`, `angle` or `time`, None when it is no such measure."""
+    match = _MEASURED.fullmatch(text)
+    if match is None:
+        return None
+    number, unit = float(match.group(1)), match.group(2)
+    if not unit:
+        return number
+    if kind == "time":
+        if unit not in _FPS:
+            return None
+        return number / _FPS[unit] * frames_per_second(units.time)
+    size = unit_size(unit)
+    if size is None or size[0] != kind:
+        return None
+    return number * size[1] / units.size(kind)
+
+
 def scene_value(value: float, kind: str | None, size: float) -> float:
     """`value` from internal units to the scene's, `size` being `Units.size(kind)`.
     Maya multiplies lengths and angles by the inverse of their unit, which can

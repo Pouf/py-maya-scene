@@ -83,7 +83,8 @@ class Told(NamedTuple):
     has the node of that plug and the namespace its names are relative to in
     the file. `named` is the strings of the edit of such a file before the
     nodes are told where they are, and `locked` is for a connection the scene
-    makes into a locked plug."""
+    makes into a locked plug. `holder` is the reference node that holds the
+    edit."""
 
     edit: ReferenceEdit
     other: str | None
@@ -92,6 +93,7 @@ class Told(NamedTuple):
     outside: str | None = None
     named: list[str] | None = None
     locked: bool = False
+    holder: Node | None = None
 
 
 class Changes:

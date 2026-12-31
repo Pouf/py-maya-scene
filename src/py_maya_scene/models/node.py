@@ -37,6 +37,7 @@ class Node:
         # short names by long name, read with the specs
         self._added_cache: dict[str, AddedAttribute] = {}
         self._added_name_cache: dict[str, str] = {}
+        self._added_long_cache: dict[str, str] = {}
         self._paths_cache: dict[str, list[tuple[AttributeRecord, list[Component]]]]
         self._paths_cache = {}
         # The sparse lists of records by record, None for a record of none
@@ -356,6 +357,7 @@ class Node:
             self._spec_cache = specs
             self._added_cache = {a.short_name: a for a in added}
             self._added_name_cache = {a.long_name: a.short_name for a in added}
+            self._added_long_cache = {a.short_name: a.long_name for a in added}
         return self._spec_cache
 
     @property
@@ -363,6 +365,12 @@ class Node:
         """Short names of the attributes the file adds, by long name."""
         self._specs()
         return self._added_name_cache
+
+    @property
+    def _added_long_names(self) -> dict[str, str]:
+        """Long names of the attributes the file adds, by short name."""
+        self._specs()
+        return self._added_long_cache
 
     def _added(self, short_name: str) -> AddedAttribute | None:
         """The `addAttr` record of an attribute the file adds to the node."""

@@ -361,7 +361,8 @@ def _again(
         found = []
         for told in edits:
             other = None if told.joined is None else joined(told.joined)
-            found.append(told._replace(joined=other))
+            holder = None if told.holder is None else joined(told.holder)
+            found.append(told._replace(joined=other, holder=holder))
         return found
 
     fresh = Loaded(node, one.own_name, one.value, one.storage, made)
@@ -563,7 +564,8 @@ class _Edits:
                 next_available = record.next_available
                 joined = node
                 about.append(node._reference)
-        told_edit = Told(edit, other, next_available, joined, self.loaded.outside)
+        outside, held_in = self.loaded.outside, self.loaded.node
+        told_edit = Told(edit, other, next_available, joined, outside, holder=held_in)
         held_by.told[-1].append(told_edit)
         if any(reference is None for reference in about):
             self.loaded.told_above.append(told_edit)

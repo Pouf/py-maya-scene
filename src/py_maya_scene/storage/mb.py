@@ -5,7 +5,12 @@ from __future__ import annotations
 import io
 from typing import Any, Collection, Dict, List, Sequence, Tuple, Union, cast
 
-from ..attribute_paths import index_text, root_name, split_range
+from ..attribute_paths import (
+    index_text,
+    renamed_path,
+    root_name,
+    split_range,
+)
 from ..binary import AnyChunk, Chunk, GroupChunk, read_mb, walk, write_mb
 from ..binary import geometry as geo
 from ..binary.scene_chunks import (
@@ -406,10 +411,15 @@ class MbNode(NodeRecord):
         chunks = self._group.chunks
         for position, chunk in enumerate(chunks):
             if isinstance(chunk, Chunk) and chunk.tag == b"ATAL":
+                if not pairs:
+                    del chunks[position]
+                    return
                 name, flags, _ = split_attribute(chunk.data)
                 record = join_attribute(name, flags, encode_string_array(pairs))
                 chunks[position] = Chunk(b"ATAL", record, chunk.reserved)
                 return
+        if not pairs:
+            return
         byte = flag_byte(False, False, False)
         chunks.append(
             Chunk(b"ATAL", join_attribute("aal", byte, encode_string_array(pairs)))
@@ -551,9 +561,9 @@ class MbNode(NodeRecord):
             if not isinstance(chunk, Chunk) or chunk.tag in _NOT_VALUES:
                 continue
             name, flags, raw = split_attribute(chunk.data)
-            root = root_name(name)
-            if root in names:
-                chunk.data = join_attribute(new + name[len(root) :], flags, raw)
+            renamed = renamed_path(name, names, new)
+            if renamed != name:
+                chunk.data = join_attribute(renamed, flags, raw)
 
     def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
         chunk = self._attr_chunk(old_long or attr.long_name)
@@ -677,11 +687,21 @@ class MbConnection(ConnectionRecord):
     def next_available(self) -> bool:
         return bool(self._chunk.data[0] & 1)
 
+    @property
+    def locked(self) -> bool:
+        return bool(self._chunk.data[0] & 2)
+
     def set_plugs(self, source: str, destination: str) -> None:
         self._chunk.data = encode_connection(self._chunk.data[0], source, destination)
 
     def set_next_available(self, value: bool) -> None:
-        flags = self._chunk.data[0] & ~1 | value
+        self._set_flag(1, value)
+
+    def set_locked(self, value: bool) -> None:
+        self._set_flag(2, value)
+
+    def _set_flag(self, bit: int, value: bool) -> None:
+        flags = self._chunk.data[0] & ~bit | (bit if value else 0)
         self._chunk.data = encode_connection(flags, self.source, self.destination)
 
     def mentions(self, text: str) -> bool:

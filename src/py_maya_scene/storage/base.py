@@ -289,7 +289,8 @@ class NodeRecord(ABC):
 
     @abstractmethod
     def set_aliases(self, pairs: list[str]) -> None:
-        """Store the `attributeAliasList`, alias then attribute in turn."""
+        """Store the `attributeAliasList`, alias then attribute in turn, or
+        remove it when there are none."""
 
     @abstractmethod
     def drop_geometry(self) -> None:
@@ -368,9 +369,14 @@ class UnstoredNodeRecord(NodeRecord):
     this one, when an edit has something to keep."""
 
     def __init__(
-        self, name: str, store: Callable[[str], NodeRecord], internal_units: bool
+        self,
+        name: str,
+        store: Callable[[str], NodeRecord],
+        internal_units: bool,
+        type_name: str = "",
     ) -> None:
         self._name = name
+        self._type_name = type_name or DEFAULT_NODES.get(name, "")
         self._store = store
         self.internal_units = internal_units
 
@@ -398,7 +404,7 @@ class UnstoredNodeRecord(NodeRecord):
 
     @property
     def type_name(self) -> str:
-        return DEFAULT_NODES.get(self._name, "")
+        return self._type_name
 
     @property
     def type_id(self) -> int | None:
@@ -571,11 +577,20 @@ class ConnectionRecord(ABC):
     @abstractmethod
     def next_available(self) -> bool: ...
 
+    @property
+    @abstractmethod
+    def locked(self) -> bool:
+        """Whether it locks its destination, `connectAttr -lock`. Files hold
+        the lock of a connected plug there and not with its flags."""
+
     @abstractmethod
     def set_plugs(self, source: str, destination: str) -> None: ...
 
     @abstractmethod
     def set_next_available(self, value: bool) -> None: ...
+
+    @abstractmethod
+    def set_locked(self, value: bool) -> None: ...
 
     @abstractmethod
     def mentions(self, text: str) -> bool: ...

@@ -359,7 +359,7 @@ class _Planner:
                 self.add(reference, 4, [path, long, ""])
             for name, arguments in value_edits(node, changes.values):
                 self.add(reference, 2, [path, name, arguments])
-            if changes.aliased:
+            if changes.aliased and node._record.aliases():
                 pairs = node._record.aliases()
                 words = " ".join(f'"{name}"' for name in pairs)
                 arguments = f' -type "attributeAlias" {len(pairs)} {words}'
@@ -590,7 +590,7 @@ def live_edits(scene: Scene, loaded: Loaded) -> list[Told]:
                 # Its nodes are listed as the file names them
                 stored = _named_from(noted.edit, top.outside).strings
             told = Told(named, other, noted.next_available, locked=locked)
-            found.append(told._replace(named=stored))
+            found.append(told._replace(named=stored, holder=top.node))
     found.sort(key=lambda told: told.edit.kind)
     return found
 

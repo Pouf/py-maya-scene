@@ -92,3 +92,66 @@ def long_attribute_name(
         return added[word] if word in added else long_names.get(word, word)
 
     return _NAME.sub(long_name, name)
+
+
+# Names Maya gives that do not come from the long name, by node type,
+# measured in Maya 2022 and 2025
+_NICE_NAMES = {
+    "pairBlend": {
+        "translateXMode": "Translate X Mode",
+        "translateYMode": "Translate Y Mode",
+        "translateZMode": "Translate Z Mode",
+    },
+    "polyMergeVert": {"distance": "Distance Threshold", "texture": "Merge UVs"},
+    "polySewEdge": {"texture": "Merge UVs"},
+    "polyReduce": {
+        "termination": "Reduction Method",
+        "keepBorder": "Preserve Borders",
+        "keepBorderWeight": "Preserve Borders Weight",
+        "keepMapBorder": "Preserve UV Borders",
+        "keepMapBorderWeight": "Preserve UV Borders Weight",
+        "keepColorBorder": "Preserve Color Borders",
+        "keepColorBorderWeight": "Preserve Color Borders Weight",
+        "keepFaceGroupBorder": "Preserve Material Borders",
+        "keepFaceGroupBorderWeight": "Preserve Material Borders Weight",
+        "keepHardEdge": "Preserve Hard Edges",
+        "keepHardEdgeWeight": "Preserve Hard Edges Weight",
+        "keepCreaseEdge": "Preserve Crease Edges",
+        "keepCreaseEdgeWeight": "Preserve Crease Edges Weight",
+        "keepQuadsWeight": "Preserve Quads",
+    },
+    "timeEditor": {"nextClipId": "Next Clip ID"},
+    "poseInterpolator": {
+        "isIndependent": "Independent",
+        "poseFalloff": "Gaussian Falloff",
+    },
+    "sweepMeshCreator": {
+        "patternNumberOfElements": "Pattern Number of Elements",
+        "automaticRoll": "Flow",
+    },
+    "sweepProfileConverter": {
+        "cachedLocalZCompoundArray": "Cached Local Z Compound Array",
+        "cachedLocalZNodeUUID": "Cached Local Z Vector",
+    },
+}
+
+
+def nice_attribute_name(node_type: str, long_name: str) -> str:
+    """The name Maya shows of an attribute of a node type, `Translate X` for
+    `translateX`. A space goes after each small letter another character
+    follows."""
+    known = _NICE_NAMES.get(node_type, {}).get(long_name)
+    if known is not None:
+        return known
+    if "_" in long_name:
+        # Maya keeps the underscore for its own types and not for plugins
+        raise NotImplementedError(f"the nice name of {node_type}.{long_name}")
+    words = re.sub(r"(?<=[a-z])(?=[^a-z])", " ", long_name)
+    return words[:1].upper() + words[1:]
+
+
+def nice_added_name(long_name: str) -> str:
+    """The name Maya shows of an attribute a file adds with no nice name,
+    where an underscore ends a word too."""
+    words = re.sub(r"(?<=[a-z])(?=[^a-z_])", " ", long_name).replace("_", " ")
+    return " ".join(word[:1].upper() + word[1:] for word in words.split())

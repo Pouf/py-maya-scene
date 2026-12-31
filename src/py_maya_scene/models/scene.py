@@ -7,7 +7,11 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Tuple, Union
 
-from ..attribute_paths import leaf_name, root_name
+from ..attribute_paths import (
+    leaf_name,
+    renamed_path,
+    root_name,
+)
 from ..binary.scene_chunks import Attr, ReferenceEdit, ReferenceEdits
 from ..commands import Commands
 from ..convert import in_format, node_in_format
@@ -65,6 +69,7 @@ class Connection(NamedTuple):
     source: str
     destination: str
     next_available: bool
+    locked: bool = False
 
 
 class Dependency(NamedTuple):
@@ -154,7 +159,7 @@ class Scene:
         self._order: dict[int, int] = {}
         self._next_order = 0
         # By node, the attributes a connection drives, as the file names them
-        self._driven: dict[int, list[str]] | None = None
+        self._driven: dict[int, list[tuple[str, ConnectionRecord]]] | None = None
         self._units: Units | None = None
         self._version: str | None = None
         # externalContentTable rows bound to what they describe, at the first edit
@@ -993,6 +998,12 @@ class Scene:
             self._next_order = len(nodes)
         return self._maya_nodes
 
+    def _type_node(self, type_name: str) -> Node:
+        """A node of a type, in no list of the scene, to ask its attributes."""
+        internal_units = self._storage.internal_units
+        record = UnstoredNodeRecord("", self._store_default, internal_units, type_name)
+        return Node(record, self)
+
     def _store_default(self, name: str) -> NodeRecord:
         """Give a default node the file does not name a record of its own."""
         node = self._unstored.pop(name)
@@ -1209,7 +1220,7 @@ class Scene:
         """`connectAttr` statements, in file order, then those of the loaded
         references."""
         return [
-            Connection(r.source, r.destination, r.next_available)
+            Connection(r.source, r.destination, r.next_available, r.locked)
             for r in self._storage.connections()
         ]
 
@@ -1248,17 +1259,24 @@ class Scene:
         self._before_edit()
         names = {old.long_name, old.short_name}
         node._record.replace_attribute(attr, old.long_name)
+        for long_name in node._added_names:
+            child = node._record.added_attr(long_name)
+            if child is not None and child.parent in names:
+                child = child._replace(parent=attr.long_name)
+                node._record.replace_attribute(child)
         node._record.rename_records(names, attr.short_name)
         for record in self._links_naming([last_name(node.path)]):
             plugs = []
             for plug in (record.source, record.destination):
                 name, dot, path = plug.partition(".")
-                root = root_name(path)
-                if root in names and self._named(name) is node:
-                    plug = f"{name}{dot}{attr.short_name}{path[len(root) :]}"
+                renamed = renamed_path(path, names, attr.short_name)
+                if renamed != path and self._named(name) is node:
+                    plug = f"{name}{dot}{renamed}"
                 plugs.append(plug)
             if plugs != [record.source, record.destination]:
+                self._drive(record, False)
                 record.set_plugs(*plugs)
+                self._drive(record, True)
         node._forget_attributes()
         # Plugs name the attribute by its old name in the commands' wiring
         self._resets += 1
@@ -1405,28 +1423,29 @@ class Scene:
         node._record.set_aliases(pairs)
         node._forget_attributes()
 
-    def _driven_plugs(self, node: Node) -> list[str]:
-        """The attributes of `node` that connections drive. Read once from
-        the file, then kept in step with the connections made and removed."""
+    def _driven_plugs(self, node: Node) -> list[tuple[str, ConnectionRecord]]:
+        """The attributes of `node` that connections drive, with them. Read
+        once from the file, then kept in step with the connections made and
+        removed."""
         if self._driven is None:
             self._driven = {}
             for record in self._storage.connections():
-                self._drive(record.destination, True)
+                self._drive(record, True)
         return self._driven.get(id(node), [])
 
-    def _drive(self, destination: str, driven: bool) -> None:
-        """Count or forget a connection to the plug `destination` names."""
+    def _drive(self, record: ConnectionRecord, driven: bool) -> None:
+        """Count or forget a connection by its destination."""
         if self._driven is None:
             return
-        node_name, _, attribute = destination.partition(".")
+        node_name, _, attribute = record.destination.partition(".")
         node = self._find(node_name.lstrip(":"))
         if node is None:
             return
         plugs = self._driven.setdefault(id(node), [])
         if driven:
-            plugs.append(attribute)
-        elif attribute in plugs:
-            plugs.remove(attribute)
+            plugs.append((attribute, record))
+        elif (attribute, record) in plugs:
+            plugs.remove((attribute, record))
 
     def _stored_name(self, node: Node, path: str) -> str:
         """The name files give a node in a connection. Its own when no other
@@ -1449,8 +1468,8 @@ class Scene:
         names = []
         for plug in (source, destination):
             names.append(f"{self._stored_name(plug.node, plug.path)}.{plug.attribute}")
-        self._drive(names[1], True)
         record = self._storage.add_connection(names[0], names[1], next_available)
+        self._drive(record, True)
         self._index_link(record)
         return record
 
@@ -1458,7 +1477,7 @@ class Scene:
         """Add a connection between plugs named as files name them."""
         self._before_edit()
         record = self._storage.add_connection(source, destination, False)
-        self._drive(destination, True)
+        self._drive(record, True)
         self._index_link(record)
         # The commands read the connections again
         self._resets += 1
@@ -1531,19 +1550,29 @@ class Scene:
         loaded.cuts.remove(cut)
         record = self._storage.join_part(loaded.storage, *plugs)
         loaded.places[id(record)] = cut.place
-        self._drive(plugs[1], True)
+        self._drive(record, True)
         self._index_link(record)
         # The commands read the connections again
         self._resets += 1
 
     def _disconnect_all(self, records: Collection[ConnectionRecord]) -> None:
         self._before_edit()
+        held = []
         for record in records:
+            if record.locked:
+                # The plug stays locked with nothing into it
+                name, _, attribute = record.destination.partition(".")
+                node = self._find(name.lstrip(":"))
+                if node is not None and not node.is_referenced:
+                    held.append(node.attr(attribute))
             self._note_cut(record)
-            self._drive(record.destination, False)
+            self._drive(record, False)
             self._unindex_link(record)
         if records:
             self._storage.remove_connections(records)
+        for plug in held:
+            if plug.spec is not None:
+                plug.locked = True
 
     def _redrive(self, record: ConnectionRecord, source: Plug) -> None:
         """Drive the destination of a connection from another plug, with no
@@ -1560,10 +1589,10 @@ class Scene:
         where it is in the file."""
         self._check_own(record)
         self._before_edit()
-        self._drive(record.destination, False)
+        self._drive(record, False)
         self._unindex_link(record)
         record.set_plugs(source, destination)
-        self._drive(destination, True)
+        self._drive(record, True)
         self._index_link(record)
         # Plugs name the old ends in the commands' wiring
         self._resets += 1

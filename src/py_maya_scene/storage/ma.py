@@ -33,7 +33,13 @@ from ..ascii.values import (
     strings_words,
     surface_words,
 )
-from ..attribute_paths import check_path, index_text, root_name, split_range
+from ..attribute_paths import (
+    check_path,
+    index_text,
+    renamed_path,
+    root_name,
+    split_range,
+)
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import (
@@ -971,10 +977,13 @@ class MaNode(NodeRecord):
         words = strings_words(pairs, self._storage.version[:4] < "2025")
         text = document.newline + f'\tsetAttr ".aal" -type "attributeAlias" {words};'
         index = self._alias_statement()
-        if index is not None:
+        if not pairs:
+            if index is not None:
+                self._drop(index)
+        elif index is not None:
             document.replace(index, text)
-            return
-        self._added.append(document.insert_after(self._last(False), text))
+        else:
+            self._added.append(document.insert_after(self._last(False), text))
 
     def drop_geometry(self) -> None:
         document = self._document
@@ -1170,9 +1179,9 @@ class MaNode(NodeRecord):
             if document.command(index) != "setAttr":
                 continue
             parts = SetAttr(document, document.tokens(index))
-            root = root_name(parts.name)
-            if root in names:
-                text = _literal(document, "." + new + parts.name[len(root) :])
+            name = renamed_path(parts.name, names, new)
+            if name != parts.name:
+                text = _literal(document, f".{name}")
                 document.replace_tokens(index, {parts.name_position: text})
 
     def replace_attribute(self, attr: Attr, old_long: str | None = None) -> None:
@@ -1511,6 +1520,15 @@ class MaConnection(ConnectionRecord):
     def next_available(self) -> bool:
         return _has_flag(self._document, self._index, "-na")
 
+    @property
+    def locked(self) -> bool:
+        if not self._document.contains(self._index, " -l"):
+            return False
+        position = _flag_value(self._document.tokens(self._index), "-l")
+        if position is None:
+            return False
+        return bool(number(self._document.tokens(self._index)[position].text))
+
     def set_plugs(self, source: str, destination: str) -> None:
         first, second = self._strings()
         self._document.replace_tokens(
@@ -1527,6 +1545,17 @@ class MaConnection(ConnectionRecord):
         words = [word for word in words if word not in ("-na", "-nextAvailable")]
         if value:
             words.append("-na")
+        document.replace(self._index, f"{document.newline}{' '.join(words)};")
+
+    def set_locked(self, value: bool) -> None:
+        document = self._document
+        tokens = document.tokens(self._index)
+        words = [token.text for token in tokens]
+        position = _flag_value(tokens, "-l")
+        if position is not None:
+            del words[position - 1 : position + 1]
+        if value:
+            words.append("-l on")
         document.replace(self._index, f"{document.newline}{' '.join(words)};")
 
     def mentions(self, text: str) -> bool:

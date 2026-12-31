@@ -123,6 +123,9 @@ def added_attribute_specs(added: list[AddedAttribute]) -> dict[str, AttributeSpe
         # `.ma` leaves a default of 0 out
         if default is None and attribute.kind in NUMBER_KINDS:
             default = 0.0
+        if default is not None and attribute.kind in INT_KINDS:
+            # Maya cuts a default with decimals
+            default = float(int(default))
         parent = attribute.parent
         specs[attribute.short_name] = AttributeSpec(
             attribute.short_name,

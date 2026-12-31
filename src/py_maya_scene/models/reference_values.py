@@ -66,7 +66,7 @@ def edit_name(attribute: Attribute) -> str:
     """An attribute as reference edits name it, by its long name, without
     the compounds above it."""
     node = attribute.node
-    added = {short: long for long, short in node._added_names.items()}
+    added = node._added_long_names
     path = _from_element(attribute._path)
     return long_attribute_name(node.type, path_name(path), added, node.scene.version)
 
