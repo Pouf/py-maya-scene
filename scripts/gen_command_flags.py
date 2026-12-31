@@ -3,7 +3,8 @@
     uv run python scripts/gen_command_flags.py build/schema/maya2022_commands.json build/schema/maya2025_commands.json
 
 Pass the dumps oldest first. A flag any of them lists is kept, and a newer
-version wins when two give a short name different long names.
+version wins when two give a short name different long names. The first dump is
+the one of Maya 2022, whose flags that take other arguments are kept apart.
 """
 
 from __future__ import annotations
@@ -21,16 +22,80 @@ OUT = (
 )
 
 
+# Argument types of the help > what `commands/flag_values.py` calls them. The
+# others are left to the commands.
+KINDS = {
+    "on|off": "bool",
+    "Int": "int",
+    "UnsignedInt": "unsigned",
+    "Float": "float",
+    "String": "string",
+    "Length": "distance",
+    "Angle": "angle",
+    "Time": "time",
+    "Name": "name",
+    "TimeRange": "timeRange",
+    "FloatRange": "floatRange",
+    "IndexRange": "indexRange",
+}
+
+
+# Flags Maya takes that its help does not list
+UNLISTED = {"help": ("popupDelay",)}
+
+
+def argument(kinds: list[str], multi: bool, asked: bool) -> str:
+    """What a flag takes, `+` when it can be used several times, `?` when it
+    takes its argument in a query too."""
+    if not kinds or kinds == ["-"]:
+        # `polyCreateFacet -hole` can be used several times
+        return "any" if multi else ""
+    words = [KINDS.get(kind, "any") for kind in kinds]
+    text = "any" if "any" in words else " ".join(words)
+    return text + "+" * multi + "?" * asked
+
+
+def table(name: str, comment: str, commands: dict[str, dict[str, str]]) -> list[str]:
+    """The lines of a table of the module."""
+    lines = [comment, f"{name}: dict[str, dict[str, str]] = {{"]
+    for command in sorted(commands):
+        lines.append(f'    "{command}": {{')
+        for key in sorted(commands[command]):
+            lines.append(f'        "{key}": "{commands[command][key]}",')
+        lines.append("    },")
+    return [*lines, "}", ""]
+
+
 def main(paths: list[str]) -> None:
     versions = []
     commands: dict[str, dict[str, str]] = {}
+    dumps: list[dict[str, dict[str, str]]] = []
+    arguments: dict[str, dict[str, str]] = {}
     for path in paths:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         versions.append(data["maya"])
+        dumps.append({})
         for command, flags in data["commands"].items():
             names = commands.setdefault(command, {})
-            for short, long_name, _arguments, _multi in flags:
+            taken = dumps[-1].setdefault(command, {})
+            for short, long_name, kinds, multi, asked in flags:
+                other = names.get(short, long_name)
+                if other != long_name and other in taken:
+                    # `pluginInfo` has two flags of one short name
+                    names[other] = other
                 names[short] = long_name
+                taken[long_name] = argument(kinds, multi, asked)
+            for flag in UNLISTED.get(command, ()):
+                names[flag] = flag
+            arguments.setdefault(command, {}).update(taken)
+    older: dict[str, dict[str, str]] = {}
+    for command, taken in dumps[0].items():
+        for flag, text in taken.items():
+            if arguments[command][flag] != text:
+                older.setdefault(command, {})[flag] = text
+    for command, taken in arguments.items():
+        arguments[command] = {flag: text for flag, text in taken.items() if text}
+    arguments = {command: taken for command, taken in arguments.items() if taken}
     lines = [
         '"""Flags of the Maya commands py_maya_scene answers.',
         "",
@@ -41,15 +106,18 @@ def main(paths: list[str]) -> None:
         "",
         "from __future__ import annotations",
         "",
-        "# Command > short flag name > long flag name",
-        "COMMAND_FLAGS: dict[str, dict[str, str]] = {",
     ]
-    for command in sorted(commands):
-        lines.append(f'    "{command}": {{')
-        for short in sorted(commands[command]):
-            lines.append(f'        "{short}": "{commands[command][short]}",')
-        lines.append("    },")
-    lines += ["}", ""]
+    lines += table(
+        "COMMAND_FLAGS", "# Command > short flag name > long flag name", commands
+    )
+    lines += table(
+        "FLAG_ARGUMENTS",
+        "# Command > long flag name > the kinds of its arguments, `+` when it can be\n"
+        "# used several times, `?` when it takes them in a query too. The flags that\n"
+        "# are not listed take none.",
+        arguments,
+    )
+    lines += table("FLAG_ARGUMENTS_2022", "# The ones that differ in Maya 2022", older)
     OUT.write_text("\n".join(lines), encoding="utf-8")
     print(f"wrote {OUT} ({len(commands)} commands)")
 

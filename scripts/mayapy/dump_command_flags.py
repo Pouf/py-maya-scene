@@ -256,12 +256,14 @@ def takes(command, flag, value):
 
 
 def flags(command):
-    """Short name, long name, argument types and whether a flag can repeat."""
+    """Short name, long name, argument types, whether a flag can repeat and
+    whether it takes its argument with `query`."""
     if command in UNDOCUMENTED:
         found = []
         for short, long_name, value in UNDOCUMENTED[command]:
             if takes(command, short, value) and takes(command, long_name, value):
-                found.append([short, long_name, [], False])
+                arguments = ["String"] if isinstance(value, ("".__class__, str)) else []
+                found.append([short, long_name, arguments, False, False])
         return found
     found = []
     for line in cmds.help(command).splitlines():
@@ -271,8 +273,9 @@ def flags(command):
         short, long_name, rest = match.groups()
         long_name = long_name or short
         multi = "(multi-use)" in rest
+        asked = "(Query Arg" in rest
         arguments = re.sub(r"\(.*?\)", "", rest).split()
-        found.append([short, long_name, arguments, multi])
+        found.append([short, long_name, arguments, multi, asked])
     return found
 
 
