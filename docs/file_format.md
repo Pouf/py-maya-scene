@@ -2988,8 +2988,22 @@ Measured in Maya 2022 and 2025 with `constructionHistory` off, on the fixture
   `polyExtrudeEdge` the last new edges, each by its own name, and `polySmooth`
   every new face after one division, nothing after several.
 
+- **Faces laid out flat** (`polyPlanarProjection`, `polyProjection`). The UVs
+  are the points seen along an axis of the world, in the square their box
+  fills. `-projectionCenter` or `-projectionScale` give a rectangle instead,
+  which is always seen along z, whatever `-mapDirection` is. Its center is the
+  origin and its sides 1 unless they are given. With faces of the mesh selected
+  before, the square is that of those faces. Vertices and edges named mean the
+  faces they touch, which end up selected. Each vertex of the faces gets one
+  new UV.
+- `polyForceUV -unitize` spreads a face on the whole UV space, and uses again
+  the UVs no other face has.
 - `polyMoveVertex -scale` scales along the axes of the world, about the place
   of the mesh.
+- `polyHole` lists the faces shown as holes in `.hfd` and only looks at the
+  first mesh named, by one of its components too. `polyCompare` adds up 1 for
+  the vertices, 2 for the edges and so on, points and normals within 1e-5 and
+  UVs within 0.001. Maya 2022 only looks at how many UVs there are.
 - **Cylinders and cones**. The rings go up from the bottom, each point turned
   by one more step added up in 32 bit floats. The caps come last. A cylinder
   has the component tags `bottom`, `bottomRing`, `cylBottomCap`,

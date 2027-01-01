@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,7 @@ from . import (
     key_edits,
     layer_edits,
     mesh_edits,
+    mesh_maps,
     mesh_queries,
     mesh_walks,
     node_edits,
@@ -674,12 +676,46 @@ class Commands:
         """Divide the faces of a mesh with no history and smooth it."""
         self._edit_mesh("polySmooth", polygon_edits.smooth, args, flags)
 
+    def polyPlanarProjection(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Lay the UVs of faces out as seen along the axis `mapDirection`
+        names."""
+        edit = partial(mesh_maps.planar_projection, self._selection.entries())
+        self._edit_mesh("polyPlanarProjection", edit, args, flags)
+
+    def polyProjection(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Lay the UVs of faces out with `type` Planar, their proportions kept
+        with `keepImageRatio`."""
+        edit = partial(mesh_maps.projection, self._selection.entries())
+        self._edit_mesh("polyProjection", edit, args, flags)
+
+    def polyForceUV(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Spread each face named on the whole UV space with `unitize`."""
+        args, flags = self._read_selected("polyForceUV", args, flags)
+        mesh_maps.force_uv(self._connections(), args, flags)
+
+    def polyTransfer(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Give a mesh the UV sets of `alternateObject` with `uvSets`."""
+        args, flags = self._read_selected("polyTransfer", args, flags)
+        mesh_maps.transfer(self._connections(), args, flags)
+
     def transferAttributes(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
         """Give the last mesh named the points, the UVs, the normals or the
         colours of the others, by a node that stays in its history."""
         args, flags = self._read_selected("transferAttributes", args, flags)
         names = self._node_names()
         return transfers.transfer_attributes(names, self._connections, args, flags)
+
+    def polyHole(self, *args: Any, **flags: Any) -> list[int] | None:  # noqa: N802
+        """Make faces holes, or whole again with `assignHole` off. With
+        `query`, the numbers of the faces that are."""
+        args, flags = self._read_selected("polyHole", args, flags)
+        return mesh_maps.hole(self._connections(), args, flags)
+
+    def polyCompare(self, *args: Any, **flags: Any) -> int:  # noqa: N802
+        """What differs between two meshes, as a sum of bits. 0 when they are
+        the same."""
+        args, flags = self._read_selected("polyCompare", args, flags)
+        return mesh_maps.compare(self._connections(), args, flags)
 
     def polyTriangulate(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Cut the quads of a mesh in triangles."""

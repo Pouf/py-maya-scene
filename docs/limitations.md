@@ -338,6 +338,12 @@ everything Maya knows is in a file:
   OpenSubdiv ways and `smoothUVs` with another `keepMapBorders` than 1.
 - The polygon commands refuse a mesh with pinned UVs whose UVs they change,
   and a mesh of a referenced file.
+- `polyPlanarProjection` and `polyProjection` are flat projections with
+  `constructionHistory=False`, of faces named one by one, and refuse camera and
+  perspective ones and faces seen edge on, by `polyProjection` only when the
+  scene does not count in centimetres. `polyForceUV` knows `unitize`, of
+  faces with four sides. `polyTransfer` gives the UV sets of a mesh joined the
+  same way, and refuses vertices and colours.
 - `transferAttributes` makes its node with any flag, but the points and the UVs
   it gives are only worked out from one mesh, with `searchMethod` 3, by the
   place in the world or in the mesh, by UVs, by component or by topology. The
@@ -351,6 +357,8 @@ everything Maya knows is in a file:
   Maya does until it computes the mesh.
 - `polyInfo -edgeToVertex` tells an edge soft after `transferAttributes` of
   normals where Maya tells it hard, because of rounding.
+- `polyCompare` of UVs that differ and a `nonLinear` of parts of a turned shape
+  are refused for files of Maya 2023 and 2024, as 2022 and 2025 differ.
 - `polyCylinder` and `polyCone` make new meshes only, with no round cap, and
   refuse their edits and queries. `createUVs` 3 of a cylinder is refused for
   files of Maya 2023 and 2024. The same goes for the edits and queries of

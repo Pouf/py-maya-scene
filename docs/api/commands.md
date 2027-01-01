@@ -49,6 +49,8 @@ scene.save_as("edited.ma")
 | `allNodeTypes` | |
 | `colorManagementFileRules` | `evaluate`, `listRules`, and `restoreDefaults` |
 | `deformerWeights` | `export` of a skin cluster with `path`, `deformer`, `weightPrecision`, `weightTolerance`, `defaultValue` |
+| `polyCompare` | `vertices`, `edges`, `faceDesc`, `uvSets`, `uvSetIndices`, `colorSets`, `colorSetIndices`, `userNormals` |
+| `polyHole` | `query` of `assignHole` |
 | `sound` | `query` with one of `offset`, `file`, `mute`, `sourceStart`, `sourceEnd`, `endTime`, `length`, `name` |
 | `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint`, `normalConstraint`, `tangentConstraint`, `pointOnPolyConstraint` | `query` with `targetList`, `weightAliasList`, `maintainOffset`, `offset` |
 | `ikHandle` | `query` with `startJoint`, `endEffector`, `solver`, `jointList`, `sticky` |
@@ -222,6 +224,11 @@ scene.save_as("edited.ma")
 | `polySelectConstraint` | `mode` 0 or 3, `type`, `where`, `size`, `order`, `orderbound`, `length`, `lengthbound`, `disable` |
 | `polyEditUV` | `uValue`, `vValue`, `angle`, `scaleU`, `scaleV`, `pivotU`, `pivotV`, `relative`, `uvSetName`, on a mesh with no history |
 | `polyMoveVertex` | `localTranslateZ`, or `scale`, `scaleX`, `scaleY`, `scaleZ`, with `constructionHistory` off |
+| `polyPlanarProjection` | `mapDirection` x, y or z, `projectionCenter`, `projectionScale`, `imageCenter`, `imageScale`, with `constructionHistory` off |
+| `polyProjection` | `type` Planar, `mapDirection`, `insertBeforeDeformers`, `keepImageRatio`, with `constructionHistory` off |
+| `polyForceUV` | `unitize` |
+| `polyHole` | `assignHole` |
+| `polyTransfer` | `uvSets` with `alternateObject` |
 | `transferAttributes` | `transferPositions`, `transferUVs`, `transferNormals`, `transferColors`, `sampleSpace`, `sourceUvSpace`, `targetUvSpace`, `sourceUvSet`, `targetUvSet`, `sourceColorSet`, `targetColorSet`, `searchMethod`, `flipUVs`, `colorBorders`, `name` |
 | `bakePartialHistory` | `prePostDeformers`, `preDeformers` |
 | `reverseCurve`, `closeCurve` | `replaceOriginal`, `constructionHistory`, and `preserveShape` off to close a curve |
