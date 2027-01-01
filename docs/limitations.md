@@ -539,6 +539,15 @@ was passed until the file is read again, the plug is not stored.
   and a mesh added to a skin cluster. `disconnectAttr` of the shape a
   deformer gives. `reorderDeformers` of a transform or a handle in place of a
   deformer.
+- The points a `softMod`, a `nonLinear`, a `wire` or a `tension` gives are
+  known while it is at rest, with its handle, its curves or its settings where
+  they were made. `wire` refuses `groupWithBase`. `nonLinear` refuses a joint.
+- `deformerWeights` writes and reads the weights of the skin cluster of one
+  mesh or curve. It refuses several deformers, other kinds, `shape`,
+  `vertexConnections`, a `method` other than `index`, and no `path`, where Maya
+  takes the folder of its project. As in Maya, its `path` takes no environment
+  variable, and nothing is written in a folder that is not there.
+  `copyDeformerWeights` raises Maya's errors and refuses to copy.
 - `sculptTarget` refuses an in-between, a target whose mesh is there and one
   with no alias, `blendShape -flipTarget` a target in tangent space and a shape
   with two sides that differ. `mirrorTarget` is not handled. A flip goes by the

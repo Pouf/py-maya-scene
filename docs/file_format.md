@@ -3540,6 +3540,28 @@ answers.
   of the image, 100 pixels for a unit, or 10 by 10 with no file. Maya answers
   the pixels of the image for a `coverageX` or `coverageY` of -1. Its
   `colorSpace` is `Raw` for `.exr`, `.hdr` and `.tx` files, `sRGB` otherwise.
+- `softMod`, `nonLinear` and `cluster` make a handle whose world matrix places
+  the effect. A `softMod` whose name starts `softModHandleShape`, as `so` does,
+  takes the name of its handle and `SoftMod`, as a `cluster` does. The handle
+  of a `nonLinear` is as large as the box of its shapes and turned as the first
+  one, in Maya 2025 only when the whole shape is named. Its settings are
+  attributes the file adds to the node (`addAttr`), each connected to the same
+  one of the handle's shape.
+  The flags of `nonLinear`, `softMod` and `wire` go past the limits of their
+  attributes, those of `tension` are brought within 0 and 1.
+  Sizes given to them are centimetres in a scene of any unit. Maya 2022 gives a
+  `softMod` no `originalGeometry`, and `nonLinear` makes the handle before the
+  deformer.
+- A `nonLinear` and a `softMod` go with the transform of their handle, a
+  `softMod` with its shape too. A `nonLinear` goes once it deforms no shape
+  left, and takes its handle along.
+- A `wire` goes with the last curve that bends it, and its `BaseWire` curves
+  with it, their transforms too when nothing else is under them.
+  `delete -constructionHistory` of the mesh leaves them.
+- `wire` copies each curve as a hidden `BaseWire`, at rest, and connects both.
+  A mesh given for a curve takes an index and bends nothing. An edit of a wire
+  makes the base wires of the new curves, then stops with no error at a value
+  asked that is locked or connected, before the curves are connected.
 - `transferAttributes` goes after the deformers of the target. The meshes it
   reads are in `source`, the last named first, and the original shape of the
   target stays as `<shape>Orig`.
@@ -3576,6 +3598,12 @@ answers.
   degree 1 have 3.
 - `listHistory` of a mesh stops at the handle of a deformer. The layers the
   handle is in are not part of it.
+- The file of `deformerWeights` lists, for each influence, the points whose
+  weight differs from the default by more than `weightTolerance`, in numbers
+  4 characters wide at least. An import gives every other point the default, and
+  scales nothing to 1. Of several influences of one name the first takes the
+  weights.
+
 ### What deformers give
 
 Measured in Maya 2022 and 2025 on `points` and `rig`. Points are in

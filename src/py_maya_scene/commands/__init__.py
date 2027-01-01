@@ -30,6 +30,7 @@ from . import (
     expressions,
     file_paths,
     geometry_edits,
+    handle_deformers,
     history,
     ik_edits,
     image_planes,
@@ -59,9 +60,10 @@ from . import (
     sounds,
     spaces,
     transfers,
+    weight_files,
 )
 from .deformer_making import NOTHING
-from .flag_values import read_flags
+from .flag_values import flag_value, read_flags
 from .flags import CONFLICTING, NOT_ENOUGH, check_flags, strings
 from .names import Names
 
@@ -1522,6 +1524,18 @@ class Commands:
         self._selection.take(self._node_names().one(made[0])[0])
         return made
 
+    def softMod(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """A soft modification of shapes or of some of their points, its
+        handle selected, or with `query` the shapes one deforms."""
+        args, flags = self._read("softMod", args, flags)
+        if flags.get("query"):
+            return self._deformer_query("softMod", args, flags)
+        handle, made = handle_deformers.soft_mod(
+            self._node_names(), self._connections, self._or_selected(args), flags
+        )
+        self._selection.take(handle)
+        return made
+
     def imagePlane(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
         """A plane that shows an image, selected, under a `camera` or on its
         own."""
@@ -1530,6 +1544,69 @@ class Commands:
         made = image_planes.image_plane(names, self._connections, args, flags)
         self._selection.take(made[0])
         return [node.name for node in made]
+
+    def nonLinear(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """A bend, flare, sine, squash, twist or wave of shapes, its handle
+        selected. With `edit` and `query`, the values of its attributes, and
+        with `query` the shapes it deforms too."""
+        # Its types have flags of their own, the attributes they add
+        settings = handle_deformers.SETTINGS
+        own = {flag: value for flag, value in flags.items() if flag in settings}
+        flags = {flag: v for flag, v in flags.items() if flag not in settings}
+        args, flags = self._read("nonLinear", args, flags)
+        given = {}
+        for flag, value in own.items():
+            if not flags.get("query"):
+                kind = handle_deformers.SETTING_KINDS[settings[flag]]
+                value = flag_value(self._scene.units, flag, kind, value)
+            given[settings[flag]] = value
+        args = self._or_selected(args)
+        if flags.get("query"):
+            if given:
+                return handle_deformers.non_linear_query(
+                    self._connections(), args, given
+                )
+            return self._deformer_query("nonLinear", args, flags)
+        if flags.get("edit"):
+            handle_deformers.non_linear_edit(self._connections(), args, flags, given)
+            return None
+        handle, made = handle_deformers.non_linear(
+            self._node_names(), self._connections, args, flags, given
+        )
+        self._selection.take(handle)
+        return made
+
+    def tension(self, *args: Any, **flags: Any) -> Any:
+        """A tension deformer on shapes, selected, or with `query` the
+        shapes one deforms."""
+        args, flags = self._read("tension", args, flags)
+        if flags.get("query"):
+            return self._deformer_query("tension", args, flags)
+        names = self._node_names()
+        made = handle_deformers.tension(
+            names, self._connections, self._or_selected(args), flags
+        )
+        self._selection.take(self._node_names().one(made[0])[0])
+        return made
+
+    def wire(self, *args: Any, **flags: Any) -> Any:
+        """A wire deformer of shapes along curves, which it selects. With
+        `edit`, its values and more curves, with `query` its curves, their
+        number, its values or the shapes it deforms."""
+        args, flags = self._read("wire", args, flags)
+        args = self._or_selected(args)
+        if flags.get("query"):
+            if flags.get("geometry") or flags.get("geometryIndices"):
+                return self._deformer_query("wire", args, flags)
+            return handle_deformers.wire_query(self._connections(), args, flags)
+        names = self._node_names()
+        if flags.get("edit"):
+            handle_deformers.wire_edit(names, self._connections, args, flags)
+            return None
+        made, curves = handle_deformers.wire(names, self._connections, args, flags)
+        names = self._node_names()
+        self._selection.take(*(names.one(word)[0] for word in curves))
+        return made
 
     def deformer(self, *args: Any, **flags: Any) -> Any:
         """A deformer of a `type` on a mesh with no history, a delta mush, or
@@ -1562,6 +1639,17 @@ class Commands:
         in the same places."""
         args, flags = self._read_selected("copySkinWeights", args, flags)
         skin_edits.copy_skin_weights(self._connections(), args, flags)
+
+    def deformerWeights(self, *args: Any, **flags: Any) -> str:  # noqa: N802
+        """Write the weights of a skin cluster to an XML file with `export`,
+        or take them from one with `import`, and return its path."""
+        flags = self._flags("deformerWeights", flags)
+        return weight_files.deformer_weights(self._connections(), args, flags)
+
+    def copyDeformerWeights(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Refused, but without shapes, which raises as Maya does."""
+        args, flags = self._read_selected("copyDeformerWeights", args, flags)
+        weight_files.copy_deformer_weights(args, flags)
 
     def bakePartialHistory(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
         """Delete the history of shapes but for their deformers."""

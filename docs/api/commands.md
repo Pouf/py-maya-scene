@@ -48,6 +48,7 @@ scene.save_as("edited.ma")
 | `unknownNode` | `query` with `plugin`, `realClassName`, `realClassTag` |
 | `allNodeTypes` | |
 | `colorManagementFileRules` | `evaluate`, `listRules`, and `restoreDefaults` |
+| `deformerWeights` | `export` of a skin cluster with `path`, `deformer`, `weightPrecision`, `weightTolerance`, `defaultValue` |
 | `sound` | `query` with one of `offset`, `file`, `mute`, `sourceStart`, `sourceEnd`, `endTime`, `length`, `name` |
 | `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint`, `normalConstraint`, `tangentConstraint`, `pointOnPolyConstraint` | `query` with `targetList`, `weightAliasList`, `maintainOffset`, `offset` |
 | `ikHandle` | `query` with `startJoint`, `endEffector`, `solver`, `jointList`, `sticky` |
@@ -184,6 +185,12 @@ scene.save_as("edited.ma")
 | `lattice` | a mesh, a curve, a surface, some of its points, or nothing, with `name`, `divisions`, `ldivisions`, `objectCentered`, `outsideLattice`, `ignoreSelected`, `scale`, `rotation` |
 | `reorderDeformers` | two deformers of one mesh's chain and the mesh |
 | `deltaMush` | shapes, their points or what is above them, with `name`, `smoothingIterations`, `smoothingStep`, `pinBorderVertices` |
+| `tension` | as `deltaMush` |
+| `softMod` | `name`, `envelope`, `falloffRadius`, `falloffCenter`, `falloffMode`, `falloffAroundSelection`, `falloffMasking`, `relative`, `split`, and `query` with `geometry`, `geometryIndices` and the settings |
+| `nonLinear` | `type`, `name`, `defaultScale`, `frontOfChain`, the settings of the type (`curvature`, `lowBound`), and `edit` with those |
+| `wire` | `wire`, `name`, `dropoffDistance`, `crossingEffect`, `localInfluence`, `envelope`, `groupWithBase` off, `wireCount`, and `edit` or `query` with some of them |
+| `deformerWeights` | `import` of a skin cluster with `path`, `deformer`, `method` index |
+| `copyDeformerWeights` | `sourceDeformer`, `destinationDeformer`, `sourceShape`, `destinationShape`, `mirrorMode`, `mirrorInverse`, `noMirror`, `surfaceAssociation` |
 | `deformer` | `type` deltaMush on what `deltaMush` takes, with `name` `ignoreSelected` and the flags of `deltaMush`, and `edit` with `geometry` and `remove`, `query` with `geometry` and `geometryIndices` |
 | `copySkinWeights` | `sourceSkin` and `destinationSkin` or two meshes, `noMirror`, or one skin with `mirrorMode` and `mirrorInverse`, `surfaceAssociation` closestPoint or closestComponent, `influenceAssociation`, `normalize`, `uvSpace` |
 | `polyColorPerVertex` | `colorRGB`, `alpha`, `remove`, `notUndoable`, on a mesh with no history or some of its vertices |
