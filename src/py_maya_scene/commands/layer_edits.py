@@ -3,6 +3,7 @@ when it deletes one. Measured in Maya 2022 and 2025."""
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..attribute_paths import leaf_name
@@ -48,6 +49,8 @@ if TYPE_CHECKING:
     from ..models.node import Node
     from .connections import Wiring
     from .names import Names
+
+log = logging.getLogger(__name__)
 
 _FLAGS = ("edit", "parent", "attribute", "removeAttribute", "addSelectedObjects")
 # The blend node Maya makes for each kind of number
@@ -109,6 +112,10 @@ def edit_layers(
         if flag in flags and not locked(wiring(), layer.attr(flag)):
             value = flags[flag]
             value = float(value) if flag == "weight" else bool(value)
+            if flag == "weight" and not 0 <= value <= 1:
+                # Maya takes a weight past the limits of the plug
+                layer.attr(flag)._write(value, bounded=False)
+                continue
             set_attr(wiring(), (f"{names.name(layer)}.{flag}", value), {})
     for plug in removed:
         _take_out(names, wiring, layer, plug, None)
@@ -128,6 +135,9 @@ def _plugs(names: Names, given: Any) -> list[Attribute]:
     found = []
     for word in strings((given,)) if given else []:
         node_name, _, attribute = word.partition(".")
+        nodes = names.find(node_name)
+        if not nodes:
+            continue
         node, _ = names.one(node_name)
         if has_attribute(node, attribute):
             found += _leaves(node.attr(attribute))
@@ -225,7 +235,14 @@ def _put_in(
     """Give a layer a plug, with a blend node under those of the layers over
     it. Returns whether the layer took it."""
     now = wiring()
-    if layer is root_layer(now) or locked(now, plug):
+    if layer is root_layer(now):
+        return False
+    if locked(now, plug):
+        log.warning(
+            "Could not add the following locked attribute to the layer: %s.%s",
+            names.name(plug.node),
+            long_name(plug.node, plug.name),
+        )
         return False
     if holds(now, layer, plug) is not None:
         return False

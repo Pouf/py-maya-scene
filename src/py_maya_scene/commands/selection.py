@@ -33,6 +33,7 @@ from .nodes import (
     plug_owners,
     spread,
 )
+from .transforms import PIVOT_NAMES
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -89,6 +90,8 @@ _SELECT_FLAGS = (
     "noExpand",
     "allDagObjects",
     "all",
+    # Only counts for components once symmetric modelling is on
+    "symmetry",
 )
 
 
@@ -115,13 +118,19 @@ class Selection:
         once: bool = False,
         listed: bool = False,
         full: bool = False,
+        in_dag: bool = False,
     ) -> list[str]:
         """The selection as Maya's names, with `once` a single name for the
         components of one shape in a row, and as `ls` gives them with
-        `listed`, whole paths with `full`."""
+        `listed`, whole paths with `full`. With `in_dag` the DAG nodes with
+        their components and pivots only."""
         found = []
         shape = None
         for entry in self.entries():
+            if in_dag:
+                part = entry.component or entry.rest[1:] in PIVOT_NAMES
+                if not entry.node.is_dag or (entry.rest and not part):
+                    continue
             held = entry.node if entry.component else None
             if once and held is not None and held is shape:
                 continue
@@ -152,10 +161,10 @@ class Selection:
         self._entries = [Selected(node) for node in nodes]
         self.keys.clear()
 
-    def drop(self, nodes: list[Node]) -> None:
+    def drop(self, nodes: list[Node], parts: bool = False) -> None:
         """Take nodes, those under them and their components out of the
-        selection. Plugs stay, but those of a node given that is selected
-        too."""
+        selection, with `parts` every component. Plugs stay, but those of a
+        node given that is selected too."""
         gone = set()
         for node in nodes:
             gone.update(id(below) for below in self.scene._subtree(node))
@@ -163,10 +172,20 @@ class Selection:
         whole = {id(entry.node) for entry in self.entries() if not entry.rest}
         kept = []
         for entry in self.entries():
-            plug = entry.rest and not entry.component
+            part = entry.component or entry.rest[1:] in PIVOT_NAMES
+            if part and parts:
+                continue
+            plug = entry.rest and not part
             if id(entry.node) not in (asked & whole if plug else gone):
                 kept.append(entry)
         self._entries = kept
+
+    def put_last(self, node: Node) -> None:
+        """Put a node after the rest, where `rename` leaves the one it takes
+        from the selection."""
+        entries = self.entries()
+        moved = [entry for entry in entries if entry.node is node]
+        self._entries = [entry for entry in entries if entry.node is not node] + moved
 
     def drop_parts(self, shape: Node) -> None:
         """Take the components of a shape out of the selection."""
@@ -467,11 +486,20 @@ def select(
         picked.append((entry, True))
         if flags.get("hierarchy"):
             picked += [(below, True) for below in _under(entry)]
-    changing = [flag for flag in ("add", "deselect", "toggle") if flags.get(flag)]
-    if not (changing or words or everything):
+    # The first of the flags given counts
+    change = "replace"
+    for flag in ("replace", "toggle", "deselect", "add"):
+        if flags.get(flag):
+            change = flag
+            break
+    if not (words or everything):
+        # `toggle` and `deselect` with no argument drop what is selected, and
+        # so does an empty list that replaces it
+        if change == "replace" if args else change in ("toggle", "deselect"):
+            selection.take()
         return
-    found = _Gathering(selection.entries() if changing else ())
-    if flags.get("toggle") and not flags.get("add"):
+    found = _Gathering(() if change == "replace" else selection.entries())
+    if change == "toggle":
         # Name by name, one named twice goes back
         for entry, _ in picked:
             found.toggle(entry)
@@ -480,7 +508,7 @@ def select(
         for entry, along in picked:
             named.add(entry, along)
         for entry in named.entries():
-            if flags.get("deselect") and not flags.get("add"):
+            if change == "deselect":
                 found.remove(entry)
             else:
                 found.add(entry)

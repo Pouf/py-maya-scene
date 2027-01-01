@@ -10,7 +10,7 @@ import tempfile
 from typing import TYPE_CHECKING, Any
 
 from ..resolvers.file_attributes import maya_year
-from .flags import check_flags, strings
+from .flags import NOT_ENOUGH, check_flags, strings
 
 if TYPE_CHECKING:
     from ..models.scene import Scene
@@ -74,11 +74,15 @@ def eval_deferred(args: tuple[Any, ...], flags: dict[str, Any]) -> None:
 
 def about(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """The Maya the file was saved with, in a batch session."""
-    check_flags("about", flags, ("query", "version", "majorVersion", "batch"))
+    handled = ("query", "version", "majorVersion", "batch", "apiVersion")
+    check_flags("about", flags, handled)
     if flags.get("batch"):
         return True
     if flags.get("version") or flags.get("majorVersion"):
         return str(maya_year(scene.version))
+    if flags.get("apiVersion"):
+        # Files do not tell the update, this is the first release
+        return maya_year(scene.version) * 10000
     raise NotImplementedError(f"about with {sorted(flags)}")
 
 
@@ -118,9 +122,19 @@ class Evaluation:
                 return [self.mode, "Evaluation graph is ready."]
             if flags.get("enabled"):
                 return self.mode != "off"
+            if list(flags) == ["query"]:
+                return ["off", "serial", "parallel"]
             raise NotImplementedError(f"evaluationManager query of {sorted(flags)}")
-        if flags.get("mode") not in ("off", "serial", "parallel"):
-            raise NotImplementedError(f"evaluationManager with {sorted(flags)}")
+        if flags.get("mode") is None:
+            raise RuntimeError(
+                "Use the 'mode' flag to change modes or the 'query' flag to check "
+                "the current mode."
+            )
+        if flags["mode"] not in ("off", "serial", "parallel"):
+            raise RuntimeError(
+                f"'{flags['mode']}' mode is not a supported evaluation manager mode."
+                "  Evaluation manager is not active."
+            )
         self.mode = flags["mode"]
         return True
 
@@ -143,6 +157,8 @@ def select_mode(args: tuple[Any, ...], flags: dict[str, Any]) -> bool:
 def internal_var(args: tuple[Any, ...], flags: dict[str, Any]) -> str:
     """The folder of temporary files, with the slashes Maya gives it."""
     check_flags("internalVar", flags, ("userTmpDir",))
+    if not flags or args:
+        return ""
     if not flags.get("userTmpDir"):
         raise NotImplementedError(f"internalVar with {sorted(flags)}")
     return tempfile.gettempdir().replace("\\", "/") + "/"
@@ -164,14 +180,21 @@ class Interface:
         }
 
     def up_axis(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-        check_flags("upAxis", flags, ("query", "axis"))
+        check_flags("upAxis", flags, ("query", "axis", "rotateView"))
+        if args:
+            raise ValueError(f"No object matches name: {args[0]}")
         if "axis" not in flags:
-            raise NotImplementedError(f"upAxis with {sorted(flags)}")
+            if flags.get("rotateView"):
+                raise RuntimeError("Cannot rotate the view without changing Up-axis")
+            raise RuntimeError("Not enough arguments")
         if flags.get("query"):
             return self.up
-        if flags["axis"] not in ("y", "z"):
-            raise NotImplementedError(f"upAxis -axis {flags['axis']!r}")
-        self.up = str(flags["axis"])
+        axis = str(flags["axis"])
+        if axis not in ("y", "z"):
+            raise RuntimeError("Invalid Up-axis specification")
+        if axis == self.up:
+            log.warning("%s-axis is already the Up-axis", axis.upper())
+        self.up = axis
         return None
 
     def select_pref(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
@@ -185,8 +208,13 @@ class Interface:
         return None
 
     def help(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-        check_flags("help", flags, ("query", "popupMode"))
-        if strings(args) or "popupMode" not in flags:
+        handled = ("query", "popupMode", "popupDelay", "popupDisplayTime")
+        check_flags("help", flags, handled)
+        if strings(args):
+            raise NotImplementedError("help of a command")
+        if not flags.get("query") and "popupMode" not in flags:
+            return None
+        if "popupMode" not in flags:
             raise NotImplementedError("help of a command")
         if flags.get("query"):
             return self.popup
@@ -223,8 +251,11 @@ class Preferences:
             "intValueAppend",
             "floatValueAppend",
             "stringValueAppend",
+            "list",
         )
         check_flags("optionVar", flags, handled)
+        if flags.get("list") and not flags.get("query"):
+            return sorted(self.values) or None
         if flags.get("query") is not None and flags.get("query") is not True:
             # `optionVar(q="name")`, the name given to the flag
             return self.values.get(str(flags["query"]), 0)
@@ -314,28 +345,43 @@ def _plugin_name(word: str) -> str:
     return name
 
 
+# What only the plugin itself tells
+_PLUGIN_DETAILS = ("path", "dependNode", "vendor", "command", "unloadOk")
+
+
 def plugin_info(plugins: Plugins, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """What a session knows of plugins once it read the file: those the file
     requires, and those `loadPlugin` added, loaded."""
-    handled = ("query", "loaded", "registered", "version", "listPlugins", "name")
-    check_flags("pluginInfo", flags, handled)
-    if not flags.get("query"):
-        raise NotImplementedError("pluginInfo edits")
+    states = ("query", "loaded", "registered", "version", "listPlugins", "name")
+    handled = ("pluginsInUse", "edit", "remove", "autoload", *_PLUGIN_DETAILS)
+    check_flags("pluginInfo", flags, (*states, *handled))
+    if not (flags.get("query") or flags.get("edit")):
+        raise RuntimeError("Plug-in path must be specified in create mode")
     if flags.get("listPlugins"):
         return plugins.names() or None
-    (name,) = strings(args)
+    if flags.get("pluginsInUse"):
+        used: list[str] = []
+        for plugin in plugins.scene.plugins:
+            if plugin.node_types:
+                used += [plugin.name, plugin.version]
+        return used or None
+    words = strings(args)
+    if not words:
+        raise RuntimeError(NOT_ENOUGH)
+    if len(words) > 1:
+        raise NotImplementedError("pluginInfo of several plugins")
+    name = words[0]
     required = {plugin.name: plugin for plugin in plugins.scene.plugins}
     known = required.get(name) or required.get(name.rpartition(".")[0])
+    loaded = known is not None or _plugin_name(name) in plugins.loaded
     if flags.get("loaded") or flags.get("registered"):
-        return known is not None or _plugin_name(name) in plugins.loaded
-    if flags.get("version"):
-        if known is None:
-            if _plugin_name(name) in plugins.loaded:
-                raise NotImplementedError(f"the version of {name}, loaded by name")
-            raise RuntimeError(
-                f'Plug-in, "{name}", was not found on MAYA_PLUG_IN_PATH.'
-            )
-        return known.version
+        return loaded
+    if flags.get("autoload") and flags.get("query"):
+        return False
     if flags.get("name"):
         return known.name if known is not None else name
+    if not loaded:
+        raise RuntimeError("Invalid object or value:")
+    if flags.get("version") and known is not None:
+        return known.version
     raise NotImplementedError(f"pluginInfo query of {sorted(flags)}")

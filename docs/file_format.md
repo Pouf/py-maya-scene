@@ -1105,8 +1105,10 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   `objExists` false. A name Maya cannot read, with a space or a digit
   first, raises `TypeError` ("Object x is invalid") in most commands, a
   syntax error `RuntimeError` in `ls`, "Invalid object name" in `setAttr`
-  and "cannot be found" in `connectAttr`, and `ValueError` ("Invalid path")
-  in `delete` and `parent` in Maya 2022, while `objExists` gives false. A
+  and "cannot be found" in `connectAttr`, and `ValueError` ("Invalid path
+  'x'.") in Maya 2022 for the commands that take nodes of the DAG, `delete`,
+  `parent`, `group`, `hide`, `select` or `sets`, while `objExists` gives false.
+  The attribute of a plug counts as well (`a.1x`). A
   node found by a name several nodes share comes first once renamed. Of
   the nodes a plug name shares, Maya takes the one that has the
   attribute, `getAttr` gives the value of each when several do, and a
@@ -1163,7 +1165,10 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
 - The selection is empty once a file is open, Maya does not save it.
   `select` keeps the order names come in. `-add` puts a selected name
   last, `-deselect`, `-toggle`, `-clear` and `-replace` do what they say,
-  and `select` with no name changes nothing. A name added goes after what
+  and `select` with no name changes nothing, but with `-toggle` or
+  `-deselect`, or an empty list that replaces, it leaves nothing selected.
+  Of several of these flags `-replace` counts first, then `-toggle`,
+  `-deselect` and `-add`. A name added goes after what
   is selected, a component already selected too. `-toggle` goes through the
   names one by one. A set stands for its members unless `-noExpand`. They
   come after everything the command names, in an order that differs between
@@ -1202,7 +1207,104 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   from the name (`box` gives `box1`), `duplicate -name` also skips the
   name the copy had first (`box` gives `box2`).
 
+### What commands check first
+
+Measured in Maya 2022 and 2025 by asking the conditions Maya's messages tell
+of, command by command. The error types and texts of both versions are
+compared by the replay of `<scene>.edits.json`.
+
+- The values of flags are read before the command runs, and one of a wrong
+  type raises `TypeError` "Invalid arguments for flag 'time'.  Expected
+  string, got int", two spaces after the point. Several values asked at once
+  read `( float, float )`, a range `(time, [time])`, and what was given is
+  told by its types, `[ str, int ]` for a list. A flag with no argument takes
+  any number and is on when that is not 0. Given anything else it raises "Flag
+  'lock' must be passed a boolean argument", with " when query flag is set"
+  for a flag that takes a value otherwise.
+- A number is taken for a text, `None` for a text too, and a text with a unit
+  for a length, an angle or a time (`"5cm"`, `"1sec"`). A number with
+  decimals is cut to a whole one for a whole number. A flag that can be used
+  several times takes one value or a list of them, and an empty list is the
+  same as no flag. A range is a tuple of one or two numbers, or a text
+  (`"1:5"`, `"5:"`), and only a range of times may hold `None`.
+- A query asks for a flag that takes one argument whatever its value,
+  `playbackOptions(query=True, minTime=False)` answers the start. A flag that
+  takes none or several (`xform -translation`) is not asked for when it is off.
+- Then each object must be there, "No object matches name: x" (`ValueError`),
+  before anything is changed. `None` among the objects is passed over. A
+  command that needs one and gets none raises `TypeError`, "Error retrieving
+  default arguments" with nothing named and nothing selected, "Not enough
+  objects for this command (expected at least 1)." for an empty list. `move`,
+  `rotate`, `scale`, `xform` and a few others take the selection for an empty
+  list. With `-query` or `-edit` nothing is asked for here, the command raises
+  its own error.
+- `exactWorldBoundingBox`, `instance`, `makeIdentity`, `objectCenter`,
+  `parent`, `reorder` and `transformLimits` take the DAG nodes selected, with
+  their components and pivots, and pass over the plugs and the other nodes.
+  With none of them selected they raise "Error retrieving default arguments",
+  and so do `objectCenter` and `transformLimits` with several, the components
+  of a shape counting once.
+- `move`, `rotate` and `scale` take three numbers at most before the names.
+  The first go to the axes asked, `move(5, "box", moveY=True)`, and with none
+  asked to x, y and z in turn. The ones left out are 0, or 1 for `scale`. A
+  text with a unit counts as a number.
+- A name several nodes have is an error for most commands ("More than one
+  object matches name"). A plug several nodes of one name have stands for
+  each of them in `getAttr`, `setAttr`, `deleteAttr` and the key commands.
+  `setAttr` shares the numbers it is given out among them, the last node of
+  the scene first.
+- An attribute a transform lacks and its shape has is the shape's,
+  `box.visibleInShadows`, when one shape has it, those shown before the
+  intermediate ones.
+- A set given to `group`, `exactWorldBoundingBox` or a key command
+  stands for its members, components too, which come after the other objects.
+  `objectCenter` takes the first member.
+- An error about the value of a flag names the flag as it was given, by its
+  short name too. `edit` and `query` have an error of their own, "Argument to
+  query flag must be a boolean".
+- `connectionInfo`, `attributeQuery` and `isConnected` count their objects
+  before they look at the flags, "Not enough objects for this command
+  (expected at least 1)." and "Too many objects or values.", both `TypeError`.
+  `objExists` with nothing raises "Too few arguments given.".
+- `rename`, `reorder` and `duplicate` take no components, and `duplicate` and
+  `reorder` pass over them when a node is named too.
+- What a command says and what it raises differ. Maya prints a warning and
+  goes on for a limit it drops, a locked node it skips or a node it already
+  holds, and raises "Command x failed. Open Script Editor for details." or
+  "Maya command error" when it told the reason before.
+
 ### What commands answer about attributes
+
+- `attributeQuery` answers one thing. Of several flags it takes the first of
+  `-listEnum`, `-numberOfChildren`, the short, long, nice and type names,
+  `-listDefault`, a limit, and only the flags that answer yes or no can be
+  asked together, which then have to hold all. Two of `-listParent`,
+  `-listChildren` and `-listSiblings` raise "ls|lc|lp flags cannot be
+  combined.", a value next to anything else "Only boolean flags can be
+  combined.", no flag "No information was requested.". `-type` asks a node
+  type, of which an attribute that `addAttr` gave a node of the scene does not
+  exist.
+- The nice name of an attribute of a node type is its long name with a
+  capital first and a space after each small letter another character
+  follows, `translateX` gives `Translate X`. A few types have names of their
+  own, `keepBorder` of a `polyReduce` is `Preserve Borders`. An underscore of
+  an added attribute ends a word too and is dropped.
+- `getAttr` passes over the nodes named among plugs, and `-type` wins over its
+  other flags. `listAttr` with both `-locked` and `-unlocked` filters by
+  neither.
+- `deleteAttr -attribute` given no node takes the selection, `camera` never
+  does.
+- The filters of `listAttr` add up, but `-scalar`, `-array` and
+  `-scalarAndArray`, of which one is enough. `-settable`, `-connectable`,
+  `-read` and `-write` go by what the type declares, whatever locks or drives
+  the plug. `-array` lists the multis, and arrays of numbers and vectors an
+  `addAttr` made. A compound is listed when it passes, or when one of its
+  children does for a filter that is not about the compound.
+- `connectionInfo` takes exactly one flag. `-isSource` and `-isDestination`
+  are true for a child of a connected compound, `-isExactSource` and
+  `-isExactDestination` for the connected plug alone, and `-getExactSource`
+  and `-getExactDestination` name that one. `-getLockedAncestor` names the
+  closest plug that holds the lock, the plug itself first.
 
 - `listAttr` lists the attributes of the parent types first, each type in
   the order its class declares them. The class of a type lists late
@@ -1256,6 +1358,13 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   the parent of the next (`lightDataArray.lightDirection`). It does not
   know the name `listAttr` gives an attribute two levels under a multi
   (`lightDataArray.lightDirectionX`). Maya 2022 takes no name with a parent.
+- The name of a plug may skip attributes above it (`a.mc[0].mcD` for
+  `a.mc[0].mcN.mcD`), but no multi, each of which needs its index, and each
+  attribute named has to be under the one before. Commands answer with the
+  names of the multis on the way and of the plug itself, and a curve made on
+  it is named the same way (`a_mc_0__mcD`).
+- The filters of `listAttr`, as `-keyable` or `-locked`, list a child of a
+  multi as soon as it has the flag in one element.
 - `getAttr -settable` is false for a locked plug and for a connected one,
   and stays true when an animation curve drives the plug.
 - `getAttr` gives the numbers of a compound as one tuple in a list
@@ -1317,8 +1426,9 @@ Measured on Maya 2022 and 2025 (`scripts/mayapy/dump_commands.py`).
   passes over the nodes that have none.
 - `listAttr -scalar` keeps the attributes of one number, an address
   included, `-hasData` leaves out messages, `-unlocked` locked plugs,
-  `-string` takes patterns of the attribute's own long name and
-  `-shortNames` gives the short names of the multis and of the attribute.
+  `-string` takes patterns of the attribute's own long name, or of its short
+  name with `-shortNames`, which gives the short names of the multis and of
+  the attribute.
   `-multi` lists the elements Maya made, which depends on what was asked
   before.
 - `addAttr -query` answers in centimetres, radians and seconds. A nice name
@@ -1464,8 +1574,9 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   `RuntimeError` for a name with other characters than letters, digits and
   `_` or with a digit first ("Long name 'x' contains invalid characters."),
   for a name the node has, long or short ("Found no valid items to add the
-  attribute to."), for a type Maya lacks and for a locked node, and
-  `ValueError` for a missing node.
+  attribute to."), for a type Maya lacks, for a locked node and for the long
+  name `attributeAliasList` or the short name `aal` ("Long name
+  'attributeAliasList' is reserved."), and `ValueError` for a missing node.
 - Maya gives some attributes more than was asked. A `bool` gets the limits
   0 and 1, a `byte` and a `char` 0 and 255, an enum its first and last
   fields, or 1000 and -1 with no names. A message is not storable, a multi
@@ -1886,8 +1997,10 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   mean by its name, and `-staticChannels` those of them whose keys all
   hold one value. `-timeAnimationCurves` off keeps the curves of time,
   `-unitlessAnimationCurves` off the driven keys. `-constraints` deletes
-  the constraints that drive a node, but for those that drive a locked
-  plug of it. The plugs keep the values they had then. With no node and nothing selected they delete nothing.
+  the constraints connected to a node either way, those that drive it and
+  those it is a target of, but for one connected to a locked plug of the node
+  named. The plugs keep the values they had then. With no node and nothing
+  selected they delete nothing.
 - `delete -inputConnectionsAndNodes` breaks the connection into a plug.
   The node that drove it goes too when it is outside the DAG and drives
   nothing else, and only that node, what drives it stays. A conversion
@@ -1907,7 +2020,8 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   -evaluation` too.
 - `objectCenter` is the center of the box `xform -worldSpace -boundingBox`
   gives, of a shape too, and with `-local` that of the `boundingBox`
-  attributes. A component counts as its shape, a pivot as its transform. Of
+  attributes. The box of a joint holds its own place. A component counts as
+  its shape, a pivot as its transform. Of
   several axes it answers the first, and any other plug raises its bare
   command error.
 - `displaySmoothness -polygonObject` 1 to 3 sets `displaySmoothMesh` of
@@ -1925,7 +2039,11 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
 - `hide` takes a node, what is under it and their components out of the
   selection, and the plugs of the node when it was selected itself. With no
   name, `hide` and `showHidden` pass over the plugs, the components and the
-  nodes outside the DAG that are selected. `group` passes over plugs and
+  nodes outside the DAG that are selected. `hide` of components of a mesh
+  hides faces, those of the vertices or edges named, in a set named after the
+  shape (`boxShapeHiddenFacesSet`). A pivot given to `hide` or `showHidden`
+  stands for its node, and `hide` of what is selected drops every component
+  from the selection. `group` passes over plugs and
   components, and raises `RuntimeError` "Not enough objects or values." when
   nothing else is selected.
 - `xform`, `move`, `rotate`, `scale` and `showHidden` write nothing on a
@@ -1968,6 +2086,47 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
 - A default node the file does not name gets a record once an edit has
   something to keep, `select -ne :lambert1;` after the last default node
   of a `.ma`, a `SLCT` group after the last one of a `.mb`.
+- `connectAttr -lock` locks the destination through the connection, and the
+  file keeps that lock with the connection, `connectAttr -l on` in a `.ma`.
+  `getAttr -lock` answers it, `setAttr -lock off` takes it off, and the plug
+  stays locked with nothing into it when its source is deleted. A copy of the
+  node has the plug locked and no connection.
+- A locked plug keeps its connection. `disconnectAttr`, `connectAttr -force`,
+  `delete -channels` and `delete -inputConnectionsAndNodes` raise or skip it
+  with a warning, and `delete` leaves a node whose deletion would break a
+  connection into a locked plug it would go with ("Skipping deletion of 'x'
+  due to locked attributes.").
+- `connectAttr` tells why it makes no connection in this order, the source not
+  readable ("Source attribute must be readable."), a multi with no element
+  asked ("Incompatible multi-attribute parent levels."), then the types ("Data
+  types of source and destination are not compatible."). When the destination
+  is not writable it says that alone. `disconnectAttr` of two missing plugs
+  tells the destination first, and "The destination attribute cannot be found."
+  for a node named with no attribute.
+- `addAttr`, `deleteAttr` and `renameAttr` refuse a locked node, and
+  `deleteAttr` and `renameAttr` a locked attribute. `addAttr` on several nodes
+  adds to those it can. Maya 2022 prints the reason as a warning and raises
+  the last line of the text only, Maya 2025 raises it whole. `deleteAttr`
+  deletes none of its attributes when it refuses one.
+- `addAttr` of a limit the other one crosses drops the new limit with a
+  warning. At creation a minimum above the maximum swaps the two, and a default
+  out of the limits is dropped.
+- `removeMultiInstance` of a connected element needs `-break`. An element that
+  is locked stays when it is named alone or in a range, with the error "Cannot
+  remove locked attribute 'a.mu[2]'.", and goes with the others when the whole
+  multi is named.
+- `group`, `reorder` and `parent` refuse to take a child from a locked parent
+  or to change the order of siblings when one is locked ("Node '|grp' has
+  locked children and cannot be reordered."). `parent` skips a node that is
+  under the target already, with a warning.
+- `createNode -shared` answers nothing and makes nothing when a node of the
+  name exists, but a DAG node does not count one outside the DAG. `-parent` of
+  a type outside the DAG warns and is ignored, and a parent that is not there
+  puts the node in the world with a warning.
+- `delete` of faces with nodes named in the same call deletes the DAG nodes and
+  the sets too, and leaves the other nodes and the locked ones with no error.
+  A locked node named alone raises "Cannot delete locked node 'x'.". One named
+  with nodes that are deleted, and a node above a locked one, stay in silence.
 - `upAxis` is not saved, a file tells nothing of it. In a batch session
   `selectMode` answers false for objects and for components and takes no
   mode, and `selectPref` holds its switches for the session.
@@ -2036,6 +2195,22 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   translation for the scale pivot. `-zeroTransformPivots` sets the pivots
   and their translations to zero and puts in the translation where the
   matrix puts the node.
+- `xform` sets its flags in this order: the rotate order, the scale pivot,
+  the matrix, the scale, the shear, the rotate pivot, the rotation, the
+  translation, then `-zeroTransformPivots`, each on the node as the ones
+  before left it. With `-matrix` the other values are left, but the pivots,
+  set before it, and `-zeroTransformPivots`. `-shear` leaves a joint as it
+  is, with no error.
+- A pivot given or asked with `-objectSpace` is on the node before its scale
+  and shear `S`. The scale pivot is so already. The rotate pivot is the
+  pivot given, less the scale pivot, through `S`, plus the scale pivot and
+  its translation. `-relative` adds the pivot given through `S`, and with
+  `-worldSpace` the one given turned back from the world. With
+  `-worldSpaceDistance` a distance is divided by how much longer it is once
+  in the world, but a scale pivot with no `-objectSpace`.
+- `xform -relative -objectSpace` moves along the node's own axes, scale and
+  shear included, and turns about them. `-relative` alone moves in the
+  parent and adds a turn after the node's own.
 - Absolute `rotate` and `scale` set the node's own values whatever its
   parents, so does `-objectSpace`. `rotate -worldSpace` sets what makes
   the node turned so in the world. `rotate -relative -objectSpace` turns
@@ -2093,6 +2268,16 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   the pivots to those of the target in the world and leaves the node, and
   does nothing to a joint.
 - `xform -rotateOrder` keeps the orientation, with `-preserve` or not.
+- `move -worldSpaceDistance` and `xform -worldSpaceDistance` go along the
+  axes of the space asked by a distance measured in the world: the numbers
+  given are divided by how much longer they are there, the scale of the
+  node counted with `-objectSpace`.
+- `xform -query` refuses the flags that only edit ("'xform' command flag
+  '-preserve' cannot be used for queries."). It warns of a scale or a shear
+  asked with neither `-relative` nor `-worldSpace` ("Cannot query absolute
+  scale.  Defaulting to relative.") and of a shear asked with `-worldSpace`.
+- `makeIdentity -apply` refuses a node whose limits leave out 0, or 1 for a
+  scale, as it does for a node under it.
 
 ### Animation curves
 
@@ -2152,6 +2337,20 @@ last bit when it gets Maya's tangents.
   answers how many plugs got a key, none for a locked plug.
   `setDrivenKeyframe` makes an `animCurveU*` curve the driver drives, through
   a unit conversion for an angle, its inputs in the driver's scene units.
+- A curve named several times, or by its name and by the node it drives,
+  counts once, at its first place. Vertices, edges and faces among the
+  objects of a key command name no curve.
+- `keyframe` given nothing to change moves the keys to the time 0, and
+  answers how many. With several keys on a curve that raises "Cannot move
+  keys", as two keys at one time would. With `-relative` nothing moves.
+- `keyframe -query` gives what several flags ask key by key, the index, the
+  time, then the value, and with `-breakdown` of the breakdowns only.
+  `-keyframeCount` and `-name` take no `-timeChange` or `-valueChange`,
+  "Invalid flag combination". `-keyframeCount` with `-eval` is 0.
+- `findKeyframe` looks for the next key when `-which` is left out. With no
+  curve it answers the time it was given, or the current time.
+- `delete -channels` of a plug deletes the curves of that plug.
+  `delete -constructionHistory` passes over plugs and components.
 - `cutKey -clear` answers 0, `cutKey` how many curves lost keys, which
   Maya then keeps in its clipboard. A curve left with no key goes, and the
   plug it drove goes back to the value it holds, its default when it holds
@@ -2225,8 +2424,7 @@ last bit when it gets Maya's tangents.
   `-attribute` names a plug on the node and on each of those shapes,
   keyable or not, and a name none of them has is left out with no error.
   A compound stands for its children. `setKeyframe -attribute` counts a
-  plug only a shape has twice in what it returns. `findKeyframe -which
-  last` of a node with no curve answers the current time.
+  plug only a shape has twice in what it returns.
 - `setKeyframe`, `setDrivenKeyframe` and `bakeResults` take a node named
   alone with no `-attribute` as its keyable plugs and those of its
   shapes, locked ones left out. `setKeyframe` passes over a plug a driven
@@ -2238,9 +2436,14 @@ last bit when it gets Maya's tangents.
   parent constraint. The node gets an attribute named after the constraint,
   `blendPoint1`, `blendOrient1` or `blendParent1`, which drives the weight
   of the blend. It starts at 0, the side of the keys. A constraint made on
-  keyed channels makes the same blend and starts it at 1, its own side.
+  keyed channels makes the same blend and starts it at 1, its own side. The
+  attribute then goes by the name the constraint has before `-name` counts,
+  so `-name` changes nothing of it.
   `setKeyframe` passes over a scale or any other plug something else
-  drives.
+  drives, and over plugs that take no connection or are not writable.
+- `setKeyframe` and `bakeResults` take a node named twice once, but a plug
+  or a curve named twice counts twice, and a pattern takes the curves it
+  finds as if they were named.
 - Driven keys of a second driver go through a `blendWeighted`, which adds
   up its inputs, one curve for each driver. Driven keys on a plug keyed
   over time do too, and keys over time on that plug then change nothing.
@@ -2353,6 +2556,23 @@ last bit when it gets Maya's tangents.
   playback range moves the animation range to hold it, an end of the
   animation range moves the playback range inside. `-min` above `-max`
   swaps the two, and the same value for both leaves a frame between them.
+- `-by`, `-loop`, `-view`, `-playbackSpeed` and `-maxPlaybackSpeed` of
+  `playbackOptions` last for the session, no file holds them. `-by` 0 or less
+  becomes the least step with a warning, a speed below 0 and a word Maya lacks
+  raise.
+- `-shape off` keeps a key command from the shapes under the transforms named.
+  Without it a transform stands for its shapes too, and a plug of a shape can
+  be named by its transform.
+- `bakeResults` with no `-time` samples from the first to the last key of each
+  curve, and takes no plug something else drives ("Can only bake animation
+  curves when no time range is specified"). A curve can be named itself.
+  `-oversamplingRate 2` takes twice as many samples. Locked plugs are passed
+  over, and with `-simulation` the plugs nothing drives get keys too.
+- `setKeyframe` with several `-value` needs as many as there are times. One
+  value goes to every time.
+- `setDrivenKeyframe -query` answers `-driver` or `-currentDriver` with the
+  plugs that drive, None for a plug no driven key curve drives. `-driver` only
+  works in a query, and not with `-driven`.
 - In a session Maya keeps some values a file read gives otherwise: a linear
   in tangent of a first key stays as it was, a plug keyed at another time
   keeps its value until the time changes. The commands answer as Maya does
@@ -2431,6 +2651,22 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
   `outputGeometry[2]` has its history through `input[2]` alone. The members
   a set takes by components go by their index, and
   `defaultColorMgtGlobals` is never listed, not even in its own history.
+- `duplicate -upstreamNodes` copies what feeds the nodes too, but the default
+  nodes, each once, and connects the copies as their originals. A copy of a
+  shading group gets a `materialInfo` and its light links and holds nothing, a
+  copy of a shader, a texture or a utility joins the Hypershade's list its
+  original is in. A plug named stands for its node. Nodes outside the DAG are
+  left out, with a warning, when one in it is named too.
+- `duplicate` stops at the first name that finds nothing, and copies the
+  nodes named before it.
+- `parent` given fewer than two nodes of the DAG takes those selected after
+  them, or fewer than one with `-world` or `-removeObject`. When none of the
+  names given is in the DAG it fails, but with `-world`.
+- `namespace` turns the characters a name cannot hold into `_`, with a
+  warning, and drops the digits at the start of each part. `-add` of a nested
+  name makes each namespace on the way. `-rename` takes no `:`, `-parent` tells
+  where the renamed one goes. `-moveNamespace` raises on a name both have
+  unless `-force` is on, and leaves the source empty.
 - `listHistory -levels` upstream counts the nodes but transforms, and stops
   at the level. With `-future` a transform but the first counts for nothing
   with what it drives, with `-allConnections` every node counts. These two
@@ -2492,7 +2728,10 @@ Measured in Maya 2022 and 2025 on `points`.
   from 0, `degree` times at each end. A shape's `.cc` holds the curve, a
   `.mb` its `NRBC` chunk.
 - `makeIdentity` with no flag puts the placing values and the pivots at
-  rest. With `-apply` the points of the shapes take the node's matrix,
+  rest. `-translate off`, `-rotate off` or `-scale off` keep theirs, and the
+  rotate axis and the shear go to 0 even with the three off. Plugs,
+  components, shapes and nodes outside the DAG are passed over without a word.
+  With `-apply` the points of the shapes take the node's matrix,
   the values go to rest and the pivots stay where they are in the parent.
   Maya freezes the transforms under the node too, and their meshes.
 - `makeIdentity -apply` with `-translate`, `-rotate` or `-scale` freezes
@@ -2524,6 +2763,15 @@ Measured in Maya 2022 and 2025 on `points`.
   makes it. The tweaks of a mesh with history go into a `polyTweak` before
   it. A group and a node under it can be named together, in that
   order.
+- `makeIdentity -apply -normal` tells which normals a frozen mesh keeps.
+  Those it had locked are kept with any number and go through the inverse
+  transpose of the matrix, with no change of length. With 1 the normals
+  Maya computes are locked too, with 2 only when the matrix scales the axes
+  unevenly, with 0 none. 3 does as 2. A computed normal is locked at half
+  the sum the faces around give it, each face its normal times twice its
+  area times its angle at the vertex, in 32 bit floats. `polyNormalPerVertex
+  -query -xyz` gives it with a length of 1. A mesh with history takes the
+  number in `freezeNormals` of its `transformGeometry`, which does the same.
 - A frozen mesh keeps its vertices and takes the move of each one as a
   tweak, `.pt[i]`, in 32 bit floats: the tweak the vertex had plus the
   move from where it was. Maya holds the vertex plus the tweak in 32 bit
@@ -2652,6 +2900,15 @@ Measured in Maya 2022 and 2025 with `constructionHistory` off, on the fixture
   each vertex, from its border or from its last edge.
 - `polyInfo` writes `FACE` or `EDGE`, the number and the vertices in columns of
   seven characters, and `Hard` for a hard edge.
+- `polyInfo -nonManifoldEdges` lists the edges of more than two faces and those
+  their two faces walk the same way. `-nonManifoldVertices` lists the ends of
+  those edges and the vertices whose faces make more than one fan,
+  `-laminaFaces` the faces that have the edges of a face of a lower number.
+  They answer mesh by mesh, by the name of the transform, for the whole mesh
+  when components are named, and `None` when there is nothing to tell.
+- `polyColorPerVertex -remove` takes the colour of the corners named. The
+  colours left are numbered again in the order the faces use them, and a set
+  with none left keeps its name only.
 - `polyEvaluate -vertexComponent` and `-edgeComponent` count the vertices and
   edges with a crease with those selected.
 - **Faces extruded** (`polyExtrudeFacet`). The faces keep their numbers and the
@@ -2845,7 +3102,8 @@ Measured in Maya 2022 and 2025 on `rig`.
   switch does too, once Maya computes the value. It then keeps what it
   got when the limit goes off.
 - `transformLimits -query` gives translations in centimetres whatever the
-  unit of the scene, `getAttr` on the limits in that unit.
+  unit of the scene, `getAttr` on the limits in that unit. It gives nothing
+  for a plug or a node outside the DAG.
 - `removeMultiInstance` removes an element and what is under it, with
   `-b true` its connections, and refuses a connected element without.
 - Constraints: a point and a parent constraint place a target at its
@@ -2867,7 +3125,14 @@ Measured in Maya 2022 and 2025 on `rig`.
 - A constraint Maya makes is named `<driven>_<kind>1` under the driven
   node, with an added weight attribute per target (`<target>W0`, short
   `w0`), its own channels not keyable, `enableRestPosition` on and its
-  rest values the ones it gives at once.
+  rest values the ones it gives at once, or those the node has when made
+  with a weight of 0. With no target left or none with a weight the node goes
+  to the rest values, also when `-remove` takes the last target and the
+  constraint with it. A scale constraint keeps its rest scale for the session,
+  and rests at 1 once the file is opened again.
+- `-remove` needs no `-edit` and passes over `-name` and over the objects
+  that are no targets. Given one node only it answers the constraint of the
+  node and removes nothing.
 - `camera` names its transform after `name`, with a number Maya always
   adds, and its shape `<name>Shape<number>`. `-lockTransform` locks the
   transform's translation and rotation and the shape's center of interest
@@ -2923,7 +3188,10 @@ Measured in Maya 2022 and 2025 on `rig`.
   "attributeAlias"` in `.ma` (`{"alias","attribute"}` in Maya 2022), and
   plug names take them. `aliasAttr` replaces the alias of a plug, refuses
   a name taken by an alias or an attribute, and answers "" for a plug with
-  none.
+  none. Of several pairs it leaves out those with a plug it does not find or
+  a name no alias can have, and raises when none is left. A name that is
+  taken stops it, the pairs before it done. `-remove` goes through all the
+  plugs, then raises for those that had no alias.
 - `skinCluster` of joints and a mesh weights each vertex by the inverse of
   its distance to each joint's bone, from the joint to its child joint or
   the joint itself with none, to the power of the dropoff (4), keeps the
@@ -2936,6 +3204,9 @@ Measured in Maya 2022 and 2025 on `rig`.
   each `dropoff`, `bindMethod` 1 and `useComponentsMatrix` on, and uses the
   bind pose its joints are in, or makes one, `bindPose<n>`, with their
   `xform` matrices, their world matrices in `bindPose` and `bindPose` on.
+- `pointConstraint -query` and the like take a constraint or what it
+  constrains. With no other flag, or with `-name` or `-maintainOffset`, they
+  answer the name of the constraint, and nothing on a node that has none.
 - `ikHandle` puts a handle at the end joint, its `poleVector` twice the
   unit vector from the line of the chain's ends to its second joint, in
   the world, for the rotate plane solver, `rootOnCurve` on, an effector
@@ -3100,7 +3371,8 @@ Measured in Maya 2022 and 2025 on `rig`.
 - `filterExpand` keeps the objects and components of the kinds its masks
   name, each component on its own unless `expand` is off, named by their
   transform, or with `fullPath` components by their shape's full path.
-- `polyEvaluate` with several counts answers them by flag. A curve shape
+- `polyEvaluate` with several counts answers them by flag. The counts of
+  several meshes add up, and what is no mesh is passed over. A curve shape
   tells its `degree`, `spans` and `form` from its curve.
 - `setKeyframe -insert` between keys gives the new key the curve's value
   and slope there, fixed tangents whose x is the time to the key before or
@@ -3122,6 +3394,55 @@ Measured in Maya 2022 and 2025 on `rig`.
   its child the joint orient and translation that keep it where it was.
   With `children` it goes down the joints in turn. Maya skips a joint that
   has rotations, and does nothing when a child joint has, with a warning.
+- `joint` flags `-angleX`, `-limitX`, `-limitSwitchX` and `-stiffnessX` set
+  `rotateX`, the two limits with their switches, the switches alone, and the
+  stiffness held between 0 and 100. `-degreeOfFreedom xy` locks `rotateZ` and
+  unlocks the others. `-edit` changes the first joint named only. `-position`
+  moves what is under the joint along, `-component` leaves it in place.
+- `camera` refuses a value out of its bounds ("Out of bound value for
+  focalLength."), where `setAttr` goes by other limits. The focal length and
+  the apertures have to give a field of view of 0.01 radians or more and at
+  least 0.055 less than a half turn, the near clip plane is before the far one,
+  the shutter angle goes from 1 to 359, and the center of interest, the lens
+  squeeze, the orthographic width and the camera scale are above 0. The text
+  calls each film aperture by the name of the other one.
+- `ikHandle` with no `-endEffector` takes its ends from the selection. One
+  joint is the end, and the chain starts at the topmost joint above it or at
+  `-startJoint`. Two joints are both ends in either order, whatever
+  `-startJoint` says. With `-endEffector` the selection does not count. The
+  chain goes through transforms between joints, but the effector is made
+  under the parent of the end, which has to be a joint. Most of its failures
+  leave nothing selected.
+- Deleting an IK solver deletes the handles that use it and their effectors.
+- `ikHandle -setupForRPsolver` and `-snapHandleToEffector`
+  change nothing of a handle at rest. `-edit -disableHandles` sets the
+  `ikBlend` of a handle to 0, `-enableHandles` to 1.
+- A bind joins the bind pose its joints are members of while they stand as it
+  holds them, and makes another one else. A pose takes each joint after the
+  nodes above it. It holds itself the matrix of a node that has no `bindPose`,
+  or whose own is that of another pose. `-addInfluence` connects the `bindPose`
+  of such a joint too.
+- `skinCluster -unbind` takes the cluster and its bind pose away, puts the
+  points of the mesh back at rest, keeps the `Orig` shape and unlocks what the
+  bind locked.
+  `-unbindKeepHistory` turns the cluster off and keeps it with its weights.
+- `skinCluster -edit -dropoffRate` with `-influence`, or
+  `-maximumInfluences` with `-obeyMaxInfluences`, spread the weights again by
+  distance as a new bind does. A dropoff goes from 0.1 to 100.
+  `-removeUnusedInfluence` cannot go with `-addInfluence`.
+- `skinPercent -transform "" -ignoreBelow 0.1 -query` lists the influences of
+  a weight of 0.1 or more.
+- `copySkinWeights -mirrorMode YZ` gives each vertex below 0 along x the
+  weights of the one across, with each influence turned into the one across by
+  its place, its label (left for right) or its name. `-mirrorInverse` goes the
+  other way.
+- `blendShape -edit -remove -target` takes the target, its weight and its
+  alias away, and `-geometry` gives the blend shape another shape or takes one
+  from it. `-resetTargetDelta` leaves a target a shape gives as it is.
+- `cluster -weightedNode` deforms by a transform of the scene in place of a
+  handle. `-after`, `-frontOfChain` and `-parallel` exclude each other. A
+  deformer whose name starts with a digit or holds other characters raises,
+  where other commands change the name.
 - `matchTransform` gives nodes the world translation, rotation and scale
   of the last node, those its flags pick, or with `-pivots` puts their
   pivots where its pivots are in the world.
@@ -3273,7 +3594,10 @@ Measured in Maya 2022 and 2025 with one expression per rule.
   or an enum, a half away from zero, and a boolean is on from 0.5.
 - A text that ends too soon or has a sign out of place, as `b.tx = (1;`,
   raises `RuntimeError` and makes no node, and so does `return`. A last
-  statement needs no `;`.
+  statement needs no `;`. The error tells the place, "Line 0.10: Syntax
+  error", as the line from 0 and the column where the word that is wrong ends,
+  in the text put in braces with a `;` added when it lacks one. Past the first
+  line the line itself is told before.
 - An expression that fails, as by a division by 0, and one that does not set
   an output leave the plug at the value it had in the session. A variable read
   before it is set holds what the memory held.
@@ -3504,6 +3828,15 @@ or `unlock`. A lock edit shows as `setAttr` with `-lock` but is a `lock` or
 node itself, and `-dagPath` goes with `-nodes` alone, with `-editNodes` it
 raises `RuntimeError`.
 
+`-onReferenceNode` gives the edits one reference node holds, which tells those
+of a nested reference made in the file above it from those of the scene.
+`-showNamespace` off drops the namespaces of the names in the edits,
+`-showDagPath` off their paths. A plug or a component stands for its node. The
+flags that do not go together raise `RuntimeError` with the whole list of
+flags, by short then long name ("One of these flags must be used:
+'f/filename', ..."). Two names raise "Please specify a single node or file
+name.".
+
 ### References loaded, edited and removed
 
 Measured in Maya 2022 and 2025 on the scene `stage`, which references `prop`
@@ -3620,7 +3953,8 @@ What a plug keeps once its source goes:
 
 A constraint loses a target once every connection into `target[n]` is broken,
 with its weight attribute, even a locked one. With no target or no weight,
-point gives `restTranslate`, orient and aim `restRotate`, parent both.
+point and pole vector give `restTranslate`, orient and aim `restRotate`,
+parent both.
 
 **Names.** A node and a namespace cannot share a name: the one made last takes
 the next number after the highest either uses. A namespace that goes frees its

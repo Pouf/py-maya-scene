@@ -9,22 +9,40 @@ import logging
 import math
 import re
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from ..models.name_index import joined
 from ..models.rename import taken_elsewhere
+from ..resolvers.file_attributes import maya_year
 from .attributes import get_attr, internal
-from .components import points_named
+from .components import component_of, is_component, points_named
 from .connections import instanced
-from .edits import connect_attr, legal_name, named, next_name, resolved_name, set_attr
-from .flags import check_flags, one_string, single, strings
+from .edits import (
+    connect_attr,
+    legal_name,
+    named,
+    next_name,
+    rename,
+    resolved_name,
+    set_attr,
+    set_free,
+)
+from .flags import (
+    COMMAND_ERROR,
+    NOT_ENOUGH,
+    check_flags,
+    one_string,
+    single,
+    strings,
+)
 from .geometry import deformed_shapes
 from .history import list_history
 from .names import in_namespace
 from .node_edits import create_named
-from .nodes import first_shape, is_a, long_name
+from .nodes import check_there, first_shape, is_a, long_name
 from .transforms import (
     IDENTITY,
+    PIVOT_NAMES,
     Placement,
     cross,
     decompose,
@@ -71,27 +89,80 @@ def _sources(wiring: Wiring, node: Node, attribute: str) -> dict[int, Node]:
     return found
 
 
-def _skin_cluster(wiring: Wiring, word: str) -> Node:
-    """The skin cluster named, or the one in the history of a geometry."""
+# The shapes a deformer is named by, a cluster's handle and a lattice
+_HANDLES = ("clusterHandle", "lattice", "baseLattice")
+
+
+def deformer_of(wiring: Wiring, node: Node, kind: str) -> Node | None:
+    """The node when it is a deformer of a type, or the first one its handle
+    drives or its shape has in its history."""
     names = wiring.names
-    node, _ = names.one(word)
-    if node.type == "skinCluster":
+    if is_a(node, kind):
         return node
-    found = []
-    # A hidden geometry has its skin too
-    shape = names.name(first_shape(node))
-    for name in list_history(wiring, (shape,), {}) or []:
+    shape = first_shape(node)
+    if shape.type in _HANDLES:
+        for plug in wiring.ends(shape)[1]:
+            if is_a(plug.node, kind):
+                return plug.node
+    if not shape._is_shape:
+        return None
+    # A hidden geometry has its deformers too
+    for name in list_history(wiring, (names.name(shape),), {}) or []:
         other, _ = names.one(name)
-        if other.type == "skinCluster":
-            found.append(other)
+        if is_a(other, kind):
+            return other
+    return None
+
+
+def deformer_named(wiring: Wiring, args: tuple[Any, ...], kind: str) -> Node:
+    """The one deformer of a type that names stand for."""
+    names = wiring.names
+    named_nodes: list[Node] = []
+    for word in strings(args):
+        if is_component(names, word):
+            node = component_of(names, word)[0]
+        else:
+            node, _ = names.one(word)
+        if node not in named_nodes:
+            named_nodes.append(node)
+    if len(named_nodes) != 1:
+        raise RuntimeError("A single deformer should be specified in edit/query mode.")
+    (node,) = named_nodes
+    found = deformer_of(wiring, node, kind)
+    if found is not None:
+        return found
+    if maya_year(names.scene.version) == 2022 and node.is_dag:
+        node = first_shape(node)
+        if not node._is_shape:
+            raise RuntimeError("Item selected is not a deformer.")
+    raise RuntimeError(
+        f"Expected a {kind} deformer or a deformed shape. "
+        f"Found '{names.name(node)}' instead."
+    )
+
+
+def matched(names: Names, word: str) -> Node:
+    """The node a rigging command is given by name."""
+    found = names.find(word) if word else []
     if not found:
-        raise RuntimeError(f"No skinCluster found on {word}.")
-    return found[0]
+        raise RuntimeError(f"Found 0 matches for '{word}'.")
+    return names.one(word)[0]
+
+
+def influence_of(names: Names, influences: dict[int, Node], word: str) -> int:
+    """The index of the influence `skinPercent` names."""
+    node = matched(names, word)
+    for index, influence in influences.items():
+        if influence is node:
+            return index
+    raise RuntimeError(f"{word} is not an influence object for this skin.")
 
 
 def percent_skin(wiring: Wiring, word: str, vertices: list[str]) -> Node | None:
     """The skin cluster `skinPercent` names, None when it deforms none of the
     shapes the vertices are of."""
+    for vertex in vertices:
+        check_there(wiring.names, vertex)
     found = wiring.names.find(word)
     if not found or found[0][0].type != "skinCluster":
         raise RuntimeError("No match for skin cluster.")
@@ -110,42 +181,60 @@ def _shapes_of(wiring: Wiring, node: Node) -> list[str] | None:
     return [wiring.names.name(shape) for _, shape in shapes] or None
 
 
+# The settings of a skin cluster and the attributes that hold them, the one
+# Maya answers of several first
+SKIN_SETTINGS = {
+    "skinMethod": "skinningMethod",
+    "normalizeWeights": "normalizeWeights",
+    "maximumInfluences": "maxInfluences",
+    "bindMethod": "bindMethod",
+}
+
+
 def skin_cluster(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     handled = (
         "query",
         "influence",
         "weightedInfluence",
         "geometry",
-        "maximumInfluences",
-        "normalizeWeights",
+        "deformerTools",
+        "obeyMaxInfluences",
         "dropoffRate",
-        "skinMethod",
+        "lockWeights",
+        *SKIN_SETTINGS,
     )
     check_flags("skinCluster", flags, handled)
-    word = single("skinCluster", args)
-    node = _skin_cluster(wiring, word)
+    node = deformer_named(wiring, args, "skinCluster")
     names = wiring.names
     influences = _sources(wiring, node, "ma")
-    if flags.get("influence") or flags.get("weightedInfluence"):
-        found = [names.name(influences[index]) for index in sorted(influences)]
-        if flags.get("weightedInfluence"):
-            weighted = _weighted(node)
-            found = [
-                names.name(influences[i]) for i in sorted(influences) if i in weighted
-            ]
-        return found or None
-    if flags.get("geometry"):
-        return _shapes_of(wiring, node)
-    if flags.get("maximumInfluences"):
-        return int(_value(wiring, node, "maxInfluences"))
-    if flags.get("normalizeWeights"):
-        return int(_value(wiring, node, "normalizeWeights"))
-    if flags.get("skinMethod"):
-        return int(_value(wiring, node, "skinningMethod"))
+    for flag, attribute in SKIN_SETTINGS.items():
+        if flags.get(flag):
+            return int(_value(wiring, node, attribute))
+    if flags.get("obeyMaxInfluences"):
+        return bool(_value(wiring, node, "maintainMaxInfluences"))
+    asked = flags.get("influence")
+    if flags.get("lockWeights"):
+        if not isinstance(asked, str):
+            raise NotImplementedError("skinCluster query of lockWeights alone")
+        return bool(_value(wiring, matched(names, asked), "lockInfluenceWeights"))
     if flags.get("dropoffRate"):
-        # Maya answers nothing for a skin cluster's dropoff rate
+        # Maya answers the rate of one influence only
+        found = names.find(asked) if isinstance(asked, str) else []
+        for index, influence in influences.items():
+            if found and influence is found[0][0]:
+                return float(_value(wiring, node, f"dropoff[{index}]"))
         return None
-    raise NotImplementedError(f"skinCluster query of {sorted(flags)}")
+    if flags.get("deformerTools"):
+        return [influences[index].path for index in sorted(influences)] or None
+    found = []
+    if flags.get("geometry"):
+        found += _shapes_of(wiring, node) or []
+    if flags.get("influence") or flags.get("weightedInfluence"):
+        weighted = influences if flags.get("influence") else _weighted(node)
+        for index in sorted(influences):
+            if index in weighted:
+                found.append(names.name(influences[index]))
+    return found or None
 
 
 def _weights(node: Node, vertex: int) -> dict[int, float]:
@@ -154,6 +243,16 @@ def _weights(node: Node, vertex: int) -> dict[int, float]:
     element = node.attr(f"wl[{vertex}].w")
     for index in element._element_indices():
         found[index] = float(node.attr(f"wl[{vertex}].w[{index}]").value)
+    return found
+
+
+def _all_weights(node: Node) -> dict[int, dict[int, float]]:
+    lists = node.attr("wl")._sparse_elements()
+    if lists is not None:
+        return lists
+    found = {}
+    for vertex in node.attr("wl")._element_indices():
+        found[vertex] = _weights(node, vertex)
     return found
 
 
@@ -167,48 +266,78 @@ def _weighted(node: Node) -> set[int]:
 
 
 def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-    """With `query`, the weights of a vertex for every influence or for one
-    `transform`, or the influences with `transform` given nothing."""
-    check_flags("skinPercent", flags, ("query", "value", "transform"))
+    """With `query`, the weights of a vertex for every influence, the mean
+    weight of vertices for one `transform`, or the influences with
+    `transform` given nothing, those that reach `ignoreBelow`."""
+    check_flags("skinPercent", flags, ("query", "value", "transform", "ignoreBelow"))
     words = strings(args)
-    if len(words) != 2:
-        raise NotImplementedError("skinPercent of several components")
-    node = percent_skin(wiring, words[0], words[1:])
+    points = [word for word in words[1:] if is_component(wiring.names, word)]
+    node = percent_skin(wiring, words[0], points)
+    if "transform" not in flags and not flags.get("value"):
+        raise RuntimeError("Use either value or transform flags in query mode.")
+    if not points:
+        raise RuntimeError("No components were selected for the query.")
     if node is None:
         return None
     names = wiring.names
-    vertices = points_named(wiring, words[1:])
-    if len(vertices) != 1:
-        if flags.get("value"):
-            raise RuntimeError("Query point weights only for a single point.")
-        raise NotImplementedError(f"skinPercent of {words[1]}")
-    vertex = vertices[0]
     influences = _sources(wiring, node, "ma")
-    weights = _weights(node, vertex)
-    if flags.get("value"):
-        return [weights.get(index, 0.0) for index in sorted(influences)]
-    if "transform" in flags:
-        given = flags["transform"]
-        if given is None:
-            return [names.name(influences[index]) for index in sorted(influences)]
-        joint, _ = names.one(str(given))
-        for index, influence in influences.items():
-            if influence is joint:
-                return weights.get(index, 0.0)
-        raise RuntimeError(f"{given} is not an influence of {node.name}.")
-    raise NotImplementedError(f"skinPercent query of {sorted(flags)}")
+    asked = flags.get("transform")
+    index = None
+    if asked is not None:
+        index = influence_of(names, influences, str(asked))
+    vertices = points_named(wiring, points)
+    if len(vertices) == 1:
+        weights = [_weights(node, vertices[0])]
+    else:
+        stored = _all_weights(node)
+        weights = [stored.get(vertex, {}) for vertex in vertices]
+    if index is not None:
+        return sum(held.get(index, 0.0) for held in weights) / len(weights)
+    if flags.get("value") and len(vertices) != 1:
+        raise RuntimeError("Query point weights only for a single point.")
+    least = flags.get("ignoreBelow")
+    found: list[Any] = []
+    for number in sorted(influences):
+        reached = max(held.get(number, 0.0) for held in weights)
+        if least is None or reached >= float(least):
+            name = names.name(influences[number])
+            found.append(reached if flags.get("value") else name)
+    return found or None
 
 
 def constraint(
     command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
+    """What the constraint of a node holds, by default its name, None for a
+    node with no such constraint."""
     handled = ("query", "targetList", "weightAliasList", "maintainOffset", "offset")
-    check_flags(command, flags, handled)
+    check_flags(command, flags, (*handled, "weight", "name"))
+    if len(strings(args)) > 1:
+        raise RuntimeError("Cannot specify targets for this query.")
     word = single(command, args)
     names = wiring.names
-    node, _ = names.one(word)
+    name, dot, _ = word.partition(".")
+    node, _ = names.one(name)
+    if dot or not node.is_dag:
+        raise RuntimeError("Invalid Object.")
+    if flags.get("weight"):
+        # Maya wants the targets, which it does not take in a query
+        raise RuntimeError("Target list was empty or contained no valid targets.")
     if node.type != command:
-        node = _constraint_under(node, command)
+        driven = "ikHandle" if command == "poleVectorConstraint" else "transform"
+        if node._is_shape and node.parent is not None:
+            node = node.parent
+            told = node
+        else:
+            told = None if is_a(node, driven) else node
+        if told is not None:
+            raise RuntimeError(
+                f"Target {names.name(told)} not valid. Targets must be of type {driven}."
+            )
+        under = [child for child in node.children if child.type == command]
+        if not under:
+            return None
+        node = under[0]
     targets = _sources(wiring, node, "tg.tpm")
     if not targets:
         targets = _sources(wiring, node, "tg.tt")
@@ -227,30 +356,51 @@ def constraint(
                 weights[index] = long_name(node, source.attribute)
         found = [weights.get(i, long_name(node, f"w{i}")) for i in sorted(targets)]
         return found or None
-    if flags.get("offset") and command in ("pointConstraint", "orientConstraint"):
+    if flags.get("offset"):
         # In centimetres and radians whatever the units of the scene
         return [internal(wiring, node.attr(f"offset{axis}")) for axis in "XYZ"]
-    if flags.get("maintainOffset"):
-        # Maya answers the constraint's name
-        return names.name(node)
-    raise NotImplementedError(f"{command} query of {sorted(flags)}")
+    return names.name(node)
 
 
-def _constraint_under(node: Node, command: str) -> Node:
-    for child in node.children:
-        if child.type == command:
-            return child
-    raise RuntimeError(f"No {command} found on {node.name}.")
+# What `ikHandle` answers when several flags are asked, the first of these
+_IK_ORDER = ("solver", "endEffector", "startJoint", "jointList")
+_IK_ORDER += ("weight", "sticky", "priority", "positionWeight", "name")
+
+
+def handle_named(names: Names, args: tuple[Any, ...]) -> Node:
+    """The one IK handle that names stand for."""
+    found: list[Node] = []
+    for word in strings(args):
+        node, _ = names.one(word)
+        if node not in found:
+            found.append(node)
+    if not found or found[0].type != "ikHandle":
+        raise RuntimeError("No handle selected.")
+    if len(found) > 1:
+        raise NotImplementedError("ikHandle of several objects")
+    return found[0]
 
 
 def ik_handle(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-    handled = ("query", "startJoint", "endEffector", "solver", "jointList", "sticky")
-    check_flags("ikHandle", flags, handled)
-    if not flags.get("query"):
-        raise NotImplementedError("ikHandle edits")
-    word = single("ikHandle", args)
+    check_flags("ikHandle", flags, ("query", *_IK_ORDER, "snapHandleToEffector"))
     names = wiring.names
-    node, _ = names.one(word)
+    node = handle_named(names, args)
+    asked = [flag for flag in _IK_ORDER if flags.get(flag)]
+    if not asked:
+        return None
+    chain = len([flag for flag in asked if flag in _IK_ORDER[:4]])
+    if chain not in (0, len(asked)) or {"weight", "sticky"} <= set(asked):
+        raise NotImplementedError(f"ikHandle query of {asked}")
+    # Maya answers one flag
+    flags = {asked[0]: True}
+    if flags.get("name"):
+        return names.name(node)
+    if flags.get("weight"):
+        return float(_value(wiring, node, "weight"))
+    if flags.get("positionWeight"):
+        return float(_value(wiring, node, "poWeight"))
+    if flags.get("priority"):
+        return int(_value(wiring, node, "priority"))
     start = _sources(wiring, node, "hsj").get(0)
     effector = _sources(wiring, node, "hee").get(0)
     if flags.get("startJoint"):
@@ -267,14 +417,94 @@ def ik_handle(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> A
         chain = []
         current = effector.parent
         while current is not None and current is not start:
-            chain.append(current)
+            if current.type == "joint":
+                chain.append(current)
             current = current.parent
         if current is None:
-            raise NotImplementedError(f"ikHandle jointList of {word}")
+            raise NotImplementedError(f"ikHandle jointList of {node.name}")
         return [names.name(joint) for joint in [start, *reversed(chain)]]
-    if flags.get("sticky"):
-        return "sticky" if _value(wiring, node, "stickiness") else "off"
-    raise NotImplementedError(f"ikHandle query of {sorted(flags)}")
+    return "sticky" if _value(wiring, node, "stickiness") else "off"
+
+
+# The plugs `joint` flags set, both when a joint is made and edited
+_JOINT_PLUGS = {
+    "radius": ("radius",),
+    "scaleOrientation": ("rotateAxis",),
+    "scale": ("scale",),
+}
+for _axis in "XYZ":
+    _JOINT_PLUGS[f"angle{_axis}"] = (f"rotate{_axis}",)
+    _JOINT_PLUGS[f"limit{_axis}"] = (f"minRot{_axis}Limit", f"maxRot{_axis}Limit")
+    _JOINT_PLUGS[f"stiffness{_axis}"] = (f"stiffness{_axis}",)
+    _JOINT_PLUGS[f"limitSwitch{_axis}"] = (
+        f"minRot{_axis}LimitEnable",
+        f"maxRot{_axis}LimitEnable",
+    )
+_JOINT_FLAGS = (
+    "name",
+    "position",
+    "absolute",
+    "relative",
+    "orientation",
+    "scaleCompensate",
+    "degreeOfFreedom",
+    "rotationOrder",
+    "setPreferredAngles",
+    "assumePreferredAngles",
+    "orientJoint",
+    "secondaryAxisOrient",
+    "children",
+    *_JOINT_PLUGS,
+)
+_ORDERS = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
+
+
+def joint_words(words: list[str]) -> list[str]:
+    """What the words of `joint` stand for, a pivot for its node. Maya passes
+    over the other plugs."""
+    kept = []
+    for word in words:
+        name, _, plug = word.partition(".")
+        if not plug or plug in PIVOT_NAMES:
+            kept.append(name)
+    return kept
+
+
+def _check_unlocked(
+    wiring: Wiring, node: Node, plugs: Iterable[str], connected: bool = False
+) -> None:
+    """Refuse the plugs Maya sets though they are locked, or `connected`."""
+    for plug in plugs:
+        attribute = node.attr(plug)
+        driven = wiring.into(attribute) is not None
+        if driven and connected or attribute.locked and not driven:
+            raise NotImplementedError(f"{node.name}.{plug}, locked or connected")
+
+
+def _check_joint_plugs(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
+    for flag, plugs in _JOINT_PLUGS.items():
+        if flags.get(flag) is None:
+            continue
+        if flag == "radius" or flag in ("limitX", "limitY", "limitZ"):
+            _check_unlocked(wiring, node, plugs)
+        elif flag.startswith("stiffness"):
+            _check_unlocked(wiring, node, plugs, connected=True)
+    if flags.get("degreeOfFreedom") is not None:
+        kinds = ("jointTypeX", "jointTypeY", "jointTypeZ")
+        _check_unlocked(wiring, node, kinds, connected=True)
+
+
+def _check_joint(flags: dict[str, Any]) -> None:
+    """Refuse what Maya finds wrong in the flags of a joint."""
+    if flags.get("rotationOrder", "xyz") not in _ORDERS:
+        raise RuntimeError(COMMAND_ERROR)
+    if set(str(flags.get("degreeOfFreedom") or "")) - set("xyz"):
+        raise RuntimeError(COMMAND_ERROR)
+    if flags.get("setPreferredAngles") and flags.get("assumePreferredAngles"):
+        raise RuntimeError(
+            "Flags setPreferred and assumePreferred are mutually exclusive; the "
+            "flags are ignored."
+        )
 
 
 def make_joint(
@@ -286,20 +516,11 @@ def make_joint(
     """A joint under the transform of the DAG node selected, or the world,
     at a `position` in the world, or in its parent with `relative`. The
     scale of a parent joint drives its inverse scale."""
-    check_flags(
-        "joint",
-        flags,
-        (
-            "name",
-            "position",
-            "absolute",
-            "relative",
-            "radius",
-            "orientation",
-            "scaleCompensate",
-            "degreeOfFreedom",
-        ),
-    )
+    check_flags("joint", flags, _JOINT_FLAGS)
+    _check_joint(flags)
+    if flags.get("children"):
+        text = "The -children flag was ignored."
+        log.warning(f"{text} It cannot be used in the creation mode.")
     held = [node for node in selected if node.is_dag]
     if len(held) > 1 and len(held) == len(selected):
         raise RuntimeError("Only one transform or joint can be selected for creation")
@@ -333,8 +554,6 @@ def make_joint(
         angle = scene.units.size("angle")
         values["jointOrient"] = [float(n) * angle for n in flags["orientation"]]
     write(wiring(), made, values)
-    if flags.get("radius") is not None:
-        set_attr(wiring(), (f"{names.name(made)}.radius", float(flags["radius"])), {})
     if parent is not None and parent.type == "joint":
         connect_attr(
             scene,
@@ -347,18 +566,47 @@ def make_joint(
 
 
 def _joint_settings(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
-    """Scale compensation, degrees of freedom and preferred angles."""
+    """What the flags set on a joint besides its place, but for what is locked
+    or connected. A rotation left out of the degrees of freedom is locked, the
+    others are not."""
     name = wiring.names.name(node)
+    for flag, plugs in _JOINT_PLUGS.items():
+        value: Any = flags.get(flag)
+        if value is None:
+            continue
+        if flag == "radius" and wiring.into(node.attr("radius")) is not None:
+            # Not even held over a curve
+            continue
+        if flag.startswith("limitSwitch"):
+            value = (bool(value), bool(value))
+        elif flag.startswith("stiffness"):
+            value = min(max(float(value), 0.0), 100.0)
+        if len(plugs) == 1:
+            given = value if isinstance(value, (list, tuple)) else (value,)
+            set_free(wiring, node, plugs[0], *given)
+            continue
+        for plug, number in zip(plugs, value):
+            set_free(wiring, node, plug, number)
+            if flag.startswith("limit") and "Enable" not in plug:
+                set_free(wiring, node, f"{plug}Enable", True)
+    if flags.get("rotationOrder") is not None:
+        order = _ORDERS.index(str(flags["rotationOrder"]))
+        set_free(wiring, node, "rotateOrder", order)
     if flags.get("scaleCompensate") is not None:
-        plug = f"{name}.segmentScaleCompensate"
-        set_attr(wiring, (plug, bool(flags["scaleCompensate"])), {})
+        compensates = bool(flags["scaleCompensate"])
+        set_free(wiring, node, "segmentScaleCompensate", compensates)
     if flags.get("degreeOfFreedom") is not None:
         free = str(flags["degreeOfFreedom"])
         for axis in "XYZ":
-            set_attr(wiring, (f"{name}.jointType{axis}", axis.lower() in free), {})
+            turns = axis.lower() in free
+            set_attr(wiring, (f"{name}.jointType{axis}", turns), {})
+            set_attr(wiring, (f"{name}.rotate{axis}",), {"lock": not turns})
     if flags.get("setPreferredAngles"):
         turned = get_attr(wiring, (f"{name}.rotate",), {})[0]
-        set_attr(wiring, (f"{name}.preferredAngle", *turned), {})
+        set_free(wiring, node, "preferredAngle", *turned)
+    if flags.get("assumePreferredAngles"):
+        turned = get_attr(wiring, (f"{name}.preferredAngle",), {})[0]
+        set_free(wiring, node, "rotate", *turned)
 
 
 # The world axis a joint's second axis leans to, by `secondaryAxisOrient`
@@ -375,9 +623,18 @@ def _oriented(wiring: Wiring, node: Node, flags: dict[str, Any]) -> Callable[[],
     axis, or an end joint to the world's axes, by their joint orient, their
     children kept in place. Maya skips a joint that is turned and does
     nothing when a child joint is."""
-    if flags["orientJoint"] != "xyz" or flags.get("secondaryAxisOrient") not in _UP:
+    way = str(flags["orientJoint"])
+    second = flags.get("secondaryAxisOrient")
+    if way != "none" and sorted(way) != ["x", "y", "z"]:
+        raise RuntimeError(
+            "The argument of orientJoint flag should be a string of combination of "
+            "x, y, and z."
+        )
+    if second is not None and not re.match(r"[xyz](up|down)$", str(second)):
+        raise RuntimeError("Invalid secondary axis. Valid arguments are: x, y, or z.")
+    if way not in ("xyz", "none") or way == "xyz" and second not in _UP:
         raise NotImplementedError("joint -orientJoint but xyz with y or z up or down")
-    up = _UP[str(flags["secondaryAxisOrient"])]
+    up = None if way == "none" else _UP[str(second)]
     names = wiring.names
     joints = [node]
     # How each joint turned by the command goes, its axes in the world
@@ -408,16 +665,23 @@ def _oriented(wiring: Wiring, node: Node, flags: dict[str, Any]) -> Callable[[],
             )
         if any(abs(v - 1) > 1e-12 for v in placed.values["scale"]):
             raise NotImplementedError(f"joint -orientJoint of {joint.name}, scaled")
-        if not _turned(wiring, joint):
+        if up is None:
+            _, _, turns[id(joint)] = decompose(parent_matrix(wiring, joint.paths[0]))
+        elif not _turned(wiring, joint):
             turns[id(joint)] = _aimed(wiring, joint, up)
 
     def change() -> None:
+        if id(node) not in turns:
+            # Only the joint named can be turned here, and Maya then leaves
+            # those under it, telling it a second time
+            text = f"Skipping {names.name(node)}: It has non-zero rotations."
+            log.warning(text)
+            if not (flags.get("children") or flags.get("zeroScaleOrient")):
+                raise RuntimeError(COMMAND_ERROR)
+            log.warning(text)
+            return
         for joint in joints:
-            if id(joint) in turns:
-                _turn_joint(wiring, joint, turns[id(joint)])
-            else:
-                text = f"{names.name(joint)}: It has non-zero rotations."
-                log.warning(f"Skipping {text}")
+            _turn_joint(wiring, joint, turns[id(joint)])
 
     return change
 
@@ -479,67 +743,138 @@ def _turn_joint(wiring: Wiring, joint: Node, turn: list[float]) -> None:
 
 
 def edit_joint(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
-    handled = (
-        "edit",
-        "radius",
-        "scaleCompensate",
-        "degreeOfFreedom",
-        "setPreferredAngles",
-        "orientJoint",
-        "secondaryAxisOrient",
-        "zeroScaleOrient",
-        "children",
-    )
-    check_flags("joint", flags, handled)
-    word = single("joint", args)
-    node, _ = wiring.names.one(word)
+    """Change the first joint named, the others are left as they are."""
+    words = joint_words(strings(args))
+    for word in words:
+        wiring.names.one(word)
+    node = wiring.names.one(words[0])[0] if words else None
+    if len(flags) == 1 or node is None or node.type != "joint":
+        raise RuntimeError(COMMAND_ERROR)
+    _check_joint(flags)
+    if "secondaryAxisOrient" in flags and "orientJoint" not in flags:
+        raise RuntimeError(
+            "Flag secondaryAxisOrient can only be used in conjunction with the "
+            "orientJoint flag."
+        )
+    check_flags("joint", flags, ("edit", "zeroScaleOrient", "component", *_JOINT_FLAGS))
+    if flags.get("children") and "orientJoint" not in flags:
+        raise NotImplementedError("joint -edit -children")
+    if flags.get("rotationOrder") is not None and _turned(wiring, node):
+        raise NotImplementedError(f"joint -rotationOrder of {node.name}, turned")
     # Refused before a value is set
     turn = None
     if flags.get("orientJoint") is not None:
         turn = _oriented(wiring, node, flags)
-    if flags.get("radius") is not None:
-        set_attr(
-            wiring, (f"{wiring.names.name(node)}.radius", float(flags["radius"])), {}
-        )
+    place = _moved_joint(wiring, node, flags)
+    _check_joint_plugs(wiring, node, flags)
     _joint_settings(wiring, node, flags)
     if turn is not None:
         turn()
+    place()
+    if flags.get("name"):
+        names = wiring.names
+        rename(names.scene, names, (names.name(node), str(flags["name"])), {}, ())
+
+
+def _moved_joint(
+    wiring: Wiring, node: Node, flags: dict[str, Any]
+) -> Callable[[], None]:
+    """What gives a joint the place and the orientation of the flags. Its
+    children go along but with `component`."""
+    names = wiring.names
+    values: dict[str, list[float]] = {}
+    path = node.paths[0]
+    above = parent_matrix(wiring, path)
+    position = flags.get("position")
+    relative = bool(flags.get("relative"))
+    if position is None and (
+        relative or flags.get("absolute") or flags.get("component")
+    ):
+        # Maya reads no position as the origin
+        position = (0.0, 0.0, 0.0)
+        relative = relative and not flags.get("absolute")
+    if position is not None:
+        linear = names.scene.units.size("linear")
+        given = [float(n) * linear for n in position]
+        if not relative:
+            given = list(point(given, inverse(above)))
+        values["translate"] = given
+    if flags.get("orientation") is not None:
+        _, _, turned = decompose(above)
+        if max(abs(a - b) for a, b in zip(turned, IDENTITY)) > 1e-12:
+            raise NotImplementedError("joint -edit -orientation under a turned node")
+        angle = names.scene.units.size("angle")
+        values["jointOrient"] = [float(n) * angle for n in flags["orientation"]]
+    apart = bool(flags.get("component"))
+    if apart and set(flags) - {"edit", "component", "position", "relative", "absolute"}:
+        raise NotImplementedError("joint -edit -component but with position")
+    if len(node.paths) > 1:
+        raise NotImplementedError(f"joint -edit of {node.name}, an instance")
+    held = []
+    if apart:
+        for child in node.children:
+            world = world_matrix(wiring, child, child.paths[0])
+            held.append((child, list(world[12:15])))
+
+    def change() -> None:
+        if values:
+            write(wiring, node, values)
+        for child, place in held:
+            back = inverse(world_matrix(wiring, node, path))
+            write(wiring, child, {"translate": list(point(place, back))})
+
+    return change
 
 
 def joint(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-    handled = (
-        "query",
-        "position",
-        "absolute",
-        "relative",
-        "orientation",
-        "radius",
-        "scaleCompensate",
-        "degreeOfFreedom",
-    )
-    check_flags("joint", flags, handled)
-    word = single("joint", args)
+    words = joint_words(strings(args))
+    if len(words) > 1:
+        raise RuntimeError("No multiple selection for query.")
     names = wiring.names
-    node, path = names.one(word)
-    if node.type != "joint":
-        raise RuntimeError(f"{word} is not a joint.")
-    if flags.get("relative"):
-        return list(_value(wiring, node, "translate")[0])
-    if flags.get("position") or flags.get("absolute"):
-        placed = Placement(wiring, node)
-        where = point((0.0, 0.0, 0.0), placed.matrix())
-        world = point(where, parent_matrix(wiring, path))
-        linear = names.scene.units.size("linear")
-        return [number / linear for number in world]
-    if flags.get("orientation"):
-        return list(_value(wiring, node, "jointOrient")[0])
-    if flags.get("radius"):
-        return [float(_value(wiring, node, "radius"))]
+    if not words or names.one(words[0])[0].type != "joint":
+        raise RuntimeError(COMMAND_ERROR)
+    node, path = names.one(words[0])
+    if flags.get("secondaryAxisOrient"):
+        raise RuntimeError("Invalid secondary axis. Valid arguments are: x, y, or z.")
+    if flags.get("children") and any(c.type == "joint" for c in node.children):
+        raise RuntimeError("No multiple selection for query.")
+    check_flags("joint", flags, ("query", "exists", *_JOINT_FLAGS))
+    if flags.get("exists"):
+        return False
+    # A text or a state goes before any number
+    if flags.get("name"):
+        return names.name(node)
+    texts = ("scaleCompensate", "degreeOfFreedom", "rotationOrder")
+    asked = [flag for flag in texts if flags.get(flag)]
+    if len(asked) > 1:
+        raise NotImplementedError(f"joint query of {sorted(flags)}")
     if flags.get("scaleCompensate"):
         return bool(_value(wiring, node, "segmentScaleCompensate"))
     if flags.get("degreeOfFreedom"):
         return _value(wiring, node, "jointType")
-    raise NotImplementedError(f"joint query of {sorted(flags)}")
+    if flags.get("rotationOrder"):
+        return _ORDERS[int(_value(wiring, node, "rotateOrder"))]
+    numbers = [flag for flag in _JOINT_PLUGS if flags.get(flag) and flag != "radius"]
+    placed = [f for f in ("position", "orientation", "radius") if flags.get(f)]
+    if len(numbers) + bool(placed) > 1:
+        raise NotImplementedError(f"joint query of {sorted(flags)}")
+    found: list[Any] = []
+    if flags.get("relative"):
+        found += _value(wiring, node, "translate")[0]
+    elif flags.get("position") or flags.get("absolute"):
+        where = point((0.0, 0.0, 0.0), Placement(wiring, node).matrix())
+        world = point(where, parent_matrix(wiring, path))
+        linear = names.scene.units.size("linear")
+        found += [number / linear for number in world]
+    if flags.get("orientation"):
+        found += _value(wiring, node, "jointOrient")[0]
+    for flag in (*numbers, "radius"):
+        if not flags.get(flag):
+            continue
+        for plug in _JOINT_PLUGS[flag]:
+            value = _value(wiring, node, plug)
+            found += value[0] if isinstance(value, list) else [value]
+    return found or None
 
 
 # `camera` flags answered by the attribute of their name of the camera shape
@@ -564,8 +899,24 @@ _CAMERA_VALUES = (
     "verticalPan",
     "zoom",
     "horizontalShake",
+    "verticalShake",
+    "filmRollValue",
+    "filmTranslateH",
+    "filmTranslateV",
+    "displayFilmGate",
+    "displayResolution",
+    "displayGateMask",
+    "displaySafeAction",
 )
-_CAMERA_STATES = ("orthographic", "motionBlur", "panZoomEnabled")
+_CAMERA_STATES = (
+    "orthographic",
+    "motionBlur",
+    "panZoomEnabled",
+    "displayFilmGate",
+    "displayResolution",
+    "displayGateMask",
+    "displaySafeAction",
+)
 
 
 def list_cameras(
@@ -597,6 +948,8 @@ def make_camera(
     for flag in flags:
         if flag not in ("name", "lockTransform", "filmFit", *_CAMERA_VALUES):
             raise NotImplementedError(f"camera with {flag}")
+    _check_film_fit(flags)
+    _check_camera(wiring(), None, flags)
     base = str(flags.get("name") or "camera")
     stem = legal_name(base[:-1] if base.endswith("#") else base)
     scene = names.scene
@@ -620,7 +973,6 @@ def make_camera(
             shape = scene._names().numbered(shape, besides=besides)
     holder = create_named(names, wiring, "transform", transform)
     made = create_named(names, wiring, "camera", shape, names.name(holder))
-    _check_film_fit(flags)
     values = {k: v for k, v in flags.items() if k != "name"}
     _edit_camera(wiring(), made, values)
     # Maya gives the shape with no path, even when others share its name
@@ -644,18 +996,68 @@ def _check_film_fit(flags: dict[str, Any]) -> None:
         raise RuntimeError("Invalid value for filmFit.")
 
 
-def _edit_camera(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
-    name = wiring.names.name(node)
+# What Maya calls the camera values it finds out of bounds
+_CAMERA_WORDS = {
+    "horizontalFilmAperture": "vFilmAperture",
+    "verticalFilmAperture": "hFilmAperture",
+    "orthographicWidth": "orthoWidth",
+}
+
+
+def _check_camera(wiring: Wiring, node: Node | None, flags: dict[str, Any]) -> None:
+    """Refuse camera values out of Maya's bounds. A focal length and an
+    aperture give a field of view from 0.01 radians to a half turn less
+    0.055, a clip plane is on its side of the other."""
+
+    def held(flag: str, default: float) -> float:
+        if flags.get(flag) is not None:
+            return float(flags[flag])
+        return default if node is None else float(_value(wiring, node, flag))
+
+    def seen(aperture: str, default: float) -> bool:
+        focal = held("focalLength", 35.0)
+        width = held(aperture, default)
+        if focal <= 0 or width <= 0:
+            return False
+        half = math.atan(width / (2.0 * focal / 25.4))
+        return 0.005 <= half <= (math.pi - 0.055) / 2.0
+
     for flag, value in flags.items():
-        if flag == "edit":
+        fits = True
+        if flag in ("focalLength", "horizontalFilmAperture"):
+            fits = seen("horizontalFilmAperture", 1.41732)
+        elif flag == "verticalFilmAperture":
+            fits = seen(flag, 0.94488)
+        elif flag in _ABOVE_ZERO:
+            fits = float(value) > 0
+        elif flag == "shutterAngle":
+            fits = 1.0 <= float(value) <= 359.0
+        elif flag in ("nearClipPlane", "farClipPlane"):
+            fits = held("nearClipPlane", 0.1) <= held("farClipPlane", 10000.0)
+            # With both the far one is out of place
+            fits = fits or flag == "nearClipPlane" and "farClipPlane" in flags
+        if not fits:
+            word = _CAMERA_WORDS.get(flag, flag)
+            raise RuntimeError(f"Out of bound value for {word}.")
+
+
+_ABOVE_ZERO = ("centerOfInterest", "lensSqueezeRatio", "orthographicWidth")
+_ABOVE_ZERO += ("cameraScale",)
+
+
+def _edit_camera(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
+    # The lock comes first whatever the order of the flags
+    if flags.get("lockTransform") is not None:
+        for plug in _locks(wiring, node):
+            set_attr(wiring, (plug,), {"lock": bool(flags["lockTransform"])})
+    for flag, value in flags.items():
+        if flag in ("edit", "lockTransform"):
             continue
-        if flag == "lockTransform":
-            for plug in _locks(wiring, node):
-                set_attr(wiring, (plug,), {"lock": bool(value)})
-        elif flag == "filmFit":
-            set_attr(wiring, (f"{name}.filmFit", _FILM_FITS.index(str(value))), {})
+        if flag == "filmFit":
+            set_free(wiring, node, "filmFit", _FILM_FITS.index(str(value)))
         elif flag in _CAMERA_VALUES:
-            set_attr(wiring, (f"{name}.{flag}", value), {})
+            # Maya goes past the bounds `setAttr` keeps to
+            set_free(wiring, node, flag, value, bounded=False)
         else:
             raise NotImplementedError(f"camera with {flag}")
 
@@ -672,20 +1074,31 @@ def camera(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         "startupCamera",
         *_CAMERA_VALUES,
     )
-    check_flags("camera", flags, handled)
-    word = single("camera", args)
+    words = strings(args)
+    if not flags.get("query") and not flags.get("edit"):
+        raise RuntimeError("Too many objects or values.")
+    if len(words) > 1:
+        raise TypeError("Too many objects or values.")
+    if not words:
+        raise RuntimeError(NOT_ENOUGH)
+    if "." in words[0]:
+        raise RuntimeError("Non camera object in the list.")
     names = wiring.names
-    node, _ = names.one(word)
+    node, _ = names.one(words[0])
     if not is_a(node, "camera"):
         shapes = [child for child in node.children if is_a(child, "camera")]
         if len(shapes) != 1:
-            raise RuntimeError(f"{word} is not a camera.")
+            raise RuntimeError("Non camera object in the list.")
         node = shapes[0]
+    check_flags("camera", flags, handled)
     if not flags.get("query"):
         _check_film_fit(flags)
+        _check_camera(wiring, node, flags)
         _edit_camera(wiring, node, flags)
         return None
     asked = [flag for flag in flags if flag != "query"]
+    if not asked:
+        return None
     if len(asked) != 1:
         raise NotImplementedError(f"camera query of {asked}")
     (flag,) = asked
@@ -715,19 +1128,28 @@ def camera(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
 
 def blend_shape(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     handled = ("query", "target", "weight", "weightCount", "envelope", "geometry")
+    if "origin" in flags:
+        raise RuntimeError("Invalid parameter for -o/-origin flag.")
+    node = deformer_named(wiring, args, "blendShape")
     check_flags("blendShape", flags, handled)
-    word = single("blendShape", args)
     names = wiring.names
-    node, _ = names.one(word)
-    if flags.get("geometry"):
-        return _shapes_of(wiring, node)
+    if len(flags) == 1:
+        return None
     if flags.get("envelope"):
         return float(_value(wiring, node, "envelope"))
     weights = node.attr("w")._element_indices()
     if flags.get("weightCount"):
         return len(weights)
+    # Maya answers what is asked in this order
+    found: list[Any] = []
+    if flags.get("geometry"):
+        found += _shapes_of(wiring, node) or []
     if flags.get("weight"):
-        return [float(_value(wiring, node, f"w[{index}]")) for index in weights] or None
+        aliases = node._record.aliases()
+        for index in weights:
+            # The weight of no target is left out
+            if f"weight[{index}]" in aliases:
+                found.append(float(_value(wiring, node, f"w[{index}]")))
     if flags.get("target"):
         placed = []
         for _, source, destination in wiring.entries(node):
@@ -743,8 +1165,11 @@ def blend_shape(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
                 shown = names.name(holder if holder is not None else shape)
                 indices = [int(number) for number in re.findall(r"\[(\d+)\]", name)]
                 placed.append((indices, shown))
-        return [shown for _, shown in sorted(placed)] or None
-    raise NotImplementedError(f"blendShape query of {sorted(flags)}")
+        found += [shown for _, shown in sorted(placed)]
+        if not found and weights:
+            # The targets are gone, their weights stay
+            return []
+    return found or None
 
 
 # The limit attributes of each `transformLimits` flag, low then high
@@ -760,27 +1185,53 @@ for _axis in "XYZ":
 
 
 def _limit(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
-    """Set limits and their switches, which brings the values within them."""
-    name = wiring.names.name(node)
+    """Set limits and their switches, which brings the values within them, but
+    for those locked or connected."""
+    for flag in flags:
+        if flag not in _LIMITS or flag.startswith("enable"):
+            continue
+        _check_unlocked(wiring, node, _LIMITS[flag])
     for flag, values in flags.items():
         if flag not in _LIMITS:
             continue
         low, high = values
         for attribute, value in zip(_LIMITS[flag], (low, high)):
             given = bool(value) if flag.startswith("enable") else float(value)
-            set_attr(wiring, (f"{name}.{attribute}", given), {})
+            set_free(wiring, node, attribute, given)
 
 
 def transform_limits(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
     check_flags("transformLimits", flags, ("query", "edit", *_LIMITS))
+    if flags.get("query") and not args:
+        return None
     word = one_string(args)
-    node, _ = wiring.names.one(word)
+    # A plug or a component stands for its node
+    node, _ = wiring.names.one(word.partition(".")[0])
     if not flags.get("query"):
+        given = [flag for flag in flags if flag in _LIMITS]
+        if not given:
+            raise RuntimeError("No flags specified")
+        for flag in given:
+            low, high = flags[flag]
+            if not flag.startswith("enable") and high < low:
+                raise RuntimeError("Upper limit is smaller than the lower limit")
+        if not node.is_transform:
+            return None
         _limit(wiring, node, flags)
         return None
     asked = [flag for flag in flags if flag != "query"]
+    if not asked:
+        return None
+    if not node.is_transform:
+        if node.is_dag or is_a(node, "objectSet"):
+            raise NotImplementedError(f"transformLimits query of {word}")
+        return None
+    if "." in word and word.partition(".")[2] not in PIVOT_NAMES:
+        if not is_component(wiring.names, word):
+            # Nor does Maya tell the limits for a plug
+            return None
     if len(asked) != 1:
         raise NotImplementedError(f"transformLimits query of {asked}")
     (flag,) = asked

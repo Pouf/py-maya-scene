@@ -59,6 +59,7 @@ _RESTS = {
     "orientConstraint": {"cr": "rsrr"},
     "parentConstraint": {"ct": "rst", "cr": "rsrr"},
     "aimConstraint": {"cr": "rsrr"},
+    "poleVectorConstraint": {"ct": "rst"},
 }
 # The outputs of a constraint and the unit of their numbers
 _OUTPUTS = {"ct": "linear", "cr": "angle", "cs": None}
@@ -455,21 +456,29 @@ def evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
     return wiring.once(node, "constraint", lambda: _evaluate(wiring, node))
 
 
+def rests(wiring: Wiring, node: Node) -> dict[str, list[float]]:
+    """What a constraint gives with no target weighted."""
+    if not _number(wiring, node, "erp"):
+        # Maya then gives what it computed last
+        raise NotImplementedError(f"{node.name} with no target weighted")
+    if node.type == "scaleConstraint":
+        kept = wiring.held.rest_scales.get(node, [1.0, 1.0, 1.0])
+        if kept is None:
+            raise NotImplementedError(f"{node.name} with no target weighted")
+        return {"cs": kept}
+    found = {}
+    for given, rest in _RESTS[node.type].items():
+        compound = node.attr(rest)
+        assert compound.spec is not None  # of the node type
+        children = [_child(compound, name) for name in compound.spec.children]
+        found[given] = [internal(wiring, child) for child in children]
+    return found
+
+
 def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
     targets = list(_weighted(wiring, node))
     if not targets:
-        rests = _RESTS.get(node.type)
-        if rests is None or not _number(wiring, node, "erp"):
-            # Maya then gives what it computed last, or a rest scale that no
-            # file keeps
-            raise NotImplementedError(f"{node.name} with no target weighted")
-        found = {}
-        for given, rest in rests.items():
-            compound = node.attr(rest)
-            assert compound.spec is not None  # of the node type
-            children = [_child(compound, name) for name in compound.spec.children]
-            found[given] = [internal(wiring, child) for child in children]
-        return found
+        return rests(wiring, node)
     total = sum(target.weight for target in targets)
     # From the world into the space of the driven node's parent
     inward = _matrix(wiring, node, "cpim")

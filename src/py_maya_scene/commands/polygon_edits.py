@@ -18,7 +18,7 @@ from .component_names import ranges
 from .component_sets import put, put_rest
 from .components import component_of, is_component, sizes
 from .edits import asked_name, next_name, set_attr
-from .flags import FAILED, check_flags, check_no_history, strings
+from .flags import COMMAND_ERROR, FAILED, check_flags, check_no_history, strings
 from .geometry import has_history, keep_mesh, own_tags, shaped, stored, tweaks
 from .mesh_edits import LOCKED_MESH, one_mesh
 from .mesh_queries import converted, face_edges
@@ -91,7 +91,7 @@ def _mesh_of(wiring: Wiring, node: Node, command: str) -> geo.Mesh:
     if node.locked:
         if command == "delete":
             raise RuntimeError(f"Cannot delete locked node '{node.name}'.")
-        raise RuntimeError(LOCKED_MESH)
+        raise RuntimeError(f"{LOCKED_MESH}\n{FAILED.format(command)}")
     mesh = shaped(wiring, node)
     assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
     if not mesh.faces:
@@ -523,7 +523,7 @@ def normal_per_vertex(
     (flag,) = given
     node, _, parts = one_mesh(wiring, args)
     if parts is None or any(part.kind not in ("vtx", "vtxFace") for part in parts):
-        raise RuntimeError("Maya command error")
+        raise RuntimeError(COMMAND_ERROR)
     mesh = shaped(wiring, node)
     assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
     fans = wiring.once(node, "fans", lambda: polygons.Fans(mesh))
@@ -568,10 +568,15 @@ def _let_go(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Non
             corners = _corners_named(polygons.Fans(mesh), parts)
         freed.append((node, polygons.free_normals(mesh, corners)))
     for node, mesh in freed:
-        moved = tweaks(node)
-        _store(node, mesh, own_tags(node))
-        if moved:
-            write_tweaks(node.attr("pt"), moved)
+        store_tweaked(node, mesh)
+
+
+def store_tweaked(node: Node, mesh: geo.Mesh) -> None:
+    """Give a shape its mesh with other normals, its tweaks kept."""
+    moved = tweaks(node)
+    _store(node, mesh, own_tags(node))
+    if moved:
+        write_tweaks(node.attr("pt"), moved)
 
 
 def _corners_named(fans: polygons.Fans, parts: list[Components]) -> list[int]:

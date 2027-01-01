@@ -35,6 +35,9 @@ class HeldValues:
         self._below: dict[Place, set[Key]] = {}
         # The last values read of plugs a curve over time drives
         self._read: dict[Key, tuple[Node, float]] = {}
+        # What the scale constraints made in the session give with no target,
+        # which no file keeps, None when it cannot be worked out
+        self.rest_scales: dict[Node, list[float] | None] = {}
 
     def read(self, attribute: Attribute, value: float) -> None:
         """Remember the value read of a plug a curve drives, which Maya

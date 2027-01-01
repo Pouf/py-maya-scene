@@ -3,6 +3,7 @@ away along with a node, and what stays as it was."""
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,7 @@ from ..resolvers.file_attributes import maya_year, type_chain
 from ..resolvers.type_details import creation
 from . import layers
 from .attributes import _drivers
+from .components import is_component
 from .connections import CONVERSIONS, before_conversion, instanced
 from .curves import curves_of
 from .edits import (
@@ -26,17 +28,20 @@ from .edits import (
     disconnect_attr,
     drop_targets,
     redrive,
+    two_plugs,
     write_kept,
 )
 from .flags import check_flags, strings
 from .geometry import geometry_into, history, keep_made
 from .nodes import (
     _intermediate,
+    check_there,
     first_of,
-    has_attribute,
     is_a,
     is_startup,
     makes_member,
+    obj_exists,
+    owner,
 )
 from .primitives import Created
 
@@ -48,19 +53,21 @@ if TYPE_CHECKING:
     from ..models.scene import Scene
     from .connections import Plug, Wiring
     from .geometry import History
-    from .names import Named
+    from .names import Named, Names
+
+log = logging.getLogger(__name__)
 
 
-def _keying(wiring: Wiring, node: Node, flags: dict[str, Any]) -> list[Node]:
-    """The animation curves `delete -channels` takes for a node, those the
-    key commands mean by its name. `staticChannels` keeps to the curves
+def _keying(wiring: Wiring, node: Node, word: str, flags: dict[str, Any]) -> list[Node]:
+    """The animation curves `delete -channels` takes for a node or for a
+    plug of it, those the key commands mean by the word. `staticChannels` keeps to the curves
     whose keys all hold one value. `timeAnimationCurves` off leaves the
     curves of time, `unitlessAnimationCurves` off the driven keys."""
     found: list[Node] = []
     if is_a(node, "animCurve"):
         # Maya deletes nothing for a curve named itself
         return found
-    for curve in curves_of(wiring, [wiring.names.name(node)], ordered=False):
+    for curve in curves_of(wiring, [word], ordered=False):
         if curve.timed and flags.get("timeAnimationCurves") is False:
             continue
         if not curve.timed and flags.get("unitlessAnimationCurves") is False:
@@ -76,6 +83,8 @@ def _keying(wiring: Wiring, node: Node, flags: dict[str, Any]) -> list[Node]:
         _, driven = wiring.ends(curve.node)
         if any(plug.node.type == "pairBlend" for plug in driven):
             # Maya leaves the keys that go into a blend
+            continue
+        if any(plug.node.attr(instanced(plug)).locked for plug in driven):
             continue
         if curve.node not in found:
             found.append(curve.node)
@@ -121,40 +130,60 @@ def _input_gone(
     return (wiring.name(driver) if through else None), node
 
 
+# The flags of `delete` for what is around the nodes named
+_AROUND = ("constraints", "channels", "staticChannels")
+
+
 def _constraining(wiring: Wiring, node: Node) -> list[Node]:
-    """The constraints that drive a node, without those that drive a plug
-    of it that is locked, which Maya leaves."""
+    """The constraints that drive a node or take it for a target, without
+    those connected to a plug of it that is locked, which Maya leaves."""
     found: list[Node] = []
     held: list[Node] = []
     for _, source, destination in wiring.entries(node):
-        other = source.node
-        if destination.node is node and other.type == "pairBlend":
-            # Maya deletes the node itself
-            raise NotImplementedError(
-                f"delete of the constraints of {node.name}, blended by {other.name}"
-            )
-        if destination.node is node and is_a(other, "constraint"):
+        own, other = source, destination.node
+        if destination.node is node:
+            own, other = destination, source.node
+            if other.type == "pairBlend":
+                # Maya deletes the node itself
+                raise NotImplementedError(
+                    f"delete of the constraints of {node.name}, blended by {other.name}"
+                )
+        if is_a(other, "constraint"):
             if other not in found:
                 found.append(other)
-            if node.attr(instanced(destination)).locked:
+            if node.attr(instanced(own)).locked:
                 held.append(other)
+    for other in held:
+        log.warning(
+            "Skipping deletion of '%s' due to locked attributes.",
+            wiring.names.name(other),
+        )
     return [other for other in found if other not in held]
+
+
+def _around(
+    wiring: Wiring, node: Node, word: str, flags: dict[str, Any]
+) -> list[Named]:
+    """The constraints and the curves `delete` takes for a node or a plug,
+    by its flags."""
+    names = wiring.names
+    found: list[Node] = []
+    if flags.get("constraints"):
+        found += _constraining(wiring, node)
+    if flags.get("channels") or flags.get("staticChannels"):
+        found += _keying(wiring, node, word, flags)
+    return [names.one(names.name(other)) for other in found]
 
 
 def _named_alone(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[Named]:
     """What `delete` takes for a node named alone, the node or by a flag
-    its constraints or its curves."""
+    what is around it."""
     names = wiring.names
     picked = names.picked(word)
     found: list[Named] = []
-    if flags.get("constraints"):
+    if any(flags.get(flag) for flag in _AROUND):
         for node, _ in picked:
-            for other in _constraining(wiring, node):
-                found += names.picked(names.name(other))
-    elif flags.get("channels") or flags.get("staticChannels"):
-        for node, _ in picked:
-            for curve in _keying(wiring, node, flags):
-                found += names.picked(names.name(curve))
+            found += _around(wiring, node, names.name(node), flags)
     elif flags.get("inputConnectionsAndNodes"):
         # Maya leaves a transform and what drives it as they are
         for node, _ in picked:
@@ -175,6 +204,9 @@ def _delete_history(scene: Scene, wiring: Wiring, args: tuple[Any, ...]) -> None
     names = wiring.names
     found: dict[int, tuple[Node, History]] = {}
     for word in strings(args):
+        if "." in word and obj_exists(names, (word,)):
+            # Maya passes over plugs and components
+            continue
         for node, _ in names.picked(word):
             # Maya deletes the history of every shape under the node
             shapes = [node]
@@ -183,6 +215,14 @@ def _delete_history(scene: Scene, wiring: Wiring, args: tuple[Any, ...]) -> None
             for shape in shapes:
                 given = history(wiring, shape)
                 if given is None:
+                    continue
+                if given.plug.locked:
+                    into = wiring.into(given.plug)
+                    assert into is not None  # its history was found through it
+                    log.warning(
+                        "Skipping '%s'. History plug is locked.",
+                        names.name(into[1].node),
+                    )
                     continue
                 if shape.is_referenced:
                     raise NotImplementedError(
@@ -512,6 +552,9 @@ class _Removal:
             return False
         if lost_output and self._bypassed(node):
             return False
+        if node.type == "ikHandle" and self.wiring.driver(node, "hsj", "hee"):
+            # It goes with its start joint, its effector or its solver
+            return self._cuts(node, ("hsj", "hee", "hsv"), True)
         if node.type == "reference":
             return False
         inputs = outputs = members = targets = joints = 0
@@ -576,6 +619,7 @@ def _plan(
     locked = None
     protected = False
     roots = []
+    kept = []
     for node, path in targets:
         if _protected(scene, node):
             if node.type == "reference":
@@ -591,9 +635,14 @@ def _plan(
         for below in subtree[1:]:
             held = held or below.locked or _protected(scene, below)
         if held:
-            # Maya leaves a node that has locked children, and raises nothing
+            # Maya leaves a node that has locked children, and what is named
+            # under it, and raises nothing
+            kept.append(node.path)
             continue
         roots.append(node)
+    roots = [
+        node for node in roots if not any(node.path.startswith(f"{p}|") for p in kept)
+    ]
     staying = _staying(scene, removal, roots)
     for node in roots:
         if id(node) not in removal.doomed:
@@ -787,6 +836,20 @@ def _delete_weight(scene: Scene, wiring: Wiring, plug: str) -> None:
     delete_attr(scene, wiring, (plug,), {})
 
 
+def beside_faces(names: Names, args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """The words of `delete` that name what goes with components deleted by
+    the same command. Maya leaves locked nodes and those outside the DAG but
+    sets, and raises nothing."""
+    found = []
+    for word in strings(args):
+        if "." in word:
+            continue
+        for node, path in names.picked(word):
+            if (node.is_dag or is_a(node, "objectSet")) and not node.locked:
+                found.append(names.name(node, path))
+    return tuple(found)
+
+
 def asked(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> tuple[list[Named], list[tuple[str, str]]]:
@@ -802,15 +865,26 @@ def asked(
             continue
         if flags.get("inputConnectionsAndNodes"):
             node, _ = names.one(node_name)
-            source, gone = _input_gone(wiring, node.attr(attribute), word)
+            plug = node.attr(attribute)
+            if plug.locked and wiring.into(plug) is not None:
+                log.warning(
+                    "Skipping '%s.%s'. Connections to a locked attribute cannot be "
+                    "broken.",
+                    node_name,
+                    plug.name,
+                )
+                continue
+            source, gone = _input_gone(wiring, plug, word)
             if source is not None:
                 cuts.append((source, word))
             if gone is not None:
                 targets += names.picked(names.name(gone))
             continue
-        # Maya deletes no plug, and raises nothing for one that exists
-        if not any(has_attribute(node, attribute) for node, _ in names.find(node_name)):
-            raise ValueError(f"No object matches name: {word}")
+        check_there(names, word)
+        if is_component(names, word):
+            continue
+        node, _ = owner(names, node_name, attribute)
+        targets += _around(wiring, node, word, flags)
     return targets, cuts
 
 
@@ -826,11 +900,19 @@ def delete(
         "inputConnectionsAndNodes",
         "constraints",
     )
-    check_flags("delete", flags, handled)
     names = wiring.names
+    if flags.get("all"):
+        if not flags.get("constructionHistory") and not flags.get("channels"):
+            raise RuntimeError(
+                '"delete -all" is not supported anymore. Use "file -f -new;" instead.'
+            )
+        flags = {flag: value for flag, value in flags.items() if flag != "all"}
+        args = tuple(names.name(node) for node in names.nodes if node.is_transform)
+    check_flags("delete", flags, handled)
     if flags.get("constructionHistory"):
         _delete_history(scene, wiring, args)
-        return
+        if not any(flags.get(flag) for flag in _AROUND):
+            return
     targets, cuts = asked(wiring, args, flags)
     for node, _ in targets:
         if node.type == "animLayer" and layers.members(wiring, node):
@@ -919,6 +1001,10 @@ def delete_reference(scene: Scene, wiring: Wiring, node: Node) -> None:
         del removal.cut[position]
     kept = _keeping(scene, wiring, removal, node)
     del removal.doomed[id(node)]
+    for position, (source, _) in list(removal.cut.items()):
+        if source.node.name == referencing.SHARED:
+            # `remove` goes by it to tell the last reference
+            del removal.cut[position]
     _take(scene, wiring, removal, kept)
     referencing.remove(scene, node)
 
@@ -998,7 +1084,7 @@ def disconnect(
 ) -> str:
     """`disconnectAttr`, which deletes a conversion node the connection went
     through, as Maya does."""
-    args = first_of(wiring.names, args)
+    args = first_of(wiring.names, two_plugs(args))
     told, middle = disconnect_attr(scene, wiring, args, flags)
     if middle is not None:
         delete(scene, wiring, (middle.name,), {})

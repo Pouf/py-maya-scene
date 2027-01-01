@@ -45,6 +45,11 @@ def reference_edit(
         "editCommand",
         "onReferenceNode",
     )
+    if flags.get("removeEdits") and flags.get("applyFailedEdits"):
+        raise RuntimeError(
+            "These flags are mutually exclusive: '-r/-removeEdits',"
+            " '-cet/-changeEditTarget', '-afe/-applyFailedEdits'."
+        )
     check_flags("referenceEdit", flags, handled)
     if not flags.get("removeEdits"):
         raise RuntimeError(

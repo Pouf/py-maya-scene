@@ -22,7 +22,7 @@ from .display import group_of_file, join_layers
 from .edit_removal import free_placeholders
 from .edits import _kept, _unwire, asked_name, drop_targets, given_by
 from .exports import EXPORT_FLAGS, export
-from .flags import check_flags, strings
+from .flags import COMMAND_ERROR, check_flags, strings
 from .imports import IMPORT_FLAGS, import_file, legal
 from .names import in_namespace
 from .node_removal import delete_reference
@@ -130,7 +130,7 @@ class ReferenceFiles(NamedTuple):
 
     def _named(self, path: str | None, given: Any, missing: str) -> Known:
         """The reference of a reference node, or of a file with `True`."""
-        name = path if given is True else str(given)
+        name = path if given == "True" else given
         found = None if name is None else named_reference(self.names, name)
         if found is None:
             raise RuntimeError(missing)
@@ -200,7 +200,7 @@ class ReferenceFiles(NamedTuple):
             except (NotImplementedError, OSError) as problem:
                 referencing.remove(scene, node)
                 if isinstance(problem, OSError):
-                    raise RuntimeError("Maya command error") from problem
+                    raise RuntimeError(COMMAND_ERROR) from problem
                 raise
         self.selection.take()
         if flags.get("groupReference"):
@@ -269,7 +269,7 @@ class ReferenceFiles(NamedTuple):
                 load(scene, node, choose)
             except (OSError, Unreadable) as problem:
                 log.warning("%s is not loaded. %s", node.name, problem)
-                raise RuntimeError("Maya command error") from None
+                raise RuntimeError(COMMAND_ERROR) from None
         self.selection.take()
         if flags.get("returnNewNodes"):
             return self.new_names(before)

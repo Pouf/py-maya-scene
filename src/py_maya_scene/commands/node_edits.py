@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
-from ..data.node_types import DEFAULT_NODES
 from ..models.rename import taken_elsewhere
 from ..resolvers.file_attributes import maya_year, type_chain
 from ..resolvers.type_details import creation
@@ -13,29 +13,46 @@ from .edits import (
     connect_attr,
     default_name,
     disconnect_attr,
+    is_legal,
     next_name,
 )
-from .flags import check_flags, strings
+from .flags import (
+    COMMAND_ERROR,
+    CONFLICTING,
+    NOT_ENOUGH,
+    check_flags,
+    no_more,
+    strings,
+)
 from .keys import unweighted
 from .names import in_namespace
 from .node_removal import remove_parent
+from .nodes import is_pattern
 from .transforms import (
     Placement,
     above_node,
     changed_values,
     joint_holder,
     kept_values,
+    shape_holder,
     world_matrix,
     write,
 )
 
 if TYPE_CHECKING:
-    from typing import Callable
+    from typing import Callable, Sequence
 
     from ..models.node import Node
     from ..models.scene import Scene
     from .connections import Wiring
     from .names import Names
+
+log = logging.getLogger(__name__)
+
+ONLY_TRANSFORMS = (
+    "'parent' command only operates on transform nodes. To parent shapes, use the "
+    "-s/shape flag."
+)
 
 # The attributes of a transform that place what is under it, with what they
 # hold when they do not
@@ -53,18 +70,16 @@ _PLACING = {
 }
 
 
-def _shared(scene: Scene, name: str, dag: bool) -> bool:
-    """Whether `createNode -shared` finds a node that has the name. A node of
+def shared_node(names: Names, flags: dict[str, Any], node_type: str) -> Node | None:
+    """The node `createNode -shared` finds, one that has the name. A node of
     the DAG does not find a node outside it."""
-    others = scene._names().get(name, ())
-    if not others:
-        return name in DEFAULT_NODES and not dag
-    if not dag:
-        return True
-    for other in others:
-        if other.is_dag:
-            return True
-    return False
+    if not flags.get("shared") or flags.get("name") is None:
+        return None
+    dag = "dagNode" in type_chain(node_type, names.scene.version)
+    for node, _ in names.find(asked_name(names, str(flags["name"]))):
+        if node.is_dag or not dag:
+            return node
+    return None
 
 
 def _taken(scene: Scene, name: str, dag: bool, parent: Node | None) -> bool:
@@ -150,8 +165,7 @@ def _new_node(
     types = strings(args)
     if not types:
         raise RuntimeError("No node type specified.")
-    if len(types) > 1:
-        raise TypeError(f"Object {types[1]} is invalid")
+    no_more(types, 1)
     node_type = types[0]
     made = creation(node_type, scene.version)
     if made is None:
@@ -164,18 +178,13 @@ def _new_node(
             # Maya then numbers the name, `|a` under a parent gives `a1`
             raise NotImplementedError("createNode with a path for a name and a parent")
         name = asked_name(names, str(flags["name"]))
-        if flags.get("shared") and _shared(scene, name, dag):
+        if shared_node(names, flags, node_type) is not None:
             return None
+        if not is_legal(str(flags["name"])):
+            log.warning("Removing invalid characters from name.")
     parent = None
-    if dag and flags.get("parent") is not None:
-        found = names.find(str(flags["parent"]))
-        if len(found) > 1:
-            raise ValueError(f"More than one object matches name: {flags['parent']}")
-        # Maya makes the node under the world when it finds no parent
-        if found:
-            parent = found[0][0]
-            if not parent.is_transform or len(parent.paths) > 1:
-                raise NotImplementedError(f"createNode under {parent.path}")
+    if flags.get("parent") is not None:
+        parent = _asked_parent(names, str(flags["parent"]), node_type, chain)
     if name is not None:
         name = names.settle(name)
     if dag and "transform" not in chain and parent is None and made.parent:
@@ -189,6 +198,38 @@ def _new_node(
     else:
         name = _free_name(scene, name, dag, parent)
     return scene._create_node(node_type, name, parent, bool(flags.get("shared")))
+
+
+def _asked_parent(
+    names: Names, word: str, node_type: str, chain: Sequence[str]
+) -> Node | None:
+    """The transform `createNode` puts a node under, None for the world, where
+    Maya puts it when it finds no parent."""
+    if "dagNode" not in chain:
+        log.warning(
+            "Node type '%s' is not a DAG node; ignoring parenting information.",
+            node_type,
+        )
+        return None
+    name, dot, rest = word.partition(".")
+    found = names.find(name)
+    if not found or (len(found) > 1 and not is_pattern(name)):
+        log.warning("No object matches the parent name: %s", word)
+        return None
+    node = found[0][0]
+    if len(found) > 1 or not node.is_dag or (dot and "[" not in rest):
+        log.warning("Parent specified is not in the DAG.")
+        return None
+    if dot:
+        # Components stand for their shape
+        shapes = [child for child in node.children if child._is_shape]
+        node = shapes[0] if shapes else node
+    if node._is_shape and "transform" not in chain:
+        log.warning("Cannot place non-transform node in the underworld of a shape.")
+        return None
+    if not node.is_transform or len(node.paths) > 1:
+        raise NotImplementedError(f"createNode under {node.path}")
+    return node
 
 
 def dag_place(scene: Scene, path: str, without: Node | None = None) -> list[int]:
@@ -272,6 +313,34 @@ def _check_unlocked(node: Node) -> None:
         raise RuntimeError(f"Node '{node.path}' is locked and cannot be reparented.")
 
 
+def check_apart(node: Node, target: Node | None) -> None:
+    """Warn that `parent` skips a node, which is under the target already."""
+    place = "world" if target is None else target.name
+    log.warning(
+        "Object, '%s', skipped. It is already a child of the parent, '%s'.",
+        node.name,
+        place,
+    )
+
+
+def unparent(
+    scene: Scene,
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+    wiring: Callable[[], Wiring],
+) -> None:
+    """`parent -removeObject`, the paths given taken out of their parents."""
+    check_flags("parent", flags, ("removeObject", "shape", "noConnections"))
+    words = strings(args)
+    # Refused before a node is taken out
+    for word in words:
+        remove_parent(scene, wiring(), word, True)
+    for word in words:
+        # A node may go with one taken out before it
+        if wiring().names.find(word):
+            remove_parent(scene, wiring(), word, False)
+
+
 def parent(
     scene: Scene,
     names: Names,
@@ -284,16 +353,11 @@ def parent(
     for the values that keep a node in its place only. `grouped` is for the
     nodes `group` moves under the group it made."""
     # `noInvScale` leaves the inverse scale of joints connected as it is
-    handled = ("relative", "world", "shape", "absolute", "noInvScale", "removeObject")
-    check_flags("parent", flags, handled)
-    if flags.get("removeObject"):
-        for other in ("world", "relative", "absolute", "noInvScale"):
-            if flags.get(other):
-                raise NotImplementedError(f"parent removeObject with {other}")
-        for check in (True, False):
-            for word in strings(args):
-                remove_parent(scene, wiring(), word, check)
-        return None
+    handled = ("relative", "world", "shape", "absolute", "noInvScale")
+    # Maya keeps connections with `noConnections` or not
+    check_flags("parent", flags, (*handled, "noConnections"))
+    if flags.get("absolute") and flags.get("relative"):
+        raise RuntimeError(CONFLICTING)
     found: list[Node] = []
     for word in strings(args):
         for node, _ in names.picked(word):
@@ -302,12 +366,10 @@ def parent(
     target = None
     if not flags.get("world"):
         if len(found) < 2:
-            raise RuntimeError("Not enough objects or values.")
+            raise RuntimeError(NOT_ENOUGH)
         target = found.pop()
     children = []
     for node in [*found, *([] if target is None else [target])]:
-        if not node.is_dag:
-            raise NotImplementedError(f"parent of {node.name}, a node outside the DAG")
         if len(node.paths) > 1:
             raise NotImplementedError(f"parent of the instanced node {node.name}")
         if "->" in node.path:
@@ -315,7 +377,10 @@ def parent(
     if flags.get("world") and flags.get("shape"):
         raise RuntimeError("Cannot parent shapes to the world.")
     if target is not None and target._is_shape:
+        if flags.get("shape"):
+            raise RuntimeError("Last argument must be a group.")
         # Maya takes the transform of a shape
+        log.warning(ONLY_TRANSFORMS)
         target = target.parent
     for node in found:
         if node._is_shape and not flags.get("shape"):
@@ -323,10 +388,10 @@ def parent(
             holder = node.parent
             if holder is None:
                 raise NotImplementedError(f"parent of the shape {node.path}")
+            log.warning(ONLY_TRANSFORMS)
             node = holder
-        elif flags.get("shape") and not node._is_shape:
-            _check_unlocked(node)
-            raise NotImplementedError("parent of the shapes of a transform")
+        if node is target and len(found) == 1:
+            raise RuntimeError(NOT_ENOUGH)
         if node is target:
             # Maya then moves the target under another of the nodes given
             raise NotImplementedError(f"parent of {node.name} under itself")
@@ -351,7 +416,7 @@ def parent(
                     "Cannot parent a referenced object to another referenced object."
                     " Use the 'group' command."
                 )
-            # Maya skips a node that is there already
+            check_apart(node, target)
             continue
         _check_unlocked(node)
         if node.is_referenced:
@@ -378,10 +443,18 @@ def parent(
                 _check_order(scene, node, target, child)
         holder, values = None, {}
         if not flags.get("relative"):
-            if not (_plain(scene, node.parent) and _plain(scene, target)):
+            if node._is_shape or not (
+                _plain(scene, node.parent) and _plain(scene, target)
+            ):
                 # Maya changes the values of the node to keep its place
                 if target_world is None and target is not None:
                     target_world = world_matrix(wiring(), target, target.path)
+                if node._is_shape:
+                    # A new transform keeps the shape in its place
+                    assert node.parent is not None  # shapes have a transform
+                    holder = shape_holder(wiring(), node.parent, target_world)
+                    moves.append((node, holder, values))
+                    continue
                 placed = Placement(wiring(), node)
                 before = above_node(wiring(), placed, node.path)
                 if not grouped:
@@ -395,13 +468,13 @@ def parent(
     if not moves:
         if maya_year(scene.version) < 2025:
             # Maya 2022 fails when it moves nothing, Maya 2025 does not
-            raise RuntimeError("Maya command error")
+            raise RuntimeError(COMMAND_ERROR)
         return None
     for node, holder, values in moves:
         above = target
         if holder is not None:
-            # A transform between the joint and its parent holds the scale
-            # and shear the joint cannot
+            # A transform between a joint and its parent holds the scale and
+            # shear the joint cannot, one above a shape its place
             path = None if target is None else target.path
             name = default_name(names, "transform")
             above = create_named(names, wiring, "transform", name, path)

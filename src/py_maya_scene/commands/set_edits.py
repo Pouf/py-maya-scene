@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, Union
 
 from ..resolvers.default_nodes import default_connections
@@ -27,7 +28,7 @@ from .component_sets import sets as set_members
 from .components import is_component
 from .connections import instanced
 from .edits import named, set_attr
-from .flags import check_flags, single, strings
+from .flags import COMMAND_ERROR, CONFLICTING, check_flags, no_more, single, strings
 from .names import in_namespace
 from .node_edits import create_named, create_node
 from .nodes import (
@@ -37,8 +38,11 @@ from .nodes import (
     is_a,
     long_name,
     makes_member,
+    obj_exists,
     spread,
 )
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..models.node import Node
@@ -212,6 +216,31 @@ def _free(wiring: Wiring, holder: Node, members: list[Member]) -> list[Member]:
     return found
 
 
+def _tell_unfit(wiring: Wiring, words: list[str], some: bool) -> None:
+    """Warn of the nodes a shading group does not take, those with nothing
+    under them that have no surface."""
+    names = wiring.names
+    unfit = []
+    for word in words:
+        if "." in word:
+            continue
+        for below in names.scene._subtree(names.one(word)[0]):
+            if names.scene._child_nodes(below) or below._is_shape and _shaded(below):
+                continue
+            unfit.append(names.name(below))
+    if unfit:
+        log.warning(
+            "Cannot add the following items to the set since the set has "
+            "restrictions on membership: %s",
+            " ".join(unfit),
+        )
+        if not some:
+            log.warning("None of the items can be added to the set")
+
+
+_CYCLE = 'Cannot add set "{}" to set "{}" as it would cause a cycle'
+
+
 def _check_cycle(wiring: Wiring, holder: Node, member: Node) -> None:
     """Refuse a set that is the set it goes to, or that has it below."""
     pending = [member]
@@ -220,10 +249,7 @@ def _check_cycle(wiring: Wiring, holder: Node, member: Node) -> None:
         node = pending.pop()
         if node is holder:
             names = wiring.names
-            raise RuntimeError(
-                f'Cannot add set "{names.name(member)}" to set '
-                f'"{names.name(holder)}" as it would cause a cycle'
-            )
+            raise RuntimeError(_CYCLE.format(names.name(member), names.name(holder)))
         if id(node) in seen:
             continue
         seen.add(id(node))
@@ -331,6 +357,22 @@ def _create(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Nod
     return node
 
 
+def material_info(wiring: Wiring) -> Node:
+    """The node that comes with a new shading group."""
+    return _create(wiring, ("materialInfo",), {})
+
+
+def light_group(wiring: Wiring, holder: Node, info: Node) -> None:
+    """Connect a new shading group to its `materialInfo` and light it."""
+    name = wiring.names.name(holder)
+    # In Maya's order, which `listConnections` shows
+    links = [f"{name}.message", ":defaultLightSet.message"]
+    relate = wiring.names.scene._relate
+    wiring.relate(relate("link", ":lightLinker1", links), {})
+    connect(wiring, f"{name}.message", f"{info.name}.shadingGroup", False)
+    wiring.relate(relate("shadowLink", ":lightLinker1", links), {})
+
+
 def _make(wiring: Wiring, words: list[str], flags: dict[str, Any]) -> str:
     scene = wiring.names.scene
     renderable = bool(flags.get("renderable"))
@@ -345,12 +387,7 @@ def _make(wiring: Wiring, words: list[str], flags: dict[str, Any]) -> str:
     holder.attr("ihi")._write(0)
     name = wiring.names.name(holder)
     if renderable:
-        info = _create(wiring, ("materialInfo",), {})
-        # In Maya's order, which `listConnections` shows
-        links = [f"{name}.message", ":defaultLightSet.message"]
-        wiring.relate(scene._relate("link", ":lightLinker1", links), {})
-        connect(wiring, f"{name}.message", f"{info.name}.shadingGroup", False)
-        wiring.relate(scene._relate("shadowLink", ":lightLinker1", links), {})
+        light_group(wiring, holder, material_info(wiring))
         connect(wiring, f"{name}.partition", "renderPartition.sets", True)
         if not flags.get("noSurfaceShader"):
             # The surface shader of a new scene
@@ -373,10 +410,20 @@ def _holder(wiring: Wiring, name: Any) -> Node:
     return node
 
 
+# What `sets` does to a set it is given, one at a time
+_SETS_ACTIONS = frozenset(
+    """addElement include forceElement remove clear isMember
+    renderable""".split()
+)
+
+
 def sets(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     check_flags("sets", flags, _SETS_FLAGS)
+    names = wiring.names
     if flags.get("query"):
         return set_members(wiring, args, flags)
+    if len(_SETS_ACTIONS.intersection(flags)) > 1:
+        raise RuntimeError(CONFLICTING)
     words = strings(args)
     if "isMember" in flags:
         holder = _holder(wiring, flags["isMember"])
@@ -400,11 +447,15 @@ def sets(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     ):
         if flag in flags:
             holder = _holder(wiring, flags[flag])
-            members = _members(wiring, words, is_a(holder, "shadingEngine"))
+            shading = is_a(holder, "shadingEngine")
+            members = _members(wiring, words, shading)
+            if shading:
+                _tell_unfit(wiring, words, bool(members))
             for member in list(members):
                 if isinstance(member, Components) or not is_a(member, "objectSet"):
                     continue
                 if member is holder and flag == "include":
+                    log.warning(_CYCLE.format(names.name(member), names.name(holder)))
                     members.remove(member)
                     continue
                 _check_cycle(wiring, holder, member)
@@ -465,14 +516,17 @@ def list_sets(
 ) -> list[str] | None:
     """`wiring` is read for the sets of an object only."""
     check_flags("listSets", flags, ("object", "type", "allSets", "extendToShape"))
+    no_more([arg for arg in args if arg is not None])
     if flags.get("allSets"):
+        if "object" in flags and not obj_exists(names, (flags["object"],)):
+            raise TypeError(f"No object matches name: {flags['object']}")
         return _all_sets(names)
     kind = flags.get("type")
     if kind not in (None, 1, 2):
         raise NotImplementedError(f"listSets of type {kind}")
     if "object" not in flags:
         if kind is None:
-            raise RuntimeError("Maya command error")
+            raise RuntimeError(COMMAND_ERROR)
         if kind == 1:
             return _sets_by_type(names)["shadingEngine"] or None
         for node in names.nodes:
@@ -494,7 +548,8 @@ def list_sets(
     try:
         node, path = names.one(word)
     except TypeError:
-        raise TypeError(f"Invalid object name: {word}") from None
+        what = "No object matches name" if dot else "Invalid object name"
+        raise TypeError(f"{what}: {word}") from None
     except ValueError as error:
         # Maya raises a type error for a name that finds no one node
         raise TypeError(str(error)) from None

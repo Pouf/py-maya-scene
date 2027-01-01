@@ -16,7 +16,7 @@ import py_maya_scene
 from py_maya_scene.binary import geometry as geo
 from py_maya_scene.commands import nurbs, polygons, references
 from py_maya_scene.commands.geometry import topology
-from py_maya_scene.data.command_flags import COMMAND_FLAGS
+from py_maya_scene.data.command_flags import COMMAND_FLAGS, FLAG_ARGUMENTS
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
 # Maya's answers to query commands (`dump_commands.py`), one file per scene
@@ -105,18 +105,32 @@ def test_answers_agree_with_the_scene_dump(path: Path, extension: str) -> None:
     assert listed == [node["name"] for node in truth["nodes"]]
 
 
+def _flags(call: dict[str, Any]) -> dict[str, Any]:
+    """The flags of a call, with the tuples Maya wants for ranges, which JSON
+    holds as lists."""
+    arguments = FLAG_ARGUMENTS.get(call["command"], {})
+    flags = dict(call["flags"])
+    for flag, value in flags.items():
+        if "Range" in arguments.get(flag, "") and isinstance(value, list):
+            if value and isinstance(value[0], list):
+                flags[flag] = [tuple(one) for one in value]
+            else:
+                flags[flag] = tuple(value)
+    return flags
+
+
 def _answer(scene: py_maya_scene.Scene, call: dict[str, Any]) -> tuple[str, Any]:
-    """What `scene.cmds` answers the call: its result, the class of what it
-    raises, or `todo` for a command or a flag not handled yet."""
+    """What `scene.cmds` answers the call: its result, the class and the text
+    of what it raises, or `todo` for a command or a flag not handled yet."""
     method = getattr(scene.cmds, call["command"], None)
     if method is None:
         return "todo", None
     try:
-        return "result", method(*call["args"], **call["flags"])
+        return "result", method(*call["args"], **_flags(call))
     except NotImplementedError:
         return "todo", None
     except (RuntimeError, ValueError, TypeError) as error:
-        return "error", type(error).__name__
+        return "error", [type(error).__name__, str(error)]
 
 
 def _groups(values: list[Any], size: int) -> list[str]:
@@ -175,6 +189,8 @@ def _moving(call: dict[str, Any]) -> bool:
     Maya rounds otherwise."""
     flags = call["flags"]
     if call["command"] == "setKeyframe" and flags.get("value") is None:
+        return True
+    if call["command"] == "joint" and flags.get("edit"):
         return True
     return call["command"] in MOVING or bool(
         flags.get("insert")
@@ -265,10 +281,16 @@ CUT_HISTORIES = {
 
 
 def _cut_history(call: dict[str, Any]) -> bool:
-    if call["command"] != "listHistory":
+    if call["command"] != "listHistory" or not call["args"]:
         return False
     name = str(call["args"][0]).rpartition("|")[2]
     return (name, " ".join(sorted(call["flags"]))) in CUT_HISTORIES
+
+
+SAMPLES_VARIABLE = "$PY_MAYA_SAMPLES"
+# Maya goes on with where it stopped reading a name, and names any member of
+# a set given in place of a layer
+TOLD_IN_PART = ("Syntax error: ", " is not a display layer.")
 
 
 def _agrees(
@@ -280,7 +302,13 @@ def _agrees(
     close: float = 0.0,
 ) -> bool:
     if "error" in call:
-        return kind == "error" and got == call["error"][0]
+        wanted = [call["error"][0], call["error"][1].replace(SAMPLES_VARIABLE, folder)]
+        if kind != "error" or got[0] != wanted[0]:
+            return False
+        for text in TOLD_IN_PART:
+            if text in wanted[1]:
+                return text in got[1]
+        return got[1].strip() == wanted[1].strip()
     if kind != "result":
         return False
     if _cut_history(call):
@@ -590,10 +618,10 @@ REFUSED = {
         "scaleConstraint staged then turned 1",
         "scaleConstraint staged on two targets 1",
         "list an aliased multi with no multi flag",
-        "about the API version",
         "disconnect a skinned mesh",
         "remove an influence with normalizeWeights 2",
     ],
+    "flags": [],
     "points": [
         "create a colour set on a skinned mesh",
         "reorderDeformers bs ta cu",
@@ -615,7 +643,6 @@ REFUSED = {
         "freeze an instance",
         "freeze a rotation driven whole",
         "rotate vertices before and after their node",
-        "instance a joint with no child",
         "add a parent to nodes of the world and of a group",
         "move UVs of a mesh with a creator",
         "scale vertices with history",
@@ -658,7 +685,6 @@ REFUSED = {
         "name the colour spaces",
         "name a colour space Maya lacks",
         "make sounds with no file",
-        "evaluate in a mode Maya lacks",
         "leave a constraint no weight nor rest position",
     ],
     "queries": [
@@ -797,7 +823,7 @@ def _statements(text: str, nodes: list[str]) -> dict[str, list[str]]:
                 name = statement.split('-n "')[1].split('"')[0]
             current = name if name in nodes else None
             if current is not None:
-                found[current] = []
+                found.setdefault(current, [])
         elif words[:1] == ["addAttr"] and current is not None:
             found[current].append(" ".join(words))
     return found
@@ -836,9 +862,17 @@ UNSAVED = {
     "name nodes like the namespaces of references",
     "import a file in a group and keep its references",
     "reference a file twice and remove the first",
+    'a skin, select("p.vtx[0]")',
+    'reference edits, select("a:ctl")',
+    'meshes with no fan, select("u")',
+    'keys and names 51, select("a")',
+    "constraints left with no target 53, "
+    'scaleConstraint("g", "a"); setAttr("a_scaleConstraint1.gW0", 0)',
 }
 
 
+# The cases that set a value over a curve, held for the session only
+OVER_CURVE = "a value over a curve"
 # Commands after which Maya lists nodes in another order than a file does
 RELISTING = ("delete", "parent", "group", "reorder", "file")
 
@@ -876,6 +910,9 @@ def _of_session(call: dict[str, Any]) -> bool:
         return True
     if call["command"] in ("namespace", "namespaceInfo"):
         return True
+    if call["command"] == "playbackOptions":
+        # The range is saved, how it is played is not
+        return bool({"by", "playbackSpeed", "maxPlaybackSpeed"} & set(call["flags"]))
     return call["command"] in SELECTING and not call["args"]
 
 
@@ -970,7 +1007,7 @@ def _replay_edits(path: Path, extension: str) -> tuple[list[str], list[str]]:
                     _load_again(scene, again)
                     stage = f"{case['name']}, saved as {target}"
                     queries = [q for q in case["queries"] if not _of_session(q)]
-                    if case["name"] in UNSAVED:
+                    if case["name"] in UNSAVED or case["name"].startswith(OVER_CURVE):
                         queries = []
                     found += (
                         _differing(again, queries, folder, stage, moved, case["edits"])
@@ -1437,7 +1474,7 @@ def test_refused_edits_write_nothing() -> None:
         ("rig", "duplicate", ("body",), {"upstreamNodes": True}),
         ("points", "createDisplayLayer", ("nope",), {"name": "broken"}),
         ("rig", "aimConstraint", ("leader", "limited"), {"worldUpType": "object"}),
-        ("rig", "blendShape", ("bump", "blob"), {"origin": "user"}),
+        ("rig", "blendShape", ("bump", "blob"), {"tangentSpace": True}),
         (
             "rig",
             "skinCluster",

@@ -13,7 +13,7 @@ from ..binary import geometry as geo
 from ..binary.scene_chunks import float32_or_infinity as single
 from .mesh_queries import Roots, vertices_joined
 from .primitives import plain_mesh
-from .transforms import between, cross, dot, inverse, unit
+from .transforms import between, cross, dot, face_vector, inverse, unit
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
@@ -358,29 +358,15 @@ def turn_over(mesh: geo.Mesh, chosen: Collection[int] | None) -> Edited:
     return draft.edited(normals)
 
 
-# Twice the area under which a face looks nowhere
-_NO_AREA = 1e-10
-
-
-def _face_vector(places: Sequence[Sequence[float]]) -> list[float]:
-    """A vector along the normal of a loop, twice as long as its area, of no
-    length for a loop of no area."""
-    total = [0.0, 0.0, 0.0]
-    for index, place in enumerate(places):
-        turn = cross(list(places[index - 1]), list(place))
-        total = [a + b for a, b in zip(total, turn)]
-    return total if dot(total, total) >= _NO_AREA**2 else [0.0, 0.0, 0.0]
-
-
 def face_vectors(draft: Draft) -> list[list[float]]:
     """The normals of the faces, as long as twice their areas. One with holes
     looks as its outline does, and is as long as if its loops were one."""
     found = []
     for face in draft.faces:
         loops = [[draft.points[draft.start(c)] for c in loop] for loop in face.loops]
-        vector = _face_vector(loops[0])
+        vector = face_vector(loops[0])
         if len(loops) > 1:
-            whole = _face_vector(list(chain.from_iterable(loops)))
+            whole = face_vector(list(chain.from_iterable(loops)))
             size = math.sqrt(dot(whole, whole))
             vector = [size * axis for axis in unit(vector)]
         found.append(vector)
@@ -720,7 +706,7 @@ def _cut(places: list[list[float]]) -> tuple[tuple[int, int, int], ...]:
     a, b, c, d = places
     across = length_between(b, d) ** 2 <= length_between(a, c) ** 2 * _SAME
     halves = ([a, b, d], [b, c, d]) if across else ([a, b, c], [a, c, d])
-    first, second = [_face_vector(half) for half in halves]
+    first, second = [face_vector(half) for half in halves]
     if dot(first, second) <= 0:
         raise NotImplementedError("the triangles of a quad folded on itself")
     small, large = sorted((dot(first, first), dot(second, second)))
@@ -1047,6 +1033,16 @@ def corner_normals(mesh: geo.Mesh) -> list[list[float]]:
     around it up to hard edges, each by its area and its angle there."""
     draft = Draft(mesh)
     ids = draft.normal_ids()
+    totals = _weighed(draft, ids)
+    found = []
+    for number, normal in zip(ids, _locked(mesh, ids)):
+        found.append([single(axis) for axis in unit(normal or totals[number])])
+    return found
+
+
+def _weighed(draft: Draft, ids: list[int]) -> list[list[float]]:
+    """The sum of the faces around each normal, each as long as twice its area
+    times its angle there."""
     totals = [[0.0, 0.0, 0.0] for _ in range(max(ids, default=-1) + 1)]
     for vector, face in zip(face_vectors(draft), draft.faces):
         for loop in face.loops:
@@ -1059,11 +1055,36 @@ def corner_normals(mesh: geo.Mesh) -> list[list[float]]:
                 total = totals[ids[corner.source]]
                 for axis in range(3):
                     total[axis] += vector[axis] * weight
-    computed = [unit(total) for total in totals]
-    found = []
-    for number, normal in zip(ids, _locked(mesh, ids)):
-        found.append(normal or [single(axis) for axis in computed[number]])
-    return found
+    return totals
+
+
+def frozen_normals(
+    mesh: geo.Mesh, through: Sequence[float], normal: int
+) -> list[float]:
+    """The normals a mesh keeps once its points go through a matrix, those it
+    had turned with them. With a `normal` of 1 those Maya computes are kept
+    too, with 2 and 3 only when the matrix scales the axes unevenly."""
+    rows = [through[0:3], through[4:7], through[8:11]]
+    sizes = [dot(row, row) for row in rows]
+    sides = [dot(rows[0], rows[1]), dot(rows[1], rows[2]), dot(rows[2], rows[0])]
+    least = _SAME_WAY * max(sizes)
+    uneven = max(sizes) - min(sizes) > least or max(map(abs, sides)) > least
+    keeps = normal == 1 or normal > 1 and uneven
+    if not keeps and not mesh.normals:
+        return []
+    draft = Draft(mesh)
+    ids = draft.normal_ids()
+    locked = _locked(mesh, ids)
+    totals = _weighed(draft, ids) if keeps else []
+    back = inverse(through)
+    found: list[list[float] | None] = []
+    for number, kept in zip(ids, locked):
+        if kept is None and keeps:
+            kept = [axis / 2 for axis in totals[number]]
+        if kept is not None:
+            kept = [single(dot(kept, back[at : at + 3])) for at in (0, 4, 8)]
+        found.append(kept)
+    return _numbered(ids, found)
 
 
 def facet(loops: list[list[list[float]]], texture: int) -> geo.Mesh:
@@ -1106,7 +1127,7 @@ def _flat_uvs(loops: list[list[list[float]]]) -> list[float]:
     """The places of the points on the plane of a face, u along its first
     side, in the unit square."""
     outline = loops[0]
-    normal = unit(_face_vector(outline))
+    normal = unit(face_vector(outline))
     for loop in loops:
         for spot in loop:
             if abs(dot(between(outline[0], spot), normal)) > _OFF_PLANE:

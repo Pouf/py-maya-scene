@@ -311,6 +311,8 @@ class _Broken(NotImplementedError):
 
 # What ends a value or a statement, out of place where neither came before
 _ENDS = (";", ",", ")", "]", "}")
+# What goes between two values
+_BETWEEN = ("*", "/", "%", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||")
 
 
 class _Parser:
@@ -325,7 +327,10 @@ class _Parser:
         if self.at >= len(self.tokens):
             return _Broken("an expression with its end")
         found = self.tokens[self.at].text
-        kind = _Broken if found in _ENDS else NotImplementedError
+        kind = _Broken if found in _ENDS + _BETWEEN else NotImplementedError
+        if self.at and self.tokens[self.at - 1].kind == "number":
+            if self.tokens[self.at].kind == "number":
+                kind = _Broken
         return kind(f"an expression with {found}")
 
     def ahead(self, offset: int = 0) -> str:
@@ -390,6 +395,12 @@ class _Parser:
         if self.tokens[self.at].kind == "slot" and self.ahead(1) in (";", ""):
             # Maya makes it, and it gives nothing
             raise self.refuse()
+        if word in ("(", "-") or self.tokens[self.at].kind in ("number", "string"):
+            # No statement starts with a value
+            raise _Broken(f"an expression with {word}")
+        if word.startswith("$") and self.ahead(1) == ";":
+            self.at += 1
+            raise _Broken(f"an expression with {word} alone")
         done = self.value()
         self.end()
         return _worked([done.work])
@@ -587,11 +598,15 @@ class _Parser:
             self.expect(")")
             return inside
         if self.skip("<<"):
-            try:
-                parts = self.several(">>")
-            except _Broken:
-                parts = []
-            if len(parts) != 3:
+            parts = []
+            rows = 1
+            while not self.skip(">>"):
+                parts.append(self.value())
+                if self.skip(";"):
+                    rows += 1
+                elif self.ahead() != ">>":
+                    self.expect(",")
+            if rows > 1 or len(parts) != 3:
                 raise NotImplementedError("an expression with a matrix")
             return _Read("vector", lambda run: _gathered(parts, run))
         if token.kind == "number":
@@ -743,15 +758,45 @@ def _program(text: str) -> list[Step]:
     return _Parser(text).program()
 
 
-def check_syntax(text: str) -> None:
-    """Raise as Maya does for a text that is no MEL. What is only not
-    evaluated here passes."""
+def _wrapped(text: str) -> str:
+    """The text as Maya reads it, in braces with its last statement ended."""
+    if not text.rstrip().endswith(";"):
+        text = f"{text.rstrip()};"
+    return f"{{{text}\n}}"
+
+
+def check_syntax(text: str, given: str) -> None:
+    """Raise as Maya does for a text that is no MEL, with the place in the
+    text `given` for it. What is only not evaluated here passes."""
+    parser = _Parser(_wrapped(text))
     try:
-        _program(text)
+        parser.program()
+        return
     except _Broken:
-        raise RuntimeError("Syntax error") from None
-    except NotImplementedError:
         pass
+    except NotImplementedError:
+        return
+    if len(tokens(_wrapped(given))) != len(parser.tokens):
+        raise RuntimeError("Syntax error")
+    raise RuntimeError(f"{_place(_wrapped(given), parser.at)}: Syntax error")
+
+
+def place_in(text: str, index: int) -> str:
+    """Where what follows the token of that index of an expression ends, as
+    Maya tells it."""
+    return _place(_wrapped(text), index + 2)
+
+
+def _place(shown: str, index: int) -> str:
+    words = tokens(shown)
+    before = shown[: words[min(index, len(words) - 1)].end]
+    line = before.count("\n")
+    start = before.rfind("\n") + 1
+    told = f"Line {line}.{len(before) - start}"
+    if line:
+        # Maya tells every line but the first
+        told = f"{shown[start:].partition(chr(10))[0]}\n{told}"
+    return told
 
 
 def outputs(

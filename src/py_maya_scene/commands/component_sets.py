@@ -8,7 +8,14 @@ import re
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .component_names import ranges
-from .components import component_of, components, counts_of, holder_name
+from .components import (
+    component_of,
+    components,
+    counts_of,
+    holder_name,
+    is_component,
+    point_plugs,
+)
 from .connections import instanced
 from .edits import _unwire, connect_attr, next_name
 from .flags import (
@@ -25,16 +32,19 @@ from .nodes import (
     has_attribute,
     is_a,
     is_member,
+    is_pattern,
     makes_member,
     plug_owners,
     spread,
 )
 
 if TYPE_CHECKING:
+    from typing import Callable
+
     from ..models.node import Node
     from .components import Counts
     from .connections import Plug, Wiring
-    from .names import Named
+    from .names import Named, Names
 
 _RANGE = re.compile(r"(\w+)\[(\d+|\*)(?::(\d+))?\]")
 # The elements of the object groups of a shape's first instance
@@ -247,6 +257,66 @@ def dag_members(wiring: Wiring, holder: Node) -> tuple[list[Named], list[Named]]
         elif not _emptied(source.node, instanced(source)):
             partly.append(named)
     return whole, partly
+
+
+def without_sets(
+    names: Names, wiring: Callable[[], Wiring], args: tuple[Any, ...]
+) -> tuple[Any, ...]:
+    """What a key command is given, the members of the sets after the rest."""
+    words: list[str] = []
+    last: list[str] = []
+    held = False
+    for word in strings(args):
+        found = [] if "." in word or is_pattern(word) else names.find(word)
+        if len(found) == 1 and is_a(found[0][0], "objectSet"):
+            held = True
+            members = tuple(members_of(wiring(), found[0][0]))
+            last += strings(without_sets(names, wiring, members))
+        else:
+            words.append(word)
+    return tuple(words + last) if held else args
+
+
+def without_points(
+    wiring: Callable[[], Wiring], args: tuple[Any, ...]
+) -> tuple[Any, ...]:
+    """What a key command is given without the components, which name no
+    curve."""
+    kept = []
+    for word in strings(args):
+        if "." not in word or not is_component(wiring().names, word):
+            kept.append(word)
+        elif point_plugs(wiring(), [word]):
+            raise NotImplementedError(f"keys of the points {word}")
+    return tuple(kept)
+
+
+def dag_objects(
+    names: Names, wiring: Callable[[], Wiring], words: list[str]
+) -> tuple[list[Named], bool]:
+    """The DAG nodes a command is given, a set standing for the nodes that
+    are its members, after the others, and whether it was given anything
+    else, which it passes over."""
+    found: list[Named] = []
+    held: list[Named] = []
+    passed = False
+    for word in words:
+        if "." in word:
+            passed = True
+            continue
+        for node, path in names.picked(word):
+            if node.is_dag:
+                found.append((node, path))
+            elif is_a(node, "objectSet"):
+                members, _ = dag_members(wiring(), node)
+                if held or (len(members) > 1 and len(words) > 1):
+                    # Maya puts the members in an order of its own
+                    raise NotImplementedError(f"the set {word} among other objects")
+                held = members
+                passed = passed or len(wiring().ends(node)[0]) > len(members)
+            else:
+                passed = True
+    return found + held, passed
 
 
 def _emptied(shape: Node, element: str) -> bool:

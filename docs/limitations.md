@@ -138,8 +138,10 @@ everything Maya knows is in a file:
   `-option` values that move the keys after the range (`curveCollapse`,
   `curveConnect`, `areaCollapse`), and `-option curve` where it would put a
   key on a weighted curve. `keyTangent` refuses the angle of a stepped
-  tangent. `keyframe` refuses keys moved past others without `-option over`,
-  and onto another key.
+  tangent. `keyframe` refuses keys moved past others with `-option over`,
+  and later keys of a curve moved with no `-timeChange` or `-valueChange`,
+  which Maya puts next to the first ones. A key command refuses vertices
+  whose tweaks are connected.
   `keyTangent -global` refuses `weightedTangents`. After some edits Maya
   leaves a plateau tangent flat until something changes its key again,
   py_maya_scene gives the slope the keys have. A `playbackOptions` value the
@@ -173,8 +175,10 @@ everything Maya knows is in a file:
   with a `scale` that is not even, on a part of a mesh, on faces with holes,
   and with a `distanceWeight` on edges of no length or so far from 0 that the
   weights of a vertex cancel out.
-  `duplicate` also refuses `-upstreamNodes`, instances, a deformed lattice,
-  the handle of a cluster that deforms a shape,
+  `duplicate` also refuses components and pivots, for which Maya copies the
+  node or nothing, instances, a deformed lattice, the handle of a
+  cluster that deforms a shape, `-upstreamNodes` when a node of the DAG in a
+  hierarchy feeds the ones named or with `-parentOnly`,
   and in Maya 2023 and 2024 a mesh whose creator gives it component tags,
   which Maya 2022 leaves out of the copy and Maya 2025 keeps. The copy of a
   driven node gets the values its connections give, as Maya with a viewport,
@@ -197,6 +201,8 @@ everything Maya knows is in a file:
   (`-parent`, `-moveLayerAfter`, `-moveLayerBefore`).
   `delete` refuses a layer that scales,
   after which Maya gives the plug another value than the one shown.
+- `hide` of vertices, edges or faces of a mesh is refused, Maya puts the faces
+  in a set of hidden ones.
 - A constraint command given a node that has a constraint of its type
   refuses an offset for an aim or a scale constraint. `keyframe -query` of a
   node or compound several curves drive is refused for Maya 2023 and 2024,
@@ -221,12 +227,23 @@ everything Maya knows is in a file:
   and the other query flags. An expression with an error Maya finds in its
   types, as `^` between numbers, or in statements not evaluated here, as
   `switch`, is made here.
-- `makeIdentity -apply` refuses `-normal`, an instance, which Maya leaves as
-  it is, a mesh with stored normals, a joint or a transform above some kinds
-  of nodes, a value one connection drives whole that is not at rest, and a
+- `makeIdentity -apply` refuses an instance, which Maya leaves as
+  it is, a mirrored mesh with `-preserveNormals` and normals to keep, a joint
+  or a transform above some kinds of nodes, a value one connection drives
+  whole that is not at rest, and a
   node named after one under it, whose points Maya then moves. A frozen mesh
   in a scene in another unit than centimetres has its points within 32 bit
-  float rounding of Maya's. `curve` makes open curves.
+  float rounding of Maya's. `curve` makes open curves, and edits none.
+- `rotate -worldSpace -forceOrderXYZ` of one or two axes refuses a node of
+  another rotate order than xyz. `xform` takes no `-rotateTranslation`,
+  `-scaleTranslation` nor `-rotateAxis`.
+- `referenceQuery -editStrings` of a foster parent raises an error, where
+  Maya gives an empty list, and so does `addAttr -query -exists` of a plug
+  whose node name several nodes have, where Maya gives `False`.
+- `listAttr` of a particle leaves out `lifespan`, `lifespanPP` and
+  `lifespanPP0`, and of a blend shape `weightList.weights`, and names its
+  `weight` with no dot where Maya writes `.weight`. The attributes plugins add
+  to `time1` or a cloth may come in another order.
 - `namespace -relativeNames` cannot be turned on, and the namespaces no
   node is in and the current one last for the session, as in Maya.
 - The commands about Maya's session answer as a batch session that read
@@ -245,7 +262,7 @@ everything Maya knows is in a file:
   which Maya keeps where a plain delete may not. The plug keeps the value
   it had, so a driver whose output is not known is refused as for
   `disconnectAttr`. The key commands refuse a node named alone that a
-  curve drives on a plug of no known kind, and `-shape` off.
+  curve drives on a plug of no known kind.
   `duplicate -parentOnly` refuses a node named twice or with a node above
   it, and so does `-name` with `#` for a node named twice,
   `pickWalk` a node under a shape, and a constraint command a constraint
@@ -327,8 +344,9 @@ everything Maya knows is in a file:
   walk twice the same way. In Maya `polySelect`, `polySelectSp` and a
   `polySeparate` that finds one piece also make the border edges of the mesh
   hard, here they change no mesh.
-- `polyInfo` takes one mesh or component with `faceToVertex` or
-  `edgeToVertex`.
+- `polyInfo` takes one mesh or component with `faceToVertex`,
+  `edgeToVertex` or `faceNormals`, and does not know `nonManifoldUVs` and
+  `nonManifoldUVEdges`.
 - `polyEditUV` and `polyMoveVertex` refuse a mesh with a history.
   `polyMoveVertex` moves along the normals only, with
   `constructionHistory=False`, and refuses faces that look opposite ways.
@@ -374,9 +392,9 @@ everything Maya knows is in a file:
   those Maya gives its own attributes.
 - `ls -visible` goes by the `visibility` of a node and of the nodes above
   it, as Maya does. It refuses a node whose visibility is driven.
-- `about -apiVersion` is not handled, files do not tell the update of the
-  Maya that saved them.
-- `addAttr -query -exists` of an attribute of the node type is not handled.
+- `about -apiVersion` gives the number of the first release of a version
+  (20250000), files do not tell the update of the Maya that saved them.
+- `optionVar -list` lists what the scripts set, Maya its preferences too.
 - The commands that need the scene evaluated are not handled.
 
 After each edit `Scene.cmds` makes, the scene, the file it saves and the file
@@ -411,8 +429,8 @@ where Maya does not, with `NotImplementedError`:
 - `deleteAttr` of an attribute of no known kind.
 - `createNode` of a node type Maya was not measured on, such as a plugin
   type or one Maya lacks, of which it makes an `unknown` node. Also under a
-  shape or under an instanced node, its `skipNotify` flag, and a name that
-  starts with `|` given with a parent, which Maya numbers.
+  shape or under an instanced node, and a name that starts with `|` given
+  with a parent.
 - `delete` that takes along a constraint or a history this library does
   not compute, which leave values and a shape Maya computed. `delete
   -constructionHistory` of a mesh that shares a deformer with others in Maya
@@ -476,8 +494,10 @@ was passed until the file is read again, the plug is not stored.
   Maya 2025 gives weights that do not add up to 1, with `relative` and
   `zeroRemainingInfluences`, which gives weights above 1, pruning or
   normalizing with locked influences, and with weights normalized after the
-  edit. `addInfluence` of a joint whose parent is no member of the bind
-  pose, or with a weight.
+  edit. `skinCluster -edit` with `addInfluence` and `removeInfluence`
+  together, `removeInfluence` with locked weights and `smoothWeights`, and
+  `-unbind` of a shape that has other deformers or a bind pose another skin
+  cluster uses.
 - `percent` of other deformers than clusters and delta mushes.
   `cluster -edit -geometry` and `deformer -edit -geometry` with components,
   and a mesh added to a skin cluster. `disconnectAttr` of the shape a
@@ -497,8 +517,13 @@ was passed until the file is read again, the plug is not stored.
   on meshes with holes, sets that are not RGBA, corners that share colours,
   and queries of several vertices or of a vertex whose corners differ.
   `joint -orientJoint` but `xyz` with y or z up or down, on joints with
-  several children, scales or rotate axes. `copySkinWeights` that mirrors
-  or between meshes whose points differ.
+  several children, scales or rotate axes. `joint -edit` with `-rotationOrder`
+  of a joint that is turned, with `-orientation` under a turned node, and with
+  `-component` and anything but a position. `copySkinWeights` between meshes
+  whose points differ, by `rayCast`, or that mirrors a skin whose sides do not
+  match point for point and joint for joint or that is out of its bind pose.
+  `blendShape -resetTargetDelta` of a target no shape gives. `ikHandle -edit`
+  with another solver.
 - Deformers made on a mesh whose history is other than a chain of skin
   clusters, blend shapes, clusters, delta mushes and lattices, bind methods
   but the two of distance, binds to a joint and to some of the joints under

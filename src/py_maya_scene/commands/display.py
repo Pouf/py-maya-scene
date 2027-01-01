@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..dag_paths import parent_path
 from ..models.loading import put_under
+from ..resolvers.file_attributes import maya_year
 from .attributes import _drivers, holds, resolved
 from .boxes import center
+from .component_sets import dag_members, dag_objects, without_sets
+from .components import component_of, is_component
 from .edits import (
     asked_name,
     connect_attr,
@@ -18,7 +21,7 @@ from .edits import (
     named,
     set_attr,
 )
-from .flags import check_flags, strings
+from .flags import COMMAND_ERROR, CONFLICTING, NOT_ENOUGH, check_flags, strings
 from .names import in_namespace
 from .node_edits import (
     create_named,
@@ -26,13 +29,14 @@ from .node_edits import (
 from .node_edits import parent as reparent
 from .node_removal import discard
 from .nodes import _intermediate, is_a, is_startup, plug_owners
+from .transforms import PIVOT_NAMES
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from ..models.node import Node
     from .connections import Wiring
-    from .names import Names
+    from .names import Named, Names
 
 log = logging.getLogger(__name__)
 
@@ -62,18 +66,31 @@ def group(
     check_flags(
         "group", flags, ("empty", "name", "parent", "world", "relative", "absolute")
     )
-    members = []
+    if "name" in flags and flags["name"] is None:
+        raise RuntimeError(COMMAND_ERROR)
+    if flags.get("parent") is not None and flags.get("world"):
+        if not names.find(str(flags["parent"])):
+            raise RuntimeError(f"No object matches name: {flags['parent']}")
+        raise RuntimeError(CONFLICTING)
+    members: list[Named] = []
     if not flags.get("empty"):
-        for word in strings(args):
-            members.append(names.one(word))
+        for node, path in dag_objects(names, wiring, strings(args))[0]:
+            if node._is_shape:
+                # Maya groups the transform of a shape
+                node, path = names.one(parent_path(path))
+            if (node, path) not in members:
+                members.append((node, path))
         if not members:
-            raise RuntimeError("Not enough objects or values.")
+            raise RuntimeError(NOT_ENOUGH)
+        for node, _ in members:
+            if node.parent is not None and node.parent.is_referenced:
+                raise RuntimeError("Objects with Read Only parents may not be grouped")
+        for node, path in members:
+            if node.locked:
+                raise RuntimeError(f"Node '{path}' is locked and cannot be grouped.")
     parent = None
-    if flags.get("parent") is not None and not flags.get("world"):
-        found, at = names.one(str(flags["parent"]))
-        if not found.is_transform:
-            raise NotImplementedError(f"group under {found.name}, no transform")
-        parent = at
+    if flags.get("parent") is not None:
+        parent = _group_parent(names, str(flags["parent"]), members)
     elif members and not flags.get("world"):
         parent = _shared_parent([path for _, path in members])
     if not members:
@@ -96,6 +113,22 @@ def group(
         raise
     _center_pivots(names, wiring, group_node, [node for node, _ in members])
     return group_node
+
+
+def _group_parent(names: Names, word: str, members: list[Named]) -> str:
+    """The path of the transform a group goes under."""
+    found = names.find(word.partition(".")[0]) if word else []
+    if not found:
+        raise RuntimeError(f"No object matches name: {word}")
+    if "." in word or len(found) > 1 or not found[0][0].is_transform:
+        raise RuntimeError("Transform node required for -parent flag")
+    path = found[0][1]
+    for _, inside in members:
+        if path == inside:
+            raise RuntimeError("Can't group object under itself")
+        if path.startswith(f"{inside}|"):
+            raise RuntimeError("Parent must not be a child of grouped object(s)")
+    return path
 
 
 def _center_pivots(
@@ -209,34 +242,71 @@ def display_smoothness(
     return None
 
 
-def reorder(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
+def reorder(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+) -> None:
     """Move DAG nodes among their siblings, to the `front`, the `back`, or
     by `relative` places, which go round past the ends."""
-    check_flags("reorder", flags, ("front", "back", "relative"))
-    moving = [names.one(word)[0] for word in strings(args)]
-    if not moving:
-        return
-    parent = moving[0].parent
-    if any(node.parent is not parent or not node.is_dag for node in moving):
-        raise NotImplementedError("reorder of nodes under several parents")
+    places = ("front", "back", "relative")
+    check_flags("reorder", flags, places)
+    asked = [name for name in ("front", "back") if flags.get(name)]
+    if flags.get("relative") is not None:
+        asked.append("relative")
+    if len(asked) > 1:
+        raise RuntimeError(CONFLICTING)
+    if not asked:
+        raise RuntimeError("Not enough flags for command.")
+    found, _ = dag_objects(names, wiring, strings(args))
+    if not found:
+        raise RuntimeError(NOT_ENOUGH)
+    # The nodes of each parent keep their order
+    groups: list[tuple[Node | None, list[Node]]] = []
+    for node, _ in found:
+        for parent, moving in groups:
+            if parent is node.parent:
+                if node not in moving:
+                    moving.append(node)
+                break
+        else:
+            groups.append((node.parent, [node]))
+    changes = []
+    for parent, moving in groups:
+        changes.append(_reordered(names, parent, moving, flags))
+    for parent, siblings, order in changes:
+        names.scene._order_children(parent, siblings, order)
+
+
+def _reordered(
+    names: Names, parent: Node | None, moving: list[Node], flags: dict[str, Any]
+) -> tuple[Node | None, list[Node], list[Node]]:
+    """The children of a parent, before and after `reorder`."""
     for node in moving:
         for below in names.scene._subtree(node):
             if len(below.paths) > 1:
                 # Maya lists the paths of an instanced node in the DAG's order
                 raise NotImplementedError(f"reorder of {node.name}, above an instance")
     siblings = list(parent.children) if parent is not None else _top_nodes(names)
+    if any(node.locked for node in siblings):
+        path = "" if parent is None else parent.path
+        raise RuntimeError(
+            f"Node '{path}' has locked children and cannot be reordered."
+        )
     order = [node for node in siblings if node not in moving]
     if flags.get("front"):
         order = moving + order
     elif flags.get("back"):
         order = order + moving
-    elif flags.get("relative") is not None:
-        if len(moving) != 1:
-            raise NotImplementedError("reorder relative of several nodes")
-        position = (siblings.index(moving[0]) + int(flags["relative"])) % len(siblings)
-        order.insert(position, moving[0])
     else:
-        raise NotImplementedError("reorder with no place")
+        order = list(siblings)
+        count = int(flags["relative"])
+        # Each in turn, first the one that has the least to go round
+        for node in sorted(moving, key=siblings.index, reverse=count >= 0):
+            position = (order.index(node) + count) % len(order)
+            order.remove(node)
+            order.insert(position, node)
     start = 0
     while start < len(order) and order[start] is siblings[start]:
         start += 1
@@ -250,7 +320,7 @@ def reorder(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
                 raise NotImplementedError(
                     f"reorder past {node.name}, above an instance"
                 )
-    scene._order_children(parent, siblings, order)
+    return parent, siblings, order
 
 
 def _top_nodes(names: Names) -> list[Node]:
@@ -261,15 +331,22 @@ def _top_nodes(names: Names) -> list[Node]:
     return found
 
 
-def _dag_nodes(names: Names, words: list[str]) -> list[Node]:
-    """The DAG nodes names lead to. Plugs, components and other nodes are
-    passed over."""
+def _dag_nodes(names: Names, wiring: Wiring, words: list[str]) -> list[Node]:
+    """The DAG nodes names lead to, a set standing for its members and a
+    pivot for its transform. Plugs, components and other nodes are passed
+    over."""
     found = []
     for word in words:
-        if "." in word:
+        if word.partition(".")[2] in PIVOT_NAMES:
+            found.append(names.one(word.partition(".")[0])[0])
+        elif "." in word:
             plug_owners(names, word)
         else:
-            found += [node for node, _ in names.pick(word) if node.is_dag]
+            for node, _ in names.pick(word):
+                if node.is_dag:
+                    found.append(node)
+                elif is_a(node, "objectSet"):
+                    found += [member for member, _ in dag_members(wiring, node)[0]]
     return found
 
 
@@ -282,9 +359,19 @@ def hide(
     if flags.get("allObjects"):
         nodes = _top_nodes(names)
     else:
-        nodes = _dag_nodes(names, strings(args))
+        nodes = _dag_nodes(names, wiring, strings(args))
     _show(wiring, nodes, False)
     return nodes
+
+
+def check_no_faces(
+    names: Names, wiring: Callable[[], Wiring], args: tuple[Any, ...]
+) -> None:
+    """Refuse the components of a mesh given to `hide`. Maya puts the faces
+    they are of in a set that hides them."""
+    for word in strings(without_sets(names, wiring, args)):
+        if is_component(names, word) and component_of(names, word)[0].type == "mesh":
+            raise NotImplementedError(f"hide of the components {word}")
 
 
 def show_hidden(
@@ -296,7 +383,7 @@ def show_hidden(
         nodes = [node for node in names.nodes if node.is_dag]
     else:
         nodes = []
-        for node in _dag_nodes(names, strings(args)):
+        for node in _dag_nodes(names, wiring, strings(args)):
             nodes.append(node)
             above = node.parent
             while flags.get("above") and above is not None:
@@ -332,12 +419,23 @@ def _recursed(node: Node) -> list[Node]:
 
 
 def _members(names: Names, words: list[str], recurse: bool) -> list[Node]:
+    """The nodes a layer takes for the words, with what is under them when
+    `recurse` is asked. Maya leaves out components and nodes outside the DAG."""
     found: list[Node] = []
     seen = set()
     for word in words:
+        if is_component(names, word):
+            log.warning(
+                "Only DAG nodes can be in a display layer.  Rejecting components %s",
+                word,
+            )
+            continue
         node, _ = names.one(word)
         if not node.is_dag:
-            raise NotImplementedError(f"display layer of {word}, outside the DAG")
+            log.warning(
+                "Only DAG nodes can be in a display layer.  '%s' rejected.", word
+            )
+            continue
         for member in _recursed(node) if recurse else [node]:
             if id(member) not in seen:
                 seen.add(id(member))
@@ -402,7 +500,7 @@ def create_display_layer(
     manager, layers = _layers(names)
     # The first layer goes by the type's name, the others are numbered
     name = in_namespace(names, "displayLayer")
-    if flags.get("name") or "displayLayer" in scene._names():
+    if "name" in flags or "displayLayer" in scene._names():
         name = named(names, flags, "displayLayer")
     members: list[Node] = []
     if not flags.get("empty"):
@@ -473,14 +571,18 @@ def edit_display_layer_members(
     check_flags("editDisplayLayerMembers", flags, ("noRecurse", "query", "fullNames"))
     words = strings(args)
     if not words:
-        raise RuntimeError("editDisplayLayerMembers needs a layer")
+        raise RuntimeError("Error retrieving default arguments")
     layer, _ = names.one(words[0])
-    if layer.type != "displayLayer" and flags.get("query"):
-        if is_a(layer, "objectSet"):
-            raise RuntimeError("First argument must be a display layer.")
-        raise RuntimeError(f"'{words[0]}' is not a display layer.")
     if layer.type != "displayLayer":
-        raise NotImplementedError(f"editDisplayLayerMembers of {words[0]}, no layer")
+        told = words[0]
+        if is_a(layer, "objectSet"):
+            # A set stands for its members
+            given, partly = dag_members(wiring, layer)
+            given += partly + names.picked(words[1]) if words[1:] else partly
+            if not given:
+                raise RuntimeError("First argument must be a display layer.")
+            told = names.name(*given[0])
+        raise RuntimeError(f"'{told}' is not a display layer.")
     if flags.get("query"):
         found = []
         if layer.name == "defaultLayer":
@@ -503,5 +605,19 @@ def edit_display_layer_members(
         if flags.get("fullNames"):
             return [node.path for node in found] or None
         return [node.name for node in found] or None
-    members = _members(names, words[1:], not flags.get("noRecurse"))
-    return _put(wiring, layer, members)
+    given = []
+    components = 0
+    for word in words[1:]:
+        if is_component(names, word):
+            # Counted, though no layer holds a component
+            components += 1
+            continue
+        node, _ = names.one(word)
+        if not node.is_dag and maya_year(names.scene.version) > 2022:
+            raise RuntimeError(
+                f"Only DAG objects can be in a display layer.  '{word}' ignored."
+            )
+        if node.is_dag:
+            given.append(word)
+    members = _members(names, given, not flags.get("noRecurse"))
+    return _put(wiring, layer, members) + components

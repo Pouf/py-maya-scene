@@ -74,15 +74,16 @@ def export(
                 picked.append(entry.node)
             elif not entry.component:
                 raise NotImplementedError(f"an export of {entry.node.name}{entry.rest}")
-    kind = flags.get("type")
-    if not kind:
-        raise RuntimeError("Invalid file type specified: ")
-    if kind not in _KINDS:
-        raise NotImplementedError(f"an export to {kind}")
+    kind = str(flags.get("type") or "")
     target = Path(os.path.abspath(os.path.expandvars(path)))
+    taken = target.exists() and not flags.get("force")
+    if not kind and not taken:
+        raise RuntimeError("Invalid file type specified: ")
+    if kind and kind not in _KINDS:
+        raise NotImplementedError(f"an export to {kind}")
     if not target.parent.is_dir():
         raise RuntimeError(f'Could not save file "{path}".')
-    if target.exists() and not flags.get("force"):
+    if taken:
         raise RuntimeError(f"File exists. Use -f to overwrite. : {path}")
     copy = _copy(files, picked, bool(flags.get("preserveReferences")), left, alone)
     origin = files.scene.path

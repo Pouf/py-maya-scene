@@ -22,7 +22,6 @@ from .curves import (
 from .flags import check_flags, strings
 from .key_edits import (
     _keys_only,
-    _named,
     _new_curve,
 )
 from .keys import _CODES, _FIXED, _INFINITY_CODES, Keys, _insert
@@ -73,14 +72,12 @@ def select_key(
     """Select keys, or `addTo`, `toggle` or `remove` them. Returns how many
     curves had some of the keys picked, or lost what was selected."""
     handled = ("addTo", "toggle", "remove", "replace", "clear", "keyframe")
-    check_flags("selectKey", flags, (*handled, "time", "float", "index", "attribute"))
+    places = ("time", "float", "index", "attribute", "shape")
+    check_flags("selectKey", flags, (*handled, *places))
     before = len(selected.curves())
     if flags.get("clear"):
-        if not before:
-            _named(args)
         selected.clear()
         return before
-    _named(args)
     picked = []
     for curve in curves_named(wiring, args, flags):
         places = _picked(curve, flags)
@@ -220,7 +217,6 @@ def copy_key(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Co
     )
     if flags.get("hierarchy") not in (None, "none"):
         raise NotImplementedError(f"copyKey -hierarchy {flags['hierarchy']}")
-    _named(args)
     if flags.get("option") not in (None, "keys", "curve"):
         raise RuntimeError("Not a recognized option")
     if _keys_only("copyKey", flags):
@@ -258,7 +254,6 @@ def paste_key(
             "connect",
         ),
     )
-    _named(args)
     targets = _targets(names, strings(args), flags)
     option = flags.get("option") or "insert"
     if option not in _PASTE_OPTIONS:
@@ -351,6 +346,8 @@ def _targets(names: Names, words: list[str], flags: dict[str, Any]) -> list[_Tar
             found.append(_Target(node, plugs))
     if len(set(bare.values())) > 1:
         raise NotImplementedError("pasteKey on nodes and plugs at once")
+    if flags.get("attribute") is not None and not any(one.plugs for one in found):
+        raise RuntimeError("Nothing to paste to")
     return found
 
 

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from bisect import insort
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
-from ..attribute_paths import leaf_name
+from ..attribute_paths import leaf_name, path_name
 from ..dag_paths import parent_path
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.type_details import attribute_details
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
     from ..models.node import Node
     from ..storage.base import ConnectionRecord, RelationshipRecord
     from .names import Named, Names
+
+
+log = logging.getLogger(__name__)
 
 
 class Plug(NamedTuple):
@@ -407,17 +411,26 @@ class Wiring:
         short = node._short_name(attribute)
         return plug_at(node, path, short)
 
-    def name(self, plug: Plug, indexed: bool = False) -> str:
-        """The name Maya gives a plug, the node then long attribute names."""
+    def name(self, plug: Plug, indexed: bool = False, full: bool = False) -> str:
+        """The name Maya gives a plug, the node then long attribute names.
+        With `full` a DAG node goes by its path."""
         node = plug.node
         attribute = plug_key(plug) if indexed else plug.attribute
         attribute = long_name(node, attribute)
         # With the instance in the index, the node goes by its first path
         path = None if indexed else plug.path
-        return f"{self.names.name(node, path)}.{attribute}"
+        name = _node_name(self.names, node, path, full)
+        return f"{name}.{attribute}"
 
     def same(self, plug: Plug, other: Plug) -> bool:
         return plug.node is other.node and plug_key(plug) == plug_key(other)
+
+
+def _node_name(names: Names, node: Node, path: str | None, full: bool) -> str:
+    """The shortest unique name of a node, or with `full` its path."""
+    if full and node.is_dag:
+        return path or node.path
+    return names.name(node, path)
 
 
 def _within(plug: Plug, asked: Plug) -> bool:
@@ -490,6 +503,7 @@ _CONNECTIONS_FLAGS = (
     "type",
     "exactType",
     "skipConversionNodes",
+    "fullNodeName",
 )
 
 
@@ -524,33 +538,34 @@ def list_connections(
                     by_plug.setdefault(plug_key(destination), []).append(pair)
         for key in connected_plugs(wiring, asked.node):
             pairs += sorted(by_plug.get(key, []), key=lambda pair: pair[2])
-    types = []
-    for flag in ("type", "exactType"):
-        if flag in flags:
-            types += strings((flags[flag],))
+    if not asked_plugs:
+        log.warning("No objects specified that can have connections.")
+    types = strings((flags["type"],)) if "type" in flags else []
     if flags.get("skipConversionNodes"):
         skipped = []
         for plug, other, is_source in pairs:
             for beyond in _beyond(wiring, other, is_source):
                 skipped.append((plug, beyond, is_source))
         pairs = skipped
+    full = bool(flags.get("fullNodeName"))
     listed = []
     for plug, other, _ in pairs:
         node = other.node
-        if "exactType" in flags and node.type not in types:
+        if types and flags.get("exactType") and node.type not in types:
             continue
-        if "type" in flags and not any(is_a(node, node_type) for node_type in types):
+        if types and not any(is_a(node, node_type) for node_type in types):
             continue
         if flags.get("connections"):
-            listed.append(_listed(wiring, plug))
+            listed.append(_listed(wiring, plug, full))
         if flags.get("plugs"):
-            listed.append(_listed(wiring, other))
+            listed.append(_listed(wiring, other, full))
         elif node._is_shape and not flags.get("shapes"):
             # A shape goes by its transform, unless `shapes` asks for it
             parents = names.find(parent_path(other.path))
-            listed.append(names.name(*parents[0]) if parents else names.name(node))
+            holder, path = parents[0] if parents else (node, None)
+            listed.append(_node_name(names, holder, path, full))
         else:
-            listed.append(names.name(node, other.path))
+            listed.append(_node_name(names, node, other.path, full))
     return listed or None
 
 
@@ -564,10 +579,10 @@ def _by_alias(node: Node, name: str) -> str:
     return name
 
 
-def _listed(wiring: Wiring, plug: Plug) -> str:
+def _listed(wiring: Wiring, plug: Plug, full: bool = False) -> str:
     """The name `listConnections` gives a plug, by its alias on a node that
     is not in the DAG."""
-    name = wiring.name(plug)
+    name = wiring.name(plug, full=full)
     return name if plug.node.is_dag else _by_alias(plug.node, name)
 
 
@@ -598,59 +613,98 @@ def _beyond(wiring: Wiring, plug: Plug, is_source: bool) -> list[Plug]:
 _INFO_FLAGS = (
     "isSource",
     "isDestination",
+    "isExactSource",
+    "isExactDestination",
+    "getExactSource",
+    "getExactDestination",
     "sourceFromDestination",
     "destinationFromSource",
+    "isLocked",
+    "getLockedAncestor",
 )
+
+
+def _connected_above(
+    wiring: Wiring, asked: Plug
+) -> tuple[list[Plug], list[Plug], Plug | None, Plug | None]:
+    """The plugs that drive the plug or the nearest compound it is in that
+    is driven, those driven the same way, and the plug at this end of
+    each."""
+    sources: list[Plug] = []
+    destinations: list[Plug] = []
+    driven = source_end = None
+    into: dict[str, list[Plug]] = {}
+    out: dict[str, list[Plug]] = {}
+    for _, source, destination in wiring.entries(asked.node):
+        if destination.node is asked.node:
+            into.setdefault(plug_key(destination), []).append(source)
+        if source.node is asked.node:
+            out.setdefault(plug_key(source), []).append(destination)
+    path = asked.node.attr(instanced(asked))._path
+    for size in range(len(path), 0, -1):
+        level = asked.node.attr(path_name(path[:size]))
+        plug = Plug(asked.node, asked.instance, level.name)
+        key = plug_key(plug)
+        if key in into and driven is None:
+            sources, driven = into[key], plug
+        if key in out and source_end is None:
+            destinations, source_end = out[key], plug
+    return sources, destinations, driven, source_end
 
 
 def connection_info(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
     check_flags("connectionInfo", flags, _INFO_FLAGS)
-    asked = wiring.plug(one_string(spread(wiring.names, args)))
-    sources = []
-    destinations = []
-    for _, source, destination in wiring.entries(asked.node):
-        if wiring.same(destination, asked):
-            sources.append(source)
-        if wiring.same(source, asked):
-            destinations.append(destination)
-    if flags.get("isSource"):
-        return bool(destinations)
-    if flags.get("isDestination"):
-        return bool(sources)
-    if flags.get("sourceFromDestination"):
-        if sources:
-            name = wiring.name(sources[0], indexed=True)
-            spec = (
-                sources[0].node._specs().get(instanced(sources[0]).rpartition(".")[2])
-            )
-            if spec is not None and spec.multi and not name.endswith("]"):
-                # Maya names the element a multi connected whole gives
-                name += "[0]"
-            return _by_alias(sources[0].node, name)
-        # A child of a connected compound answers with the source of its parent
-        path = asked.node.attr(instanced(asked))._path
-        nearest: tuple[int, Plug] | None = None
-        for _, source, destination in wiring.entries(asked.node):
-            if destination.node is not asked.node:
-                continue
-            try:
-                driven = asked.node.attr(instanced(destination))._path
-            except ValueError:  # a name no attribute can have
-                continue
-            if len(driven) < len(path) and path[: len(driven)] == driven:
-                if nearest is None or len(driven) > nearest[0]:
-                    nearest = (len(driven), source)
-        if nearest is None:
+    word = one_string(spread(wiring.names, args))
+    if "." not in word:
+        wiring.names.one(word)
+        raise RuntimeError("The specified plug could not be found.")
+    if len(flags) > 1:
+        raise RuntimeError("You cannot specify more than one flag.")
+    if not flags:
+        raise RuntimeError("You must specify exactly one flag.")
+    (flag,) = flags
+    asked = wiring.plug(word)
+    if flag in ("isLocked", "getLockedAncestor"):
+        attribute = asked.node.attr(instanced(asked))
+        level = attribute._lock_level()
+        if flag == "isLocked":
+            return level > 0
+        if not level:
             return ""
-        return _by_alias(nearest[1].node, wiring.name(nearest[1], indexed=True))
-    if flags.get("destinationFromSource"):
-        found = []
-        for plug in destinations:
-            found.append(_by_alias(plug.node, wiring.name(plug, indexed=True)))
-        return found
-    raise NotImplementedError("connectionInfo with none of its query flags")
+        holder = path_name(attribute._path[:level])
+        return _shown(wiring, Plug(asked.node, asked.instance, holder))
+    sources, destinations, driven, source_end = _connected_above(wiring, asked)
+    if flag == "isSource":
+        return source_end is not None
+    if flag == "isDestination":
+        return driven is not None
+    if flag == "isExactSource":
+        return source_end is not None and wiring.same(source_end, asked)
+    if flag == "isExactDestination":
+        return driven is not None and wiring.same(driven, asked)
+    if flag == "getExactSource":
+        return "" if source_end is None else _shown(wiring, source_end)
+    if flag == "getExactDestination":
+        return "" if driven is None else _shown(wiring, driven)
+    if flag == "sourceFromDestination":
+        if driven is None:
+            return ""
+        source = sources[0]
+        name = wiring.name(source, indexed=True)
+        spec = source.node._specs().get(instanced(source).rpartition(".")[2])
+        if spec is not None and spec.multi and not name.endswith("]"):
+            # Maya names the element a multi connected whole gives
+            name += "[0]"
+        return _by_alias(source.node, name)
+    if source_end is None or not wiring.same(source_end, asked):
+        return []
+    return [_shown(wiring, plug) for plug in destinations]
+
+
+def _shown(wiring: Wiring, plug: Plug) -> str:
+    return _by_alias(plug.node, wiring.name(plug, indexed=True))
 
 
 def is_connected(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> bool:
@@ -658,6 +712,8 @@ def is_connected(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     words = strings(spread(wiring.names, args))
     if len(words) > 2:
         raise TypeError("Too many objects or values.")
+    if len(words) < 2:
+        raise TypeError("Not enough objects for this command (expected at least 2).")
     source_name, destination_name = words
     asked_source = wiring.plug(source_name)
     asked_destination = wiring.plug(destination_name)

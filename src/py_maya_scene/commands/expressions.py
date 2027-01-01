@@ -17,11 +17,13 @@ from .expression_language import (
     Token,
     check_syntax,
     outputs,
+    place_in,
     tokens,
 )
 from .flags import check_flags, strings
 from .names import in_namespace
 from .node_edits import _free_name
+from .nodes import long_name
 
 if TYPE_CHECKING:
     from ..models.attribute import Attribute
@@ -99,12 +101,14 @@ def _parse(wiring: Wiring, text: str, holder: Node | None) -> _Parsed:
             word = token.text
             if word == "return":
                 raise RuntimeError(
-                    'Use of "return" statement is only valid within a procedure '
-                    "definition."
+                    f'{place_in(text, index)}: Use of "return" statement is only '
+                    "valid within a procedure definition."
                 )
             if word in _KEYWORDS:
                 continue
             if word in ("time", "frame"):
+                if after in ASSIGNMENTS or after in STEPS:
+                    raise RuntimeError("Cannot set 'time' or 'frame'.")
                 if timed is None:
                     timed = key
                 continue
@@ -196,8 +200,10 @@ def expression(
     written = {wiring.name(plug, True) for use, plug, _ in parsed.uses if use.written}
     wrong = []
     for use, _, attribute in parsed.uses:
+        if attribute.spec is not None and attribute.spec.kind == "message":
+            continue
         if not _number(attribute):
-            named = use.token.text.rpartition(".")[2]
+            named = long_name(attribute.node, attribute._path[-1][0])
             wrong.append(
                 f"Attributes must be of float, integer, or boolean types:  {named}"
             )
@@ -219,6 +225,8 @@ def expression(
             )
             if use.twice:
                 controlled.append(controlled[-1])
+    stored = _internal(text, parsed, inputs, outputs, wiring)
+    check_syntax(stored, text)
     if controlled:
         raise RuntimeError("\n".join(controlled))
     given = str(flags.get("name") or "")
@@ -228,14 +236,16 @@ def expression(
         node_name = next_name(scene, in_namespace(names, "expression"))
     for name, index in outputs.items():
         plug, attribute = ends[name]
+        if attribute.spec is not None and attribute.spec.kind == "message":
+            raise RuntimeError(
+                f"Connection failed from {node_name}.output[{index}] to {name}"
+            )
         if attribute.locked:
             raise RuntimeError(
                 f"Connection not made: '{node_name}.output[{index}]' -> '{name}'.  "
                 f"Destination is locked.\nConnection failed from "
                 f"{node_name}.output[{index}] to {name}"
             )
-    stored = _internal(text, parsed, inputs, outputs, wiring)
-    check_syntax(stored)
     node = scene._create_node("expression", node_name, None)
     node.attr("ixp").value = stored
     if option:

@@ -136,7 +136,8 @@ def _infinity(
     first, last = keys[0], keys[-1]
     length = last.time - first.time
     if length == 0:
-        return 0.0
+        # Maya gives the value of a single key at any time
+        return first.value
     if time > last.time:
         ratio = (time - last.time) / length
     else:

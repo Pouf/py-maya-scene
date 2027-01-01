@@ -9,7 +9,7 @@ from . import geometry_edits, transforms
 from .boxes import centered_pivots, transform_box
 from .component_sets import members_for
 from .components import is_component, positions
-from .flags import numbers_and_names, strings
+from .flags import strings
 
 if TYPE_CHECKING:
     from .connections import Wiring
@@ -27,6 +27,7 @@ def xform(
     wiring: Wiring, selection: Selection, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
     names = wiring.names
+    flags = _spaces(flags)
     words = _named(wiring, selection, strings(args))
     world = bool(flags.get("worldSpace"))
     pivots = [transforms.pivot_named(names, word) for word in words]
@@ -76,6 +77,23 @@ def xform(
     return None
 
 
+def _spaces(flags: dict[str, Any]) -> dict[str, Any]:
+    """The flags with no `relative` when `absolute` is asked too."""
+    if not flags.get("absolute") or flags.get("query"):
+        return flags
+    return {flag: value for flag, value in flags.items() if flag != "relative"}
+
+
+def _filled(command: str, numbers: list[float], flags: dict[str, Any]) -> list[float]:
+    """The three numbers, the first ones given at the axes asked in order.
+    The others get the number that changes nothing in a relative edit."""
+    axes = [axis for axis, letter in enumerate("XYZ") if flags.get(command + letter)]
+    found = [1.0 if command == "scale" else 0.0] * 3
+    for axis, number in zip(axes or range(3), numbers):
+        found[axis] = number
+    return found
+
+
 def _points_last(command: str, words: list[str], points: list[str]) -> bool:
     """Whether a command changes points once the nodes are changed. `move`
     takes the points from where the nodes have put them, `rotate` goes by
@@ -99,8 +117,10 @@ def change(
 ) -> None:
     """Move, turn or scale transforms and the points named as components."""
     names = wiring.names
-    numbers, given = numbers_and_names(args)
-    words = _named(wiring, selection, given)
+    flags = _spaces(flags)
+    numbers = [arg for arg in args if isinstance(arg, float)]
+    words = _named(wiring, selection, strings(args[len(numbers) :]))
+    numbers = _filled(command, numbers, flags)
     points, others, pivots = [], [], []
     for word in words:
         pivot = transforms.pivot_named(names, word)

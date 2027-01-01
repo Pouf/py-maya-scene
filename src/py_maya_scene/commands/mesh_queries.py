@@ -22,11 +22,13 @@ from .geometry import (
     _shape_named,
     _uv_set,
     points,
+    points_of,
     topology,
 )
 from .nodes import _intermediate, plug_owners
 from .transforms import (
     Point,
+    face_vector,
     parent_matrix,
 )
 
@@ -124,6 +126,19 @@ def _meshes(names: Names, selected: list[str]) -> list[str]:
     return found
 
 
+def _of_meshes(names: Names, words: list[str]) -> list[str]:
+    """Those of the words given that are a mesh, hold one or are a part of
+    one."""
+    found = []
+    for word in words:
+        node, _ = names.one(word.partition(".")[0])
+        if "." in word and not is_component(names, word):
+            continue
+        if node.type == "mesh" or any(_shown_mesh(c) for c in node.children):
+            found.append(word)
+    return found
+
+
 def _shown_mesh(node: Node) -> bool:
     return node.type == "mesh" and not _intermediate(node)
 
@@ -174,13 +189,13 @@ def poly_info(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[str] | None:
     """The vertices of each face or edge of a mesh as `polyInfo` tells them,
-    None for components of another kind."""
-    check_flags("polyInfo", flags, ("faceToVertex", "edgeToVertex"))
+    or the normals of its faces, None for components of another kind."""
+    check_flags("polyInfo", flags, ("faceToVertex", "edgeToVertex", "faceNormals"))
     asked = [flag for flag in flags if flags[flag]]
     words = strings(args)
     if len(asked) != 1 or len(words) != 1:
         raise NotImplementedError(f"polyInfo of {words} with {sorted(flags)}")
-    kind = "f" if asked == ["faceToVertex"] else "e"
+    kind = "e" if asked == ["edgeToVertex"] else "f"
     if "." in words[0]:
         ((node, _, named, _, picked),) = components(wiring, words)
         if named != kind:
@@ -200,6 +215,15 @@ def poly_info(
         return told
     faces = wiring.once(node, "faces", lambda: geo.faces_of(mesh))
     told = []
+    if asked == ["faceNormals"]:
+        places = points_of(node, mesh, True)
+        for number in numbers or range(len(faces)):
+            if len(faces[number]) != 1:
+                raise NotImplementedError("polyInfo faceNormals of a face with holes")
+            loop = [places[vertex] for vertex in faces[number][0]]
+            normal = " ".join(f"{value:.6f}" for value in face_vector(loop))
+            told.append(f"FACE_NORMAL{number:7}: {normal}\n")
+        return told
     for number in numbers or range(len(faces)):
         text = "".join(f"{vertex:7}" for vertex in chain(*faces[number]))
         told.append(f"FACE{number:7}:{text} \n")
@@ -231,6 +255,10 @@ def poly_evaluate(
         "accurateEvaluation",
     )
     check_flags("polyEvaluate", flags, handled)
+    if args:
+        args = tuple(_of_meshes(wiring.names, strings(args)))
+        if not args:
+            return _NOTHING
     if not flags:
         words = strings(args) or _meshes(wiring.names, selected)
         if not words:
@@ -267,7 +295,7 @@ def poly_evaluate(
             words = selected
     if flag in _COUNTED:
         return _count_selected(wiring, _COUNTED[flag], selected, strings(args))
-    if not args and len(words) > 1 and flag in _COUNTS:
+    if len(words) > 1 and flag in (*_COUNTS, "uvShell"):
         return sum(poly_evaluate(wiring, [], (word,), flags) for word in words)
     names = wiring.names
     if exact and flag == "boundingBox":

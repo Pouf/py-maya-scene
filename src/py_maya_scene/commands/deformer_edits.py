@@ -4,6 +4,7 @@ makes. Measured in Maya 2022 and 2025 on `rig` and `points`."""
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from typing import TYPE_CHECKING, Any, Callable
@@ -11,8 +12,9 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..binary import geometry as geo
 from ..binary.scene_chunks import float32
 from ..dag_paths import parent_path
-from ..resolvers.file_attributes import maya_year
+from ..resolvers.file_attributes import maya_year, type_chain
 from ..units import round_half_away
+from .attributes import settable
 from .boxes import named_corners, shape_corners
 from .component_names import component_texts
 from .components import (
@@ -24,8 +26,17 @@ from .components import (
 )
 from .connections import in_component_sets, instanced
 from .constraint_edits import _leaf
-from .edits import ALIAS_FLAGS, add_attr, connect_attr, named, rename, set_attr
-from .flags import check_flags, pairs, single, strings
+from .edits import (
+    ALIAS_FLAGS,
+    add_attr,
+    connect_attr,
+    drop_alias,
+    named,
+    rename,
+    set_attr,
+    set_free,
+)
+from .flags import COMMAND_ERROR, check_flags, several, strings
 from .geometry import (
     DEFORMERS,
     POINTS,
@@ -43,9 +54,11 @@ from .geometry import (
 )
 from .names import in_namespace
 from .node_edits import create_named
-from .nodes import _intermediate, is_a
+from .nodes import _intermediate, check_there, first_shape, is_a
+from .rig import _value, deformer_named, matched
 from .transforms import (
     IDENTITY,
+    Placement,
     product,
     rotation,
     scaling,
@@ -61,13 +74,40 @@ if TYPE_CHECKING:
     from .names import Names
     from .transforms import Matrix
 
+log = logging.getLogger(__name__)
+
+NOTHING = "No deformable objects selected."
+
+# Where a new deformer goes, one of them at most
+_ORDERS = ("after", "frontOfChain", "before", "parallel", "afterReference", "split")
+
+
+def _check_made(flags: dict[str, Any]) -> None:
+    """Refuse the flags that make no sense for a new deformer."""
+    if flags.get("remove"):
+        raise RuntimeError("Remove flag not allowed in creation mode.")
+    if flags.get("geometryIndices"):
+        raise RuntimeError("GeometryIndices flag not allowed in creation mode.")
+    if len([flag for flag in _ORDERS if flags.get(flag)]) > 1:
+        raise RuntimeError(
+            "The after, frontOfChain, before, parallel, afterReference and split "
+            "flags are mutually exclusive."
+        )
+
+
 _HANDLED = (
     "name",
     "origin",
     "topologyCheck",
     "frontOfChain",
+    "after",
+    "parallel",
     "automatic",
     "edit",
+    "envelope",
+    "geometry",
+    "remove",
+    "resetTargetDelta",
     "weight",
     "target",
     "inBetween",
@@ -83,25 +123,46 @@ def blend_shape(
 ) -> list[str] | None:
     """Make a blend shape of the last shape to the others, or with `edit`
     set weights and add targets."""
-    check_flags("blendShape", flags, _HANDLED)
-    words = strings(args)
+    direction = flags.get("mirrorDirection")
+    if direction is not None and not 0 <= int(direction) <= 3:
+        raise RuntimeError("Invalid parameters for -md/-mirrorDirection flag.")
     if flags.get("edit"):
-        (word,) = words
-        node, _ = names.one(word)
-        if node.type != "blendShape":
-            raise NotImplementedError(f"blendShape edit of {word}")
-        _edit(wiring(), node, flags)
+        node = deformer_named(wiring(), args, "blendShape")
+        check_flags("blendShape", flags, _HANDLED)
+        if flags.get("geometry"):
+            _edit_shapes(names, wiring, node, "blendShape", flags)
+        else:
+            _edit(wiring(), node, flags)
         return None
-    if len(words) < 2:
-        raise NotImplementedError("blendShape of the selection")
-    base = _deformable(wiring(), words[-1])
-    targets = [_deformable(wiring(), word) for word in words[:-1]]
+    if "target" in flags:
+        raise RuntimeError("-t/-target flag can only be used in edit mode.")
+    if str(flags.get("origin", "local")) not in ("local", "world"):
+        raise RuntimeError("Invalid parameter for -o/-origin flag.")
+    _check_made(flags)
+    check_flags("blendShape", flags, _HANDLED)
+    shapes = []
+    for word in strings(args):
+        if not first_shape(names.one(word.partition(".")[0])[0])._is_shape:
+            _check_name(flags)
+            if _members(wiring(), [word]):
+                raise NotImplementedError(f"blendShape of what is under {word}")
+            raise RuntimeError(NOTHING)
+        shapes.append(_deformable(wiring(), word))
+    if not shapes:
+        raise RuntimeError(NOTHING)
+    base, targets = shapes[-1], shapes[:-1]
     if flags.get("topologyCheck", True):
         for target in targets:
             if not _match(wiring(), target, base):
-                raise NotImplementedError(
-                    f"blendShape of {target.name}, another topology"
+                raise RuntimeError(
+                    f"Target {names.name(target)} does not match with base "
+                    f"{names.name(base)}.\n{NOTHING}"
                 )
+    if flags.get("after"):
+        # Maya gives the points to a new shape
+        raise NotImplementedError("blendShape flag after")
+    if flags.get("parallel") and _chain(wiring(), base) is not None:
+        raise NotImplementedError("blendShape flag parallel on a deformed shape")
     return [_make(names, wiring, base, targets, flags)]
 
 
@@ -127,7 +188,7 @@ def _match(wiring: Wiring, target: Node, base: Node) -> bool:
     """Whether a target has as many points as the shape it goes on."""
     if target.type != base.type:
         raise RuntimeError(
-            f"Target {target.name} does not match with base {base.name}."
+            f"Target {target.name} does not match with base {base.name}.\n{NOTHING}"
         )
     counts = [counts_of(wiring, node, POINTS[node.type]) for node in (target, base)]
     return counts[0] == counts[1]
@@ -149,29 +210,31 @@ def _make(
     scene = names.scene
     name = _deformer_name(names, flags, "blendShape")
     front = bool(flags.get("frontOfChain"))
-    origin = str(flags.get("origin", "local"))
-    if origin not in ("local", "world"):
-        raise NotImplementedError(f"blendShape with origin {origin}")
     node, _ = deformed(names, wiring, "blendShape", name, base, front=front)
     name = names.name(node)
-    add_attr(scene, names, {}, (name,), ALIAS_FLAGS)
+    if targets:
+        add_attr(scene, names, {}, (name,), ALIAS_FLAGS)
     if flags.get("topologyCheck") is False:
         set_attr(wiring(), (f"{name}.topologyCheck", False), {})
-    if origin == "world":
+    if flags.get("origin") == "world":
         set_attr(wiring(), (f"{name}.origin", 0), {})
     feeding = wiring().into(node.attr("ip[0].ig"))
     if feeding is not None and feeding[1].node.type in DEFORMERS:
         set_attr(wiring(), (f"{name}.deformationOrder", 1), {})
-    if not flags.get("inBetween"):
+    if flags.get("envelope") is not None:
+        set_attr(wiring(), (f"{name}.envelope", float(flags["envelope"])), {})
+    relative = _relative(flags)
+    if flags.get("inBetween") and targets:
+        # One weight goes through the targets, the last one at 1
+        _add_target(wiring(), node, targets[-1], 0)
+        for index, target in enumerate(targets[:-1]):
+            item = _item((index + 1) / len(targets))
+            _add_between(wiring(), node, target, (0, item), relative)
+    else:
         for index, target in enumerate(targets):
             _add_target(wiring(), node, target, index)
-        return name
-    # One weight goes through the targets, the last one at 1
-    relative = _relative(flags)
-    _add_target(wiring(), node, targets[-1], 0)
-    for index, target in enumerate(targets[:-1]):
-        item = _item((index + 1) / len(targets))
-        _add_between(wiring(), node, target, (0, item), relative)
+    for index, value in several(flags.get("weight")):
+        set_attr(wiring(), (f"{name}.weight[{int(index)}]", float(value)), {})
     return name
 
 
@@ -207,7 +270,7 @@ def _add_target(wiring: Wiring, node: Node, target: Node, index: int) -> None:
     plug = f"{name}.inputTarget[0].inputTargetGroup[{index}].inputTargetItem[6000]"
     source = f"{names.name(target)}.{_GIVES[target.type][0]}"
     connect_attr(names.scene, wiring, (source, f"{plug}.inputGeomTarget"), {})
-    set_attr(wiring, (f"{name}.weight[{index}]", 0.0), {})
+    set_free(wiring, node, f"weight[{index}]", 0.0)
     set_attr(wiring, (f"{name}.parentDirectory[{index}]", 0), {})
     # A target whose mesh is gone keeps its place
     listed = list(node.attr("tgdt[0].cid").value or [])
@@ -278,29 +341,82 @@ def _edit(wiring: Wiring, node: Node, flags: dict[str, Any]) -> None:
     if given is not None:
         # A target is checked before a weight is set
         base, index, target, weight = given
+        for word in (base, target):
+            matched(names, str(word))
         shape = _deformable(wiring, str(target))
         place = int(index)
+        output = _deformable(wiring, str(base))
+        if flags.get("remove"):
+            _remove_target(wiring, node, shape)
+            return
+        if not _match(wiring, shape, output):
+            # Maya leaves the blend shape as it is and says nothing
+            return
         if flags.get("inBetween") or float(weight) != 1.0:
             between = _between_place(wiring, node, place, float(weight))
+        elif _targets(wiring, node).get(place) is shape:
+            # Maya leaves a target given again as it is
+            shape = None
         elif place in _targets(wiring, node):
             raise NotImplementedError("blendShape target over a target")
-        output = _deformable(wiring, str(base))
-        if not _match(wiring, shape, output):
-            raise NotImplementedError(f"blendShape of {target}, another topology")
-    for index, value in pairs(flags.get("weight")):
-        set_attr(wiring, (f"{name}.weight[{int(index)}]", float(value)), {})
+    if "resetTargetDelta" in flags:
+        for _, index in several(flags["resetTargetDelta"]):
+            # Nothing is stored for a target a shape gives
+            if int(index) not in _targets(wiring, node):
+                raise NotImplementedError("blendShape resetting stored deltas")
+    values = {}
+    if flags.get("envelope") is not None:
+        values["envelope"] = float32(float(flags["envelope"]))
+    for index, value in several(flags.get("weight")):
+        values[f"weight[{int(index)}]"] = float(value)
+    if all(settable(wiring, node.attr(plug)) for plug in values):
+        # Maya sets none of them when one is locked or connected
+        for plug, value in values.items():
+            set_attr(wiring, (f"{name}.{plug}", value), {})
     if shape is not None and between is not None:
         _add_between(wiring, node, shape, between, relative)
     elif shape is not None:
         _add_target(wiring, node, shape, place)
+    if flags.get("name"):
+        rename(names.scene, names, (name, str(flags["name"])), {}, ())
 
 
-def _deformer_name(names: Names, flags: dict[str, Any], default: str) -> str:
-    """The name of a deformer, which Maya refuses when it starts with a
-    digit or holds a character it would not turn into `_`."""
+def _remove_target(wiring: Wiring, node: Node, shape: Node) -> None:
+    """Take a target from a blend shape with its weight and its alias."""
+    taken = [i for i, held in _targets(wiring, node).items() if held is shape]
+    if not taken:
+        return
+    index = taken[0]
+    group = f"it[0].itg[{index}]"
+    if len(node.attr(f"{group}.iti")._element_indices()) > 1:
+        raise NotImplementedError(f"blendShape removing in-betweens of {node.name}")
+    weight = node.attr(f"w[{index}]")
+    if wiring.into(weight) is not None:
+        raise NotImplementedError(f"blendShape removing a driven weight of {node.name}")
+    cut = []
+    for position, _, destination in wiring.entries(node):
+        if destination.node is node and destination.attribute.startswith(f"{group}."):
+            cut.append(position)
+    wiring.cut(cut)
+    for attribute in (node.attr(group), weight, node.attr(f"pndr[{index}]")):
+        if attribute._exact_records():
+            node.scene._remove_records(node, attribute._exact_records())
+    listed = [i for i in node.attr("tgdt[0].cid").value or [] if i != index]
+    node.attr("tgdt[0].cid")._store_data(listed, "Int32Array")
+    if f"weight[{index}]" in node.aliases().values():
+        drop_alias(wiring, node, f"weight[{index}]")
+
+
+def _check_name(flags: dict[str, Any]) -> None:
+    """Refuse the name of a deformer that starts with a digit or holds a
+    character Maya would not turn into `_`."""
     given = str(flags.get("name") or "")
     if re.search(r"[^A-Za-z0-9_: -]", given) or given[:1].isdigit():
         raise RuntimeError("Invalid deformer name was specified.")
+
+
+def _deformer_name(names: Names, flags: dict[str, Any], default: str) -> str:
+    _check_name(flags)
     return named(names, flags, default)
 
 
@@ -309,7 +425,7 @@ def _check_deformed(
 ) -> tuple[Node, list[Plug]] | None:
     """What `_chain` tells of a shape, refused for one no deformer goes on."""
     if _intermediate(shape):
-        raise RuntimeError("No deformable objects selected.")
+        raise RuntimeError(NOTHING)
     chain = _chain(wiring, shape)
     if chain is not None:
         if shape.type != "mesh" and tweaks(shape):
@@ -444,6 +560,9 @@ def _members(wiring: Wiring, words: list[str]) -> list[tuple[Node, list[str]]]:
     members: dict[int, tuple[Node, list[str]]] = {}
     for word in words:
         owner, _ = names.one(word.partition(".")[0])
+        if not owner.is_dag:
+            log.warning(f"Skipped {names.name(owner)} since it was not deformable.")
+            continue
         for shape in names.scene._subtree(owner):
             if shape is not owner and shape.children and not shown(wiring, shape):
                 if any(child.is_transform for child in shape.children):
@@ -490,7 +609,7 @@ def _deform(
     kind: str,
     name: str,
     members: list[tuple[Node, list[str]]],
-    between: Callable[[Node], None],
+    between: Callable[[Node], None] | None = None,
 ) -> Node:
     """A deformer of shapes, or of nothing, `between` as for `deformed`. The
     points it takes of a shape go in a component tag of its name."""
@@ -503,12 +622,11 @@ def _deform(
         texts.append(_part_texts(wiring(), given) if parts else [])
     node = None
     for number, (shape, _) in enumerate(members):
-        if node is None:
-            node, orig = deformed(names, wiring, kind, name, shape, between)
-            name = names.name(node)
-        else:
-            into = (node, number)
-            _, orig = deformed(names, wiring, kind, name, shape, into=into)
+        # Maya makes a handle after every original shape
+        after = between if number == len(members) - 1 else None
+        into = None if node is None else (node, number)
+        node, orig = deformed(names, wiring, kind, name, shape, after, into=into)
+        name = names.name(node)
         if texts[number]:
             expression = f"{name}.input[{number}].componentTagExpression"
             set_attr(wiring(), (expression, name), {"type": "string"})
@@ -518,7 +636,8 @@ def _deform(
             add_tag(orig, index, texts[number], name)
     if node is None:
         node = create_named(names, wiring, kind, name)
-        between(node)
+        if between is not None:
+            between(node)
     return node
 
 
@@ -569,13 +688,19 @@ def cluster(
     middle of their box, and the node it selects. With no `args`, or with
     `ignoreSelected`, it takes no shape and its handle goes to the middle of
     what is selected."""
-    check_flags("cluster", flags, ("name", "relative", "envelope", "ignoreSelected"))
+    if flags.get("resetGeometry"):
+        raise RuntimeError("The -resetGeometry flag is only valid in edit mode.")
+    _check_made(flags)
+    handled = ("name", "relative", "envelope", "ignoreSelected", "weightedNode")
+    check_flags("cluster", flags, handled)
+    holder = _weighted_node(wiring(), flags)
     words = strings(args or selected)
     _check_tag(names, flags, words)
     free = bool(flags.get("ignoreSelected"))
     members = _members(wiring(), words)
+    _check_name(flags)
     if words and not members and not free:
-        raise RuntimeError("No deformable objects selected.")
+        raise RuntimeError(NOTHING)
     middle, _ = _span(named_corners(wiring(), words))
     places = [_place(wiring(), shape) for shape, _ in members]
     scene = names.scene
@@ -588,17 +713,19 @@ def cluster(
         above = names.name(node)
         if names.namespace:
             above = in_namespace(names, above.rpartition(":")[2])
-        transform = create_named(names, wiring, "transform", f"{above}Handle")
+        if holder is None:
+            transform = create_named(names, wiring, "transform", f"{above}Handle")
+            transform_name = names.name(transform)
+            set_attr(wiring(), (f"{transform_name}.rotatePivot", *shown), {})
+            set_attr(wiring(), (f"{transform_name}.scalePivot", *shown), {})
+            shape_name = f"{transform.name}Shape"
+        else:
+            transform = holder
+            transform_name = names.name(transform)
+            shape_name = scene._names().free("clusterHandleShape")
         made["transform"] = transform
-        transform_name = names.name(transform)
-        set_attr(wiring(), (f"{transform_name}.rotatePivot", *shown), {})
-        set_attr(wiring(), (f"{transform_name}.scalePivot", *shown), {})
         handle_shape = create_named(
-            names,
-            wiring,
-            "clusterHandle",
-            f"{transform.name}Shape",
-            transform_name,
+            names, wiring, "clusterHandle", shape_name, transform_name
         )
         made["shape"] = handle_shape
         shape_name = names.name(handle_shape)
@@ -621,10 +748,39 @@ def cluster(
         (f"{names.name(handle_shape)}.clusterTransforms[0]", f"{name}.clusterXforms"),
     ):
         connect_attr(scene, wiring(), (source, destination), {})
-    if "clusterHandleShape".startswith(name):
+    if holder is None and "clusterHandleShape".startswith(name):
         # Maya names these after their handle and still answers the name asked
         rename(scene, names, (name, f"{transform.name}Cluster"), {}, ())
     return transform, [name, names.name(transform)]
+
+
+def _weighted_node(wiring: Wiring, flags: dict[str, Any]) -> Node | None:
+    """The transform `cluster -weightedNode` takes for its handle."""
+    if "weightedNode" not in flags:
+        return None
+    names = wiring.names
+    problems = []
+    found = []
+    for word in flags["weightedNode"]:
+        nodes = names.find(str(word))
+        if nodes:
+            found.append(nodes[0][0])
+        else:
+            problems.append(f"Found 0 matches for '{word}'.")
+    if problems:
+        raise RuntimeError("\n".join([*problems, "Invalid transforms specified."]))
+    weighted, top = found
+    above: Node | None = weighted
+    while above is not None and above is not top:
+        above = above.parent
+    if above is None:
+        raise RuntimeError("Transforms not related in hierarchy.")
+    placed = world_matrix(wiring, weighted, weighted.paths[0])
+    pivots = Placement(wiring, weighted).values
+    turned = any(any(pivots[pivot]) for pivot in ("rotatePivot", "scalePivot"))
+    if weighted is not top or turned or list(placed) != list(IDENTITY):
+        raise NotImplementedError("cluster -weightedNode but a node at the origin")
+    return weighted
 
 
 def _part_texts(wiring: Wiring, words: list[str]) -> list[str]:
@@ -658,27 +814,31 @@ def _place(wiring: Wiring, shape: Node) -> list[float]:
     return world_matrix(wiring, holder, holder.paths[0])
 
 
-def add_to_cluster(
+def cluster_edit(
     names: Names,
     wiring: Callable[[], Wiring],
     args: tuple[Any, ...],
     flags: dict[str, Any],
-) -> None:
-    """`cluster -edit -geometry`, more meshes for a cluster named by its node
-    or its handle, whole ones."""
-    check_flags("cluster", flags, ("edit", "geometry"))
-    node, _ = names.one(single("cluster", args))
-    for child in node.children if node.is_transform else ():
-        for destination in wiring().ends(child)[1]:
-            if destination.node.type == "cluster":
-                node = destination.node
-    if node.type != "cluster":
-        raise NotImplementedError(f"cluster -edit of {args[0]}, no cluster")
+) -> Node | None:
+    """`cluster -edit`, its envelope, and more meshes with `geometry` for a
+    cluster named by its node, its handle or what it deforms. Gives the
+    handle, which Maya selects."""
+    node = deformer_named(wiring(), args, "cluster")
+    check_flags("cluster", flags, ("edit", "geometry", "envelope"))
+    if flags.get("envelope") is not None:
+        if not settable(wiring(), node.attr("envelope")):
+            raise RuntimeError("Problems occurred with dependency graph setup.")
+        value = float32(float(flags["envelope"]))
+        set_attr(wiring(), (f"{names.name(node)}.envelope", value), {})
     for shape in _given(names, wiring(), "cluster", flags):
         place = _place(wiring(), shape)
         index = _add(names, wiring, node, shape)
         if index is not None:
             node.attr(f"geomMatrix[{index}]")._store_data(place)
+    handle = wiring().driver(node, "x")
+    if handle is None:
+        return None
+    return handle.node if handle.node.is_transform else handle.node.parent
 
 
 def _given(
@@ -687,8 +847,7 @@ def _given(
     """The meshes the `geometry` flag of an edit names, whole ones."""
     words = strings((flags.get("geometry") or [],))
     for word in words:
-        if not names.find(word.partition(".")[0]):
-            raise RuntimeError(f"Found 0 matches for '{word}'.")
+        matched(names, word.partition(".")[0])
         if "." in word:
             raise NotImplementedError(f"{command} -geometry {word}, a component")
     return [_deformable(wiring, word) for word in words]
@@ -759,14 +918,33 @@ def deformer_edit(
 ) -> None:
     """`deformer -edit -geometry`, more meshes for a deformer, or with
     `remove` meshes taken from it."""
+    if flags.get("ignoreSelected"):
+        raise RuntimeError("The ignoreSelected flag is not allowed in edit mode.")
+    if "type" in flags:
+        raise RuntimeError(_TYPE_MADE)
+    node = deformer_named(wiring(), args, "geometryFilter")
     check_flags("deformer", flags, ("edit", "geometry", "remove"))
-    node, _ = names.one(single("deformer", args))
+    _edit_shapes(names, wiring, node, "deformer", flags)
+
+
+_TYPE_MADE = "The -typ/-type flag is valid only in create mode."
+
+
+def _edit_shapes(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    node: Node,
+    command: str,
+    flags: dict[str, Any],
+) -> None:
+    """Give a deformer the shapes `geometry` names, or take them from it with
+    `remove`."""
     if node.type not in DEFORMERS:
-        raise NotImplementedError(f"deformer -edit of {args[0]}, no deformer")
+        raise NotImplementedError(f"{command} -edit of {node.name}, a {node.type}")
     remove = bool(flags.get("remove"))
     if node.type == "skinCluster" and not remove:
         raise NotImplementedError(f"a mesh added to {node.name}, a skinCluster")
-    shapes = _given(names, wiring(), "deformer", flags)
+    shapes = _given(names, wiring(), command, flags)
     if not remove:
         for shape in shapes:
             # Refused before the first shape is deformed
@@ -778,20 +956,39 @@ def deformer_edit(
             _add(names, wiring, node, shape)
 
 
+_DROPOFFS = ("none", "sine", "linear", "exponential", "linearSquared")
+
+
 def percent(
     names: Names, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[float] | None:
     """Set the weights a cluster or a delta mush gives vertices, 1 with no
     `value`, add to them or multiply them, or query them."""
-    handled = ("query", "value", "addPercent", "multiplyPercent")
-    check_flags("percent", flags, handled)
+    kind = flags.get("dropoffType")
+    if kind is not None and kind not in _DROPOFFS:
+        raise RuntimeError(f"Valid -dropoffType options are: {', '.join(_DROPOFFS)}.")
+    reached = [f"dropoff{part}" in flags for part in ("Axis", "Position", "Curve")]
+    if any(reached) != ("dropoffDistance" in flags):
+        raise RuntimeError(
+            "The -dds flag must be used in conjunction with the -dax, -dp, or -dc "
+            "flags."
+        )
     words = strings(args)
+    if not words:
+        raise RuntimeError("Weighted node must be specified after percentage.")
     if len(words) < 2:
-        raise NotImplementedError("percent of nothing")
+        raise RuntimeError("Select the components whose percentage you wish to modify.")
+    for word in words[1:]:
+        if not names.find(word.partition(".")[0]):
+            raise ValueError(f"No object matches name: {word}")
+    if flags.get("query") and not flags.get("value"):
+        raise RuntimeError("Specify the -v flag to query percentage values.")
     found = names.find(words[0])
     if len(found) != 1 or not is_a(found[0][0], "weightGeometryFilter"):
         raise RuntimeError("No match to deformer name.")
     node = found[0][0]
+    handled = ("query", "value", "addPercent", "multiplyPercent")
+    check_flags("percent", flags, handled)
     if node.type not in ("cluster", "deltaMush"):
         raise NotImplementedError(f"percent of {node.name}, a {node.type}")
     shapes: dict[int, tuple[Node, list[str]]] = {}
@@ -816,8 +1013,6 @@ def percent(
     if lists is None:
         raise NotImplementedError(f"percent of {node.name}, whose weights are listed")
     if flags.get("query"):
-        if not flags.get("value"):
-            raise NotImplementedError("percent query of nothing")
         answer = []
         for index, vertices in picked.items():
             weights = lists.get(index, {})
@@ -847,46 +1042,97 @@ def percent(
 # Deformers `deformer -type` makes and the flags of their own command
 _MUSH_VALUES = ("smoothingIterations", "smoothingStep", "pinBorderVertices")
 
+# Types whose nodes hold more than their geometry once made by `deformer`
+_NEEDS_MORE = ("skinCluster", "blendShape", "ffd", "tweak", "wire", "wrap")
+
 
 def delta_mush(
     names: Names,
     wiring: Callable[[], Wiring],
     args: tuple[Any, ...],
     flags: dict[str, Any],
-    command: str = "deltaMush",
 ) -> list[str]:
-    """A delta mush on a mesh with no history, its values those given."""
-    handled = (
-        ("name", "type", *_MUSH_VALUES)
-        if command == "deformer"
-        else ("name", *_MUSH_VALUES)
-    )
-    check_flags(command, flags, handled)
-    if command == "deformer" and flags.get("type") != "deltaMush":
-        raise NotImplementedError(f"deformer of the type {flags.get('type')}")
-    words = strings(args)
-    if len(words) != 1:
-        raise NotImplementedError(f"{command} of several objects or of the selection")
-    shape = _deformable(wiring(), words[0])
-    if shape.type != "mesh":
-        raise NotImplementedError(f"{command} of {words[0]}, no mesh")
-    name = _deformer_name(names, flags, "deltaMush")
-    node, _ = deformed(names, wiring, "deltaMush", name, shape)
-    name = names.name(node)
+    """A delta mush on a mesh or on nothing, its values those given."""
+    _check_made(flags)
+    check_flags("deltaMush", flags, ("name", *_MUSH_VALUES))
+    (name,) = _deforming(names, wiring, "deltaMush", args, flags)
     for flag in _MUSH_VALUES:
         if flags.get(flag) is not None:
             set_attr(wiring(), (f"{name}.{flag}", flags[flag]), {})
     return [name]
 
 
-def deformer_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+def deformer(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+) -> list[str]:
+    """A deformer of a `type` on a mesh or on nothing."""
+    _check_made(flags)
+    if not flags.get("type"):
+        raise RuntimeError(
+            "The deformer type must be specified using the -typ/-type flag."
+        )
+    kind = str(flags["type"])
+    above = type_chain(kind, names.scene.version)
+    if kind == "geometryFilter" or "geometryFilter" not in above:
+        raise RuntimeError("Unable to create/find dependency node.")
+    if kind in _NEEDS_MORE and not flags.get("ignoreSelected"):
+        raise NotImplementedError(f"deformer of the type {kind}")
+    check_flags("deformer", flags, ("name", "type", "ignoreSelected"))
+    return _deforming(names, wiring, kind, args, flags)
+
+
+def _deforming(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    kind: str,
+    args: tuple[Any, ...],
+    flags: dict[str, Any],
+) -> list[str]:
+    """The name of a new deformer of a kind, on the shapes named if any."""
+    words = [] if flags.get("ignoreSelected") else strings(args)
+    _check_tag(names, flags, words)
+    members = _members(wiring(), words)
+    name = _deformer_name(names, flags, kind)
+    if words and not members:
+        raise RuntimeError(NOTHING)
+    return [names.name(_deform(names, wiring, kind, name, members))]
+
+
+_QUERIED = {"cluster": "cluster", "lattice": "ffd", "deformer": "geometryFilter"}
+
+
+def deformer_query(
+    wiring: Wiring, command: str, args: tuple[Any, ...], flags: dict[str, Any]
+) -> Any:
     """With `geometry`, the shapes a deformer gives their geometry, with
-    `geometryIndices` the indices they have in it."""
-    check_flags("deformer", flags, ("query", "geometry", "geometryIndices"))
-    if not flags.get("geometry") and not flags.get("geometryIndices"):
-        raise NotImplementedError(f"deformer query of {sorted(flags)}")
-    word = single("deformer", args)
-    node, _ = wiring.names.one(word)
+    `geometryIndices` the indices they have in it, with `envelope` its
+    envelope, and with `divisions` those of its lattice."""
+    if flags.get("after"):
+        raise RuntimeError("After flag not allowed in query mode.")
+    if flags.get("ignoreSelected"):
+        raise RuntimeError("Ignore selected flag not allowed in query mode.")
+    if command == "deformer" and "type" in flags:
+        raise RuntimeError(_TYPE_MADE)
+    node = deformer_named(wiring, args, _QUERIED[command])
+    handled: tuple[str, ...] = ("query", "geometry", "geometryIndices", "envelope")
+    if command == "lattice":
+        handled += ("divisions",)
+    check_flags(command, flags, handled)
+    if len(flags) == 1:
+        return None
+    if flags.get("envelope"):
+        return float(_value(wiring, node, "envelope"))
+    if flags.get("divisions"):
+        if flags.get("geometry") or flags.get("geometryIndices"):
+            raise NotImplementedError("lattice query of divisions and geometry")
+        frame = wiring.driver(node, "dlp")
+        if frame is None:
+            raise NotImplementedError(f"the lattice of {node.name}")
+        shape = frame.node
+        return [int(shape.attr(f"{axis}Divisions").value) for axis in "stu"]
     shapes = deformed_shapes(wiring, node)
     if flags.get("geometryIndices"):
         return sorted(index for index, _ in shapes) or None
@@ -940,16 +1186,18 @@ def lattice(
     nothing. With `objectCentered` they are around the box of an object, or
     the box in the world of several and of points, at the origin otherwise.
     Returns the lattice to select and the nodes Maya names."""
+    _check_made(flags)
     check_flags("lattice", flags, _LATTICE_FLAGS)
     words = strings(args)
     _check_tag(names, flags, words)
     divisions = [int(v) for v in flags.get("divisions", (2, 5, 2))]
     reach = [int(v) for v in flags.get("ldivisions", (2, 2, 2))]
     if min(divisions) < 2:
-        raise NotImplementedError("lattice with fewer than 2 divisions")
+        raise RuntimeError("Number of divisions cannot be less than 2.")
     members = _members(wiring(), words)
+    _check_name(flags)
     if words and not members:
-        raise RuntimeError("No deformable objects selected.")
+        raise RuntimeError(NOTHING)
     frame, size = list(IDENTITY), [1.0, 1.0, 1.0]
     if members and flags.get("objectCentered"):
         frame, size = _around(wiring(), words)
@@ -1039,38 +1287,55 @@ def reorder_deformers(
     names: Names,
     wiring: Callable[[], Wiring],
     args: tuple[Any, ...],
+    selected: list[str],
     flags: dict[str, Any],
 ) -> None:
     """Put the second deformer just before the first in the chain of the
-    mesh given, the plugs between them rewritten in place."""
+    mesh given or selected, the plugs between them rewritten in place."""
     check_flags("reorderDeformers", flags, ())
     words = strings(args)
-    if len(words) != 3:
-        raise NotImplementedError(
-            "reorderDeformers of other than two deformers and a mesh"
-        )
-    shape = _deformable(wiring(), words[2])
+    if len(words) < 3 and selected:
+        for word, which in zip((*words, "", "")[:2], ("First", "Second")):
+            if not word:
+                raise RuntimeError(f"{which} command argument is missing.")
+        words += selected
+    if len(words) < 3:
+        raise RuntimeError("Selected object is not deformed by those deformers.")
+    if len(words) > 3:
+        raise NotImplementedError("reorderDeformers of several shapes")
+    check_there(names, words[2])
     picked = []
+    unfit = []
     for word in words[:2]:
         found = names.find(word)
         node = found[0][0] if found else None
         if node is not None and node.type == "transform":
-            # Maya takes the deformer of a handle
-            raise NotImplementedError(f"reorderDeformers of {word}, a transform")
+            if first_shape(node)._is_shape:
+                # Maya takes the deformer of a handle
+                raise NotImplementedError(f"reorderDeformers of {word}, a transform")
         if node is None or node.type not in DEFORMERS:
-            raise RuntimeError(f"{word} is not a deformer.")
+            unfit.append(f"{word} is not a deformer.")
+            continue
         picked.append(node)
+    if unfit:
+        raise RuntimeError("\n".join(unfit))
     if picked[0] is picked[1]:
         raise RuntimeError("Specified deformers should not be the same.")
+    shape = _deformable(wiring(), words[2])
     chain = _chain(wiring(), shape)
     orig, outputs = (shape, []) if chain is None else chain
     order = [output.node for output in outputs]
-    if any(node not in order for node in picked):
-        raise RuntimeError("Maya command error")
+    apart = [node for node in picked if node not in order]
+    for node in apart:
+        log.warning(f"{names.name(node)} is not deforming {names.name(shape)}.")
+    if apart:
+        raise RuntimeError(COMMAND_ERROR)
     if order.index(picked[1]) == order.index(picked[0]) - 1:
-        # A deformer just before the other stays, Maya 2022 says so
+        # A deformer just before the other stays, Maya 2022 fails on it
         if maya_year(names.scene.version) <= 2022:
-            raise RuntimeError("Maya command error")
+            raise RuntimeError(COMMAND_ERROR)
+        first, second = [names.name(node) for node in picked]
+        log.warning(f"{first} and {second} are already in the specified order.")
         return
     # Maya puts the second deformer just before the first
     moved = outputs.pop(order.index(picked[1]))

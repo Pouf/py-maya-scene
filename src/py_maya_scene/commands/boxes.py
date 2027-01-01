@@ -10,8 +10,9 @@ from ..binary.scene_chunks import float32_or_infinity
 from ..dag_paths import parent_path
 from ..models.loading import expanded
 from .attributes import resolved
+from .component_sets import dag_members, without_sets
 from .components import component_of, is_component, positions
-from .flags import check_flags, one_string, strings
+from .flags import COMMAND_ERROR, check_flags, one_string, strings
 from .geometry import (
     _controls,
     _placed,
@@ -21,7 +22,7 @@ from .geometry import (
     shown,
     stored,
 )
-from .nodes import _intermediate, obj_exists
+from .nodes import _intermediate, is_a, obj_exists
 from .nurbs import basis, bezier, blended, homogeneous, projected
 from .transforms import (
     IDENTITY,
@@ -119,7 +120,7 @@ def exact_world_bounding_box(
     names = wiring.names
     visible_only = bool(flags.get("ignoreInvisible"))
     found: list[Point] = []
-    for word in strings(args):
+    for word in strings(without_sets(names, lambda: wiring, args)):
         if is_component(names, word):
             flat = positions(wiring, word, True)
             found += zip(*[iter(flat)] * 3)
@@ -132,10 +133,12 @@ def exact_world_bounding_box(
         if "." in word and obj_exists(names, (word,)):
             # A plug has no place
             continue
-        for node, path in names.pick(word):
+        for node, path in _boxed_nodes(wiring, word):
             stack = [(node, path)]
             while stack:
                 current, at = stack.pop()
+                if not current.is_dag:
+                    continue
                 if visible_only and not shown(wiring, current):
                     continue
                 if current._is_shape:
@@ -150,14 +153,30 @@ def exact_world_bounding_box(
     return _box(found, names.scene.units.size("linear"))
 
 
+def _boxed_nodes(wiring: Wiring, word: str) -> list[Named]:
+    """The nodes a word names, the members of a set in its place."""
+    found: list[Named] = []
+    for node, path in wiring.names.pick(word):
+        if is_a(node, "objectSet"):
+            found += dag_members(wiring, node)[0]
+        else:
+            found.append((node, path))
+    return found
+
+
 def object_center(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """The center of the box of a node in the world, the one `xform` gives,
     or one of its coordinates. With `local` that of the box a transform has
     in its parent and a shape in its own space. A component counts as its
     shape and a pivot as its transform."""
     check_flags("objectCenter", flags, ("global", "local", "x", "y", "z"))
-    word = one_string(args)
     names = wiring.names
+    one_string(args)
+    members = without_sets(names, lambda: wiring, args)
+    if not members:
+        raise RuntimeError(COMMAND_ERROR)
+    # The first member stands for a set
+    word = one_string(members[:1])
     if is_component(names, word):
         word = component_of(names, word)[1]
     elif pivot_named(names, word) is not None:
@@ -165,11 +184,22 @@ def object_center(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) 
     elif "." in word and not obj_exists(names, (word,)):
         raise ValueError(f"No object matches name: {word}")
     elif "." in word or not names.one(word)[0].is_dag:
-        raise RuntimeError("Maya command error")
+        raise RuntimeError(COMMAND_ERROR)
+    node, path = names.one(word)
     if flags.get("local"):
-        box = _box_of(wiring, names.one(word)[0])
+        box = _box_of(wiring, node)
     else:
-        box = _box(named_corners(wiring, [word]), names.scene.units.size("linear"))
+        corners = named_corners(wiring, [word])
+        if node.type == "joint":
+            # Its own place counts, as in its parent
+            corners = _boxed(
+                wiring,
+                node,
+                _inside(wiring, node, path),
+                Placement(wiring, node).matrix(),
+            )
+            corners = box_corners(corners, parent_matrix(wiring, path))
+        box = _box(corners, names.scene.units.size("linear"))
     found = [(box[axis] + box[axis + 3]) / 2 for axis in range(3)]
     asked = [axis for axis, flag in enumerate("xyz") if flags.get(flag)]
     return found[asked[0]] if asked else found

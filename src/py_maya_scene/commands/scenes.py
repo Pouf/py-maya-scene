@@ -3,6 +3,7 @@ and playback range."""
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -10,7 +11,7 @@ from ..storage.base import MAYA_FILE_TYPES
 from ..units import ANGLE_NAMES, LINEAR_NAMES, short_unit_name, unit_size
 from .attributes import get_attr
 from .edits import set_attr
-from .flags import check_flags, single, strings
+from .flags import COMMAND_ERROR, check_flags, no_more, single, strings
 from .references import file_names, find_reference, shown_file
 
 if TYPE_CHECKING:
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     from .connections import Wiring
     from .names import Names
 
+log = logging.getLogger(__name__)
 
 _FILE_FLAGS = (
     "query",
@@ -80,7 +82,10 @@ def file_info(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> lis
     info = scene.file_info
     if args:
         # One key, nothing when the file lacks it
-        (key,) = strings(args)
+        words = strings(args)
+        if len(words) != 1:
+            raise RuntimeError("In query mode, fileInfo expects only a keyword")
+        key = words[0]
         return [info[key]] if key in info else []
     listed = []
     for key, value in info.items():
@@ -90,15 +95,27 @@ def file_info(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> lis
 
 def current_time(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> float:
     """The scene's time in its unit, `time1.outTime`, or set it."""
-    if flags.get("query"):
-        check_flags("currentTime", flags, ("query",))
-        if args:
-            raise NotImplementedError("currentTime query of a time")
+    check_flags("currentTime", flags, ("query", "edit", "update"))
+    if "update" in flags and (flags.get("query") or not args):
         return get_attr(wiring, ("time1.outTime",), {})
-    check_flags("currentTime", flags, ("edit", "update"))
-    if len(args) != 1:
-        raise NotImplementedError("currentTime of no time")
-    time = float(args[0])
+    if flags.get("query") and flags.get("edit") and not args:
+        raise RuntimeError("Query and edit flags cannot be combined")
+    if flags.get("query"):
+        if args or len(flags) > 1:
+            raise RuntimeError("Query flag must appear alone")
+        return get_attr(wiring, ("time1.outTime",), {})
+    if not args:
+        raise RuntimeError(
+            "Edit flag requires an argument" if flags else "No flag or argument"
+        )
+    no_more(args, 1)
+    given = "" if args[0] is None else args[0]
+    try:
+        time = float(given)
+    except (TypeError, ValueError):
+        raise TypeError(
+            f"Invalid argument 1, '{given}'. Expected arguments of type time"
+        ) from None
     set_attr(wiring, ("time1.outTime", time), {})
     # Maya reads the time a file opens at from the unwarped time
     set_attr(wiring, ("time1.unwarpedTime", time), {})
@@ -188,7 +205,9 @@ def _output_colours(
     }
     check_flags("colorManagementPrefs", flags, ("query", "edit", "outputTarget", *ends))
     asked = [flag for flag in flags if flag in ends]
-    start = _OUTPUTS.get(str(flags["outputTarget"]))
+    start = _OUTPUTS.get(str(flags.get("outputTarget", "renderer")))
+    if flags.get("edit") and not asked:
+        raise RuntimeError("colorManagementPrefs:")
     if start is None or len(asked) != 1:
         raise NotImplementedError(f"colorManagementPrefs with {sorted(flags)}")
     flag = asked[0]
@@ -201,8 +220,6 @@ def _output_colours(
     if flag == "outputTransformEnabled":
         put(plug, bool(given))
     elif flag == "outputUseViewTransform":
-        if not given:
-            raise RuntimeError("colorManagementPrefs:")
         put(plug, True)
     elif given != get(plug):
         raise NotImplementedError(f"colorManagementPrefs -{flag} {given!r}")
@@ -232,18 +249,15 @@ def render_layer_globals(names: Names, flags: dict[str, Any]) -> Any:
     return None
 
 
-# What `namespaceInfo` is asked for, one at a time
+# What `namespaceInfo` is asked for, the first one given wins
+_NAMESPACE_LISTS = ("listNamespace", "listOnlyNamespaces", "listOnlyDependencyNodes")
 _NAMESPACE_ASKED = (
-    "listOnlyNamespaces",
-    "listNamespace",
-    "listOnlyDependencyNodes",
     "currentNamespace",
-    "parent",
-    "baseName",
-    "shortName",
-    "fullName",
     "isRootNamespace",
+    "parent",
+    *_NAMESPACE_LISTS,
 )
+_NAME_FORMS = ("shortName", "baseName", "fullName", "absoluteName")
 
 
 def namespace_info(
@@ -252,48 +266,69 @@ def namespace_info(
     check_flags(
         "namespaceInfo",
         flags,
-        (*_NAMESPACE_ASKED, "recurse", "absoluteName", "dagPath"),
+        (*_NAMESPACE_ASKED, *_NAME_FORMS, "recurse", "dagPath", "internal"),
     )
+    no_more(strings(args), 1)
     asked = [flag for flag in _NAMESPACE_ASKED if flags.get(flag)]
-    if asked == ["listOnlyNamespaces", "shortName"]:
-        asked.pop()
-    if asked == ["currentNamespace"]:
-        # Whatever the namespace given
-        if not names.namespace:
-            return ":"
-        return f":{names.namespace}" if flags.get("absoluteName") else names.namespace
+    kind = asked[0] if asked else None
+    listed_nodes = flags.get("listOnlyDependencyNodes")
+    listing = kind in _NAMESPACE_LISTS
     known = names.scene._names().spaces()
     space = names.namespace
-    if args:
-        space = single("namespaceInfo", args).strip(":")
+    if args and kind != "currentNamespace":
+        given = single("namespaceInfo", args)
+        space = given.strip(":")
         if space and space not in known:
             if f"{names.namespace}:{space}" in known:
                 raise NotImplementedError("namespaceInfo of a relative namespace")
-            raise RuntimeError(f"No namespace matches name: '{space}'.")
-    absolute = bool(flags.get("absoluteName"))
-    if absolute and any(flags.get(f) for f in ("shortName", "baseName", "fullName")):
+            raise RuntimeError(f"No namespace matches name: '{given}'.")
+    forms = [flag for flag in _NAME_FORMS if flags.get(flag)]
+    if len(forms) > 1:
         raise RuntimeError(
             'Format flags "shortName", "baseName", "fullName", "absoluteName" '
             "are mutually exclusive"
         )
-    if not asked:
-        if absolute and not flags.get("recurse") and not flags.get("dagPath"):
-            return f":{space}"
-        raise RuntimeError("A flag is required for this command.")
-    if len(asked) > 1:
-        raise NotImplementedError(f"namespaceInfo with {sorted(flags)}")
-    (kind,) = asked
-    above, _, base = space.rpartition(":")
+    if flags.get("recurse") and not listing:
+        raise RuntimeError(
+            "The -recurse flag can only be used with -ls/listNamespace, "
+            "-lod/listOnlyDependencyNodes or -lon/listOnlyNamespaces."
+        )
+    if flags.get("internal") and not listed_nodes:
+        raise RuntimeError(
+            "The flag -internal can only used with flag -lod/-listOnlyDependencyNodes"
+        )
+    if flags.get("dagPath") and not (listed_nodes or flags.get("listNamespace")):
+        raise RuntimeError(
+            "The -dp/-dagPath flag must be used with the -ls/-listNamespace or "
+            "-lod/-listOnlyDependencyNodes flag."
+        )
+    if kind is None and not forms:
+        raise RuntimeError(
+            'A flag is required for this command.  Type "help namespaceInfo;" for '
+            "proper command syntax."
+        )
+    form = forms[0] if forms else None
+    absolute = form == "absoluteName"
+    if kind == "currentNamespace":
+        # Whatever the namespace given
+        if not space:
+            return ":"
+        return f":{space}" if absolute else space
     if kind == "isRootNamespace":
         return not space
-    if kind in ("baseName", "shortName"):
-        return base
-    if kind == "fullName":
-        return space
     if kind == "parent":
         if not space:
+            log.warning(
+                "The current namespace is the root namespace, which has no parent."
+            )
             return ""
-        return f":{above}" if absolute or not above else above
+        space = space.rpartition(":")[0]
+        if not space:
+            return ":"
+    if not listing:
+        if form in ("shortName", "baseName"):
+            return space.rpartition(":")[2]
+        return f":{space}" if absolute else space
     prefix = f"{space}:" if space else ""
     # Nodes that share a name come newest first
     found: list[tuple[list[str], int, str]] = []
@@ -312,7 +347,7 @@ def namespace_info(
     # By each part of the name, `a:b` before `a1`
     found.sort(key=lambda entry: entry[:2])
     listed = [shown for _, _, shown in found]
-    if flags.get("shortName"):
+    if form in ("shortName", "baseName"):
         listed = [name.rpartition(":")[2] for name in listed]
     if absolute:
         listed = [name if name.startswith("|") else f":{name}" for name in listed]
@@ -328,8 +363,20 @@ _PLAYBACK = {
 }
 
 
-# What Maya answers for the playback options files do not hold
-_PLAYBACK_DEFAULTS = {"by": 1.0, "playbackSpeed": 0.0}
+# The playback options no file holds, as a session starts
+PLAYBACK_SESSION = {
+    "by": 1.0,
+    "playbackSpeed": 0.0,
+    "maxPlaybackSpeed": 0.0,
+    "loop": "continuous",
+    "view": "all",
+}
+_PLAYBACK_WORDS = {
+    "loop": ("once", "continuous", "oscillate"),
+    "view": ("all", "active"),
+}
+# The least step Maya plays by, in frames
+_LEAST_STEP = 1.7006802721088437e-07
 
 
 _PLAYBACK_WORD = re.compile(r"-(\w+) (-?[0-9.]+(?:e[-+]?[0-9]+)?)")
@@ -344,12 +391,45 @@ def _configuration(names: Names) -> Attribute:
     return found[0][0].attr("before")
 
 
-def playback_options(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+def _set_session(session: dict[str, Any], given: dict[str, Any]) -> Any:
+    """Keep the playback options no file holds, and give `loop` or the
+    first one."""
+    for flag, value in given.items():
+        if flag in _PLAYBACK_WORDS:
+            if value not in _PLAYBACK_WORDS[flag]:
+                raise RuntimeError(f"Invalid {flag} flag value.")
+        elif flag != "by" and value < 0:
+            raise RuntimeError(f"Invalid {flag} value.")
+    for flag, value in given.items():
+        if flag == "by" and value <= 0:
+            log.warning(
+                "Cannot support requested -by value of %g, using %g.",
+                value,
+                _LEAST_STEP,
+            )
+            value = _LEAST_STEP
+        session[flag] = value if flag in _PLAYBACK_WORDS else float(value)
+    return session["loop" if "loop" in given else next(iter(given))]
+
+
+def playback_options(
+    names: Names, session: dict[str, Any], args: tuple[Any, ...], flags: dict[str, Any]
+) -> Any:
     """The playback range the scene configuration script node sets, which
     Maya runs when it opens the file, or with `query` one of its values."""
     check_flags(
-        "playbackOptions", flags, ("query", "edit", *_PLAYBACK, *_PLAYBACK_DEFAULTS)
+        "playbackOptions", flags, ("query", "edit", *_PLAYBACK, *PLAYBACK_SESSION)
     )
+    no_more([arg for arg in args if arg is not None])
+    if not [flag for flag in flags if flag not in ("query", "edit")]:
+        return None
+    unsaved = {flag: flags[flag] for flag in PLAYBACK_SESSION if flag in flags}
+    told = None
+    if unsaved and not flags.get("query"):
+        told = _set_session(session, unsaved)
+        flags = {flag: value for flag, value in flags.items() if flag not in unsaved}
+        if not any(flag in _PLAYBACK for flag in flags):
+            return told
     script = _configuration(names)
     text = str(script.value or "")
     values = {}
@@ -360,15 +440,13 @@ def playback_options(names: Names, args: tuple[Any, ...], flags: dict[str, Any])
         if len(asked) != 1:
             raise NotImplementedError(f"playbackOptions query of {asked}")
         (flag,) = asked
-        if flag in _PLAYBACK_DEFAULTS:
-            return _PLAYBACK_DEFAULTS[flag]
+        if flag in PLAYBACK_SESSION:
+            return session[flag]
         if _PLAYBACK[flag] not in values:
             raise NotImplementedError(
                 f"playbackOptions {flag}, which the file does not set"
             )
         return values[_PLAYBACK[flag]]
-    if any(flags.get(flag) is not None for flag in _PLAYBACK_DEFAULTS):
-        raise NotImplementedError("playbackOptions edits Maya does not save")
     given = {}
     for flag, short in _PLAYBACK.items():
         if flags.get(flag) is not None:
@@ -382,6 +460,8 @@ def playback_options(names: Names, args: tuple[Any, ...], flags: dict[str, Any])
             value = float(values[short])
             words.append(f"-{short} {int(value) if value.is_integer() else value}")
     script._write(" ".join(words) + " ")
+    if "loop" in unsaved:
+        return told
     for short in _PLAYBACK.values():
         if short in given:
             return values[short]
@@ -437,21 +517,21 @@ def convert_unit(scene: Scene, args: tuple[Any, ...], flags: dict[str, Any]) -> 
         raise NotImplementedError(f"convertUnit of {len(args)} values")
     match = _MEASURE.fullmatch(str(args[0]))
     if match is None:
-        raise RuntimeError("Maya command error")
+        raise RuntimeError(COMMAND_ERROR)
     given = match.group(2) or flags.get("fromUnit")
     asked = flags.get("toUnit")
     if asked and unit_size(asked) is None:
-        raise RuntimeError("Maya command error")
+        raise RuntimeError(COMMAND_ERROR)
     if given and unit_size(given) is None:
         if match.group(2):
             return "Unknown unit type"
-        raise RuntimeError("Maya command error")
+        raise RuntimeError(COMMAND_ERROR)
     # A plain number is a length
     kind = (unit_size(given or asked or scene.units.linear) or ("linear", 1.0))[0]
     own = scene.units.linear if kind == "linear" else scene.units.angle
     source, target = unit_size(given or own), unit_size(asked or own)
     if source is None or target is None or source[0] != target[0]:
-        raise RuntimeError("Maya command error")
+        raise RuntimeError(COMMAND_ERROR)
     number = float(match.group(1)) * source[1] / target[1]
     if abs(number) >= 1:
         text = f"{number:.6f}".rstrip("0").rstrip(".")

@@ -272,6 +272,13 @@ def _given(wiring: Wiring, source: Plug, taker: Node) -> tuple[Geometry, Node | 
             if resolved(wiring, node.attr("invertTransform")):
                 matrix = inverse(matrix)
             moved = [point(place, matrix) for place in moved]
+            if isinstance(found, geo.Mesh):
+                # `polygons` takes helpers of this module, through others
+                from .polygons import frozen_normals
+
+                normal = resolved(wiring, node.attr("freezeNormals"))
+                normals = frozen_normals(found, matrix, normal)
+                found = found._replace(normals=normals)
         return _moved_to(found, moved), shape
     if shape is None:
         raise NotImplementedError(f"{node.name}, which deforms no shape")

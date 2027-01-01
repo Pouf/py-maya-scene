@@ -14,11 +14,11 @@ from ..models.loading import expanded, placeholder
 from ..models.name_index import joined
 from ..models.node import Node
 from ..models.reference_saving import edit_path, live_edits
-from ..models.referencing import SHARED
 from ..storage.base import MAYA_FILE_TYPES
-from .flags import check_flags, single
+from .components import is_component
+from .flags import check_flags, several, single, strings
 from .names import parses
-from .nodes import long_name
+from .nodes import has_attribute, is_pattern, long_name
 
 if TYPE_CHECKING:
     from ..binary.scene_chunks import ReferenceEdit
@@ -32,6 +32,8 @@ _VALUE = re.compile(
 )
 # What an edit shows, its command then the nodes and the attributes it names
 Shown = Tuple[str, List[str], List[str]]
+# An edit with the namespace its names are relative to
+Placed = Tuple[Told, str]
 _NOT_FOUND = (
     "Please specify a reference node, referenced file, or node from a referenced file."
 )
@@ -169,18 +171,39 @@ def find_reference(
     if listed is None:
         listed = file_names(names)
     found = named_reference(names, name, listed)
-    if found is None and parses(name):
-        for node, _ in names.find(name):
-            if node.type == "reference" and node.name != SHARED:
-                raise RuntimeError(
-                    f"Reference node '{name}' is not associated with a reference file."
-                )
-            for one in listed:
-                if node._reference is not None and one[0].node is node._reference.node:
-                    found = one
     if found is None:
-        raise RuntimeError(_NOT_FOUND)
+        node = _node_asked(names, name)
+        if node is None:
+            raise RuntimeError(_NOT_FOUND)
+        if node.type == "reference":
+            raise RuntimeError(
+                f"Reference node '{name}' is not associated with a reference file."
+            )
+        for one in listed:
+            if node._reference is not None and one[0].node is node._reference.node:
+                found = one
+        if found is None:
+            raise RuntimeError(
+                f"Node '{names.name(node)}' is not from a referenced file."
+            )
     return found
+
+
+def _node_asked(names: Names, name: str) -> Node | None:
+    """The node of a name, of a plug or of a component."""
+    word, _, attribute = name.partition(".")
+    if not parses(word) or is_pattern(word):
+        return None
+    found = names.find(word)
+    if len(found) != 1:
+        return None
+    if (
+        attribute
+        and not is_component(names, name)
+        and not has_attribute(found[0][0], attribute)
+    ):
+        return None
+    return found[0][0]
 
 
 def _number(match: re.Match[str]) -> str:
@@ -254,7 +277,7 @@ def _stored_edits(
                 continue
         elif about and not _joins_a_node_of(names, holder, edit, about):
             continue
-        found.append(Told(edit, other, next_available))
+        found.append(Told(edit, other, next_available, holder=holder.node))
     return found
 
 
@@ -294,6 +317,32 @@ def _plugs(plugs: list[str]) -> tuple[list[str], list[str]]:
         nodes.append(node)
         attributes.append(attribute)
     return nodes, attributes
+
+
+def _worded(told: Told, flags: dict[str, Any]) -> Told:
+    """An edit with its nodes named without their path, with `showDagPath`
+    off, and without their namespace, with `showNamespace` off."""
+    short = flags.get("showDagPath") is False
+    bare = flags.get("showNamespace") is False
+    if not short and not bare:
+        return told
+
+    def said(word: str) -> str:
+        path, dot, attribute = word.partition(".")
+        if short:
+            path = last_name(path)
+        if bare:
+            path = re.sub(r"[^|:]*:", "", path)
+        return f"{path}{dot}{attribute}"
+
+    edit = told.edit
+    strings = list(edit.strings)
+    count = {0: 2, 3: 2, 5: 3 if edit.side == 0 else 2}.get(edit.kind, 1)
+    for position in range(count):
+        strings[position] = said(strings[position])
+    named = None if told.named is None else [said(word) for word in told.named]
+    other = None if told.other is None else said(told.other)
+    return told._replace(edit=edit._replace(strings=strings), named=named, other=other)
 
 
 def _shown(told: Told) -> Shown:
@@ -391,31 +440,79 @@ def _told_below(names: Names, maker: Loaded, about: Loaded) -> list[Told]:
     return found
 
 
-def _edits(names: Names, known: Known, flags: dict[str, Any]) -> list[Shown]:
+def _edits(names: Names, known: Known, flags: dict[str, Any]) -> list[Placed]:
     """The edits of a reference, those of the files that lead to it before
-    those of the scene, the ones of `editCommand` only when given. While the
-    reference is not loaded Maya gives every edit as failed and as
-    successful."""
-    told = []
+    those of the scene. While the reference is not loaded Maya gives every
+    edit as failed and as successful."""
+    found: list[Placed] = []
     loaded = known.loaded
     if loaded is not None and flags.get("successfulEdits", True):
         # Those of its own file, about the references under it, come last
         maker = loaded.parent
         for one_file in loaded.told:
             space = "" if maker is None else maker.space
-            told += [_placed(names.scene, one, space, loaded) for one in one_file]
+            for one in one_file:
+                found.append((_placed(names.scene, one, space, loaded), space))
             maker = None if maker is None else maker.parent
-        told += _told_below(names, loaded, loaded)
-        told += live_edits(names.scene, loaded)
+        for one in _told_below(names, loaded, loaded):
+            found.append((one, loaded.space))
+        for one in live_edits(names.scene, loaded):
+            found.append((one, ""))
     if loaded is None or flags.get("failedEdits"):
         for holder in _holders(known):
-            told += _stored_edits(names, holder, known.node)
-    command = flags.get("editCommand")
-    found = []
-    for one in told:
-        if command is None or EDIT_COMMANDS.get(one.edit.kind) == command:
-            found.append(_shown(one))
+            for one in _stored_edits(names, holder, known.node):
+                found.append((one, holder.space))
     return found
+
+
+def _names_node(names: Names, placed: Placed, node: Node) -> bool:
+    """Whether an edit names a node."""
+    told, space = placed
+    for path in _shown(told)[1]:
+        for one, _ in names.find(outward(last_name(path), space)):
+            if one is node:
+                return True
+    return False
+
+
+def _edits_asked(names: Names, name: str, flags: dict[str, Any]) -> list[Shown]:
+    """The edits of a reference, or those that name the node given. With
+    `editCommand` the ones of that command, with `onReferenceNode` the ones
+    that reference node holds, with `topReference` the one at the top."""
+    listed = file_names(names)
+    held = flags.get("onReferenceNode")
+    holder = None
+    if held is not None:
+        for known, _ in listed:
+            if known.node.name == held:
+                holder = known.node
+        if holder is None:
+            raise RuntimeError("'orn/onReferenceNode' requires a valid reference node.")
+    found = named_reference(names, name, listed)
+    node = None if found is not None else _node_asked(names, name)
+    if found is not None:
+        asked = [found[0]]
+    elif node is None or node.type == "reference":
+        asked = [find_reference(names, name, listed)[0]]
+    elif node._reference is not None:
+        asked = [one for one, _ in listed if one.node is node._reference.node]
+    else:
+        asked = [one for one, _ in listed]
+    if flags.get("topReference") and len(asked) == 1:
+        above = asked[0].parent
+        holder = asked[0].node if above is None else above.top.node
+    command = flags.get("editCommand")
+    shown = []
+    for known in asked:
+        for placed in _edits(names, known, flags):
+            told = placed[0]
+            if holder is not None and told.holder is not holder:
+                continue
+            if command is not None and EDIT_COMMANDS.get(told.edit.kind) != command:
+                continue
+            if node is None or _names_node(names, placed, node):
+                shown.append(_shown(_worded(told, flags)))
+    return shown
 
 
 _QUERY_FLAGS = (
@@ -433,6 +530,9 @@ _QUERY_FLAGS = (
     "isNodeReferenced",
     "editStrings",
     "showDagPath",
+    "showNamespace",
+    "showFullPath",
+    "onReferenceNode",
     "editNodes",
     "editAttrs",
     "editCommand",
@@ -470,22 +570,114 @@ def _path_text(path: str, flags: dict[str, Any]) -> str:
     return path
 
 
-def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-    check_flags("referenceQuery", flags, _QUERY_FLAGS)
-    name = single("referenceQuery", args)
-    if flags.get("isNodeReferenced"):
-        if not parses(name) and named_reference(names, name) is not None:
-            raise RuntimeError(f"No object matches name: {name}")
-        node, _ = names.one(name)
-        return node.is_referenced
-    if flags.get("dagPath") and not flags.get("nodes"):
+_EDIT_FLAGS = ("editStrings", "editNodes", "editAttrs")
+_ASKING = (
+    "filename",
+    "parentNamespace",
+    "namespace",
+    "referenceNode",
+    "isLoaded",
+    "isNodeReferenced",
+    "nodes",
+    *_EDIT_FLAGS,
+)
+_RELATIVES = ("parent", "child", "topReference")
+_PATH_FLAGS = ("shortName", "unresolvedName", "withoutCopyNumber")
+
+
+def _check_query(flags: dict[str, Any]) -> None:
+    """Raise Maya's error for flags that do not go together."""
+    asked = [flag for flag in _ASKING if flags.get(flag)]
+    if not asked:
         raise RuntimeError(
-            "The 'dp/dagPath' flag cannot be used without the 'n/nodes' flag."
+            "One of these flags must be used: 'f/filename', 'pns/parentNamespace', "
+            "'rfn/referenceNode', 'il/isLoaded', 'inr/isNodeReferenced', 'n/nodes', "
+            "'es/editStrings', 'en/editNodes', and 'ea/editAttrs'."
         )
-    if flags.get("filename") and flags.get("topReference"):
+    if len(asked) > 1 and asked != ["editNodes", "editAttrs"]:
+        raise RuntimeError(
+            "These flags are mutually exclusive (except for 'ea/editAttrs' and "
+            "'en/editNodes' which may be used together): 'f/filename', "
+            "'rfn/referenceNode', 'inr/isNodeReferenced', 'n/nodes', 'es/editStrings', "
+            "'en/editNodes', and 'ea/editAttrs'."
+        )
+    main = asked[0]
+    relatives = [flag for flag in _RELATIVES if flags.get(flag)]
+    if relatives and main in ("isNodeReferenced", "nodes", "isLoaded"):
+        raise RuntimeError(
+            "These flags cannot be used with the 'inr/isNodeReferenced' and 'n/nodes' "
+            "and 'il/isLoaded' flags: 'p/parent', 'ch/child' and 'tr/topReference'."
+        )
+    if main == "filename" and flags.get("topReference"):
         raise RuntimeError(
             "The 'tr/topReference' flag can not be used with the 'f/filename' flag."
         )
+    if len(relatives) > 1:
+        raise RuntimeError(
+            "The 'p/parent', 'ch/child' and 'tr/topReference' flags can not be used "
+            "together."
+        )
+    if flags.get("dagPath") and main != "nodes":
+        raise RuntimeError(
+            "The 'dp/dagPath' flag cannot be used without the 'n/nodes' flag."
+        )
+    if any(flags.get(flag) for flag in _PATH_FLAGS):
+        if main not in ("filename", "namespace", "parentNamespace"):
+            raise RuntimeError(
+                "These flags cannot be used without the 'f/filename' flag: "
+                "'shn/shortName', 'un/unresolvedName', 'wcn/withoutCopyNumber'."
+            )
+    if main not in _EDIT_FLAGS and flags.get("editCommand") is not None:
+        raise RuntimeError(
+            "The 'ec/editCommand' flag must be used with one of the following flags: "
+            "'es/editStrings', 'en/editNodes', or 'ea/editAttrs'."
+        )
+
+
+def _one_given(flags: dict[str, Any], flag: str, error: str) -> str | None:
+    """The value of a flag that may come several times, given once."""
+    given = several(flags.get(flag))
+    if len(given) > 1:
+        raise RuntimeError(error)
+    return given[0] if given else None
+
+
+def is_node_referenced(
+    names: Names, args: tuple[Any, ...], flags: dict[str, Any]
+) -> bool | None:
+    """What `reference -isNodeReferenced` answers, for the last node named."""
+    check_flags("reference", flags, ("query", "isNodeReferenced"))
+    if not flags.get("isNodeReferenced"):
+        raise NotImplementedError(f"reference with {sorted(flags)}")
+    answer = None
+    for word in strings(args):
+        name, _, attribute = word.partition(".")
+        for node, _ in names.pick(name):
+            if attribute and not is_component(names, word):
+                if not has_attribute(node, attribute):
+                    raise ValueError(f"No object matches name: {word}")
+            answer = node.is_referenced
+    return answer
+
+
+def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+    check_flags("referenceQuery", flags, _QUERY_FLAGS)
+    if len(strings(args)) > 1:
+        raise RuntimeError("Please specify a single node or file name.")
+    _check_query(flags)
+    if not strings(args):
+        raise RuntimeError(
+            "Please specify a reference node, referenced file, or node from a "
+            "referenced file."
+        )
+    name = single("referenceQuery", args)
+    if flags.get("isNodeReferenced"):
+        node = _node_asked(names, name)
+        if node is None:
+            raise RuntimeError(f"No object matches name: {name}")
+        return node.is_referenced
+    if any(flags.get(flag) for flag in _EDIT_FLAGS):
+        return _edits_told(names, name, flags)
     listed = file_names(names)
     known, _ = find_reference(names, name, listed)
     if flags.get("filename"):
@@ -514,6 +706,13 @@ def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) 
             return nodes or None
         return nodes[0] if nodes else None
     if flags.get("namespace"):
+        if flags.get("parent"):
+            if known.parent is None:
+                raise RuntimeError("Cannot find the associated namespace.")
+            space = known.parent.space
+            return space.rpartition(":")[2] if flags.get("shortName") else f":{space}"
+        if flags.get("child") or flags.get("topReference"):
+            raise NotImplementedError("referenceQuery -namespace of another reference")
         space = known.namespace
         if known.loaded is None and known.value.flag == NAMESPACE:
             # The namespace exists once the reference was loaded or made
@@ -524,23 +723,43 @@ def reference_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) 
         return [known.space]
     if flags.get("isLoaded"):
         return known.loaded is not None
-    if flags.get("nodes"):
-        if known.loaded is None:
-            return None
-        nodes = []
-        for node in known.loaded.nodes:
-            # Maya spells out the paths of instances only
-            spelled = flags.get("dagPath") and len(node.paths) > 1
-            nodes.append(node.path if spelled else node.name)
-        return nodes
-    if not any(flags.get(flag) for flag in ("editStrings", "editNodes", "editAttrs")):
-        raise RuntimeError("One of the flags that ask for something must be used.")
+    if known.loaded is None:
+        return None
+    nodes = []
+    for node in known.loaded.nodes:
+        # Maya spells out the paths of instances only
+        spelled = flags.get("dagPath") and len(node.paths) > 1
+        nodes.append(node.path if spelled else node.name)
+    return nodes
+
+
+def _edits_told(names: Names, name: str, flags: dict[str, Any]) -> list[str]:
+    """The commands of edits, the nodes they name, their attributes, or both
+    as plugs."""
+    command = _one_given(
+        flags,
+        "editCommand",
+        "referenceQuery: Only one editCommand option can be provided.",
+    )
+    if command is not None and command not in EDIT_COMMANDS.values():
+        raise RuntimeError(f"referenceQuery: '{command}' is not a valid edit type.")
+    holder = _one_given(
+        flags,
+        "onReferenceNode",
+        "'orn/onReferenceNode' can only be specified once with the referenceQuery "
+        "command",
+    )
+    flags = dict(flags, editCommand=command, onReferenceNode=holder)
     told = []
-    for command, edited, attributes in _edits(names, known, flags):
+    for text, edited, attributes in _edits_asked(names, name, flags):
         if flags.get("editStrings"):
-            told.append(command)
-        elif flags.get("editNodes"):
+            told.append(text)
+        elif not flags.get("editAttrs"):
             told += edited
-        else:
+        elif not flags.get("editNodes"):
             told += attributes
+        elif attributes:
+            told += [".".join(plug) for plug in zip(edited, attributes)]
+        else:
+            told += edited
     return told

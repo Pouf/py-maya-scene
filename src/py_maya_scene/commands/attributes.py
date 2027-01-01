@@ -9,23 +9,26 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..attribute_paths import leaf_name, path_name
 from ..binary import geometry as geo
 from ..binary.scene_chunks import ARRAY_SIZES, Xform, float32_or_infinity
+from ..data.node_types import PARENT_TYPES
 from ..models.attribute import _overlap
 from ..models.loading import placeholder
 from ..models.reference_values import Driven
+from ..resolvers.attribute_names import nice_added_name, nice_attribute_name
 from ..resolvers.attribute_specs import INT_KINDS, NUMBER_KINDS
 from ..resolvers.file_attributes import file_attribute_names, maya_year
 from ..resolvers.type_details import (
     AttributeDetails,
     attribute_details,
     attribute_order,
+    plugin_attributes,
 )
 from ..units import CONVERSION_TICKS, TICKS_PER_SECOND
 from .connections import CONVERSIONS, Plug, instanced, plug_at
-from .flags import check_flags, strings
+from .flags import check_flags, one_string, strings
+from .names import parses
 from .nodes import (
     absent_attributes,
     check_plug,
-    first_of,
     has_attribute,
     having,
     is_a,
@@ -33,6 +36,7 @@ from .nodes import (
     long_name,
     owner,
     per_instance,
+    plug_owners,
     spread,
     unaliased,
 )
@@ -41,6 +45,7 @@ if TYPE_CHECKING:
     from ..models.attribute import Attribute
     from ..models.node import Node
     from ..resolvers.attribute_specs import AttributeSpec
+    from ..storage.base import RecordFlags
     from .connections import Wiring
     from .names import Names
 
@@ -71,19 +76,12 @@ Seen = frozenset
 def _plug(names: Names, text: str) -> Attribute:
     """The attribute a command names as `node.attribute`."""
     node_name, _, attribute = text.partition(".")
+    if not parses(node_name):
+        raise TypeError(f"Object {text} is invalid")
     check_plug(text)
     node, path = owner(names, node_name, attribute)
     if attribute and not has_attribute(node, attribute):
         attribute = unaliased(node, attribute)
-    if attribute and node.is_transform and not has_attribute(node, attribute):
-        # Maya takes the attribute of the one shape that has it
-        shapes = [
-            c for c in node.children if c._is_shape and has_attribute(c, attribute)
-        ]
-        if len(shapes) > 1:
-            shapes = [c for c in shapes if not c.attr("intermediateObject").value]
-        if len(shapes) == 1:
-            node, path = shapes[0], f"{path}|{shapes[0].name}"
     if not attribute or not has_attribute(node, attribute):
         raise ValueError(f"No object matches name: {text}")
     short = node._short_name(attribute)
@@ -417,10 +415,11 @@ def within_limits(attribute: Attribute, value: Any) -> Any:
     for short, number in zip(
         spec.children or (spec.short_name,), value if several else [value]
     ):
-        if node.attr(f"m{short}e").value:
-            number = max(number, node.attr(f"m{short}l").value)
+        # The lower limit wins over a limit below it
         if node.attr(f"x{short}e").value:
             number = min(number, node.attr(f"x{short}l").value)
+        if node.attr(f"m{short}e").value:
+            number = max(number, node.attr(f"m{short}l").value)
         kept.append(number)
     if several:
         return type(value)(kept)
@@ -806,6 +805,8 @@ def _get_several(
     the other. Maya refuses plugs of different attributes and those of an
     attribute the file adds."""
     plugs = [_plug(wiring.names, word) for word in words]
+    if flags.get("multiIndices"):
+        return None
     first = plugs[0]
     for plug in plugs:
         spec = plug.spec
@@ -870,11 +871,15 @@ def elements_named(wiring: Wiring, name: str) -> list[str] | None:
 def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     check_flags("getAttr", flags, _GET_FLAGS)
     words = strings(spread(wiring.names, args))
-    if len(words) > 1:
-        return _get_several(wiring, words, flags)
     if not words:
         raise TypeError("Not enough objects for this command (expected at least 1).")
-    (name,) = words
+    # Maya passes over the nodes named among plugs
+    plugs = [w for w in words if "." in w or not wiring.names.find(w)]
+    if not plugs:
+        raise RuntimeError("No attribute was specified.")
+    if len(plugs) > 1:
+        return _get_several(wiring, plugs, flags)
+    (name,) = plugs
     if is_pattern(name.partition(".")[0]):
         raise ValueError(f"No object matches name: {name}")
     elements = elements_named(wiring, name)
@@ -897,10 +902,17 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
         wiring.time = float(flags["time"])
         try:
             return get_attr(
-                wiring, args, {k: v for k, v in flags.items() if k != "time"}
+                wiring, (name,), {k: v for k, v in flags.items() if k != "time"}
             )
         finally:
             wiring.time = None
+    if flags.get("type"):
+        return _type_name(attribute)
+    if flags.get("size"):
+        held = _held_size(wiring, attribute)
+        if held is not None:
+            return held
+        return len(_indices(wiring, attribute)) if attribute._is_array() else 1
     if flags.get("lock"):
         return locked(wiring, attribute)
     # A proxy answers for the plug it stands for. Maya 2022 tells whether
@@ -916,14 +928,7 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
     if flags.get("channelBox"):
         return attribute.channel_box
     if flags.get("settable"):
-        return _settable(wiring, attribute)
-    if flags.get("type"):
-        return _type_name(attribute)
-    if flags.get("size"):
-        held = _held_size(wiring, attribute)
-        if held is not None:
-            return held
-        return len(_indices(wiring, attribute)) if attribute._is_array() else 1
+        return settable(wiring, attribute)
     if flags.get("multiIndices"):
         return (_indices(wiring, attribute) or None) if attribute._is_array() else None
     if flags.get("asString"):
@@ -1067,7 +1072,7 @@ def locked(wiring: Wiring, attribute: Attribute) -> bool:
     return attribute.locked if stood is None else stood.locked
 
 
-def _settable(wiring: Wiring, attribute: Attribute) -> bool:
+def settable(wiring: Wiring, attribute: Attribute) -> bool:
     """Whether `setAttr` takes a value for the plug. A plug that holds one
     stays settable."""
     for _, source in _drivers(wiring, attribute):
@@ -1122,7 +1127,19 @@ _LIST_FLAGS = (
     "settable",
     "category",
     "multi",
+    "array",
+    "scalarAndArray",
+    "connectable",
+    "read",
+    "write",
 )
+# The filters of `listAttr` that hold for a plug and what is under it too
+_PLUG_FILTERS = frozenset(
+    "keyable scalar array scalarAndArray connectable read write settable "
+    "locked unlocked channelBox visible hasData userDefined string".split()
+)
+# Kinds of added data `listAttr -array` lists
+_ARRAY_KINDS = frozenset(("doubleArray", "vectorArray"))
 
 
 def _scalar(attribute: Attribute) -> bool:
@@ -1136,6 +1153,74 @@ def _scalar(attribute: Attribute) -> bool:
     return spec.kind in NUMBER_KINDS
 
 
+def _flags_of_elements(attribute: Attribute) -> list[RecordFlags]:
+    """The flags an attribute under a multi with no index has in the elements
+    the file gives them for."""
+    path = attribute._path
+    specs = attribute.node._specs()
+    if not any(index is None and specs[name].multi for name, index in path[:-1]):
+        return []
+    names = [name for name, _ in path]
+    found = []
+    for _, place in attribute._records():
+        if [name for name, _ in place] == names:
+            found.append(attribute.node.attr(path_name(place))._current_flags())
+    return found
+
+
+def _passes(
+    attribute: Attribute, flags: dict[str, Any], wiring: Callable[[], Wiring]
+) -> bool:
+    """Whether the filters of `listAttr` keep an attribute."""
+    node = attribute.node
+    if flags.get("userDefined"):
+        if node._added(attribute._path[0][0]) is None:
+            return False
+    if "string" in flags:
+        leaf = attribute._path[-1][0]
+        if not flags.get("shortNames"):
+            leaf = long_name(node, leaf)
+        if not any(fnmatchcase(leaf, p) for p in strings((flags["string"],))):
+            return False
+    details = _details(attribute)
+    if flags.get("visible") and details.hidden:
+        return False
+    # Flags of the attribute, whatever locks or drives the plug
+    if flags.get("settable") and not details.settable:
+        return False
+    if flags.get("connectable") and not details.connectable:
+        return False
+    if flags.get("read") and not details.readable:
+        return False
+    if flags.get("write") and not details.writable:
+        return False
+    elements = _flags_of_elements(attribute)
+    if flags.get("keyable") and not attribute.keyable:
+        if not any(element.keyable for element in elements):
+            return False
+    if bool(flags.get("locked")) != bool(flags.get("unlocked")):
+        state = attribute.locked or any(element.locked for element in elements)
+        if _is_proxy(attribute):
+            state = locked(wiring(), attribute)
+        if flags.get("locked") and not state:
+            return False
+        if flags.get("unlocked") and state:
+            return False
+    if flags.get("channelBox") and not attribute.channel_box:
+        if not any(element.channel_box for element in elements):
+            return False
+    spec = attribute.spec
+    numbers = flags.get("scalar") or flags.get("scalarAndArray")
+    arrays = flags.get("array") or flags.get("scalarAndArray")
+    if numbers or arrays:
+        is_array = details.array or (spec is not None and spec.kind in _ARRAY_KINDS)
+        if not (numbers and _scalar(attribute) or arrays and is_array):
+            return False
+    if flags.get("hasData") and spec is not None and spec.kind == "message":
+        return False
+    return True
+
+
 def _under(node: Node) -> dict[str, list[str]]:
     """The attributes under each attribute of a node in Maya's order, by
     short names, the attributes with no parent under an empty name."""
@@ -1147,24 +1232,56 @@ def _under(node: Node) -> dict[str, list[str]]:
     return found
 
 
+def _aliased(node: Node) -> dict[str, str]:
+    """The alias of each plug of a node that has one."""
+    return {target: alias for alias, target in node.aliases().items()}
+
+
+def _lists(
+    node: Node,
+    under: dict[str, list[str]],
+    short: str,
+    flags: dict[str, Any],
+    wiring: Callable[[], Wiring],
+    whole: bool = False,
+) -> bool:
+    """Whether the filters of `listAttr` keep an attribute or one under it,
+    unless `whole` only a multi whose elements the file does not tell and
+    those under it."""
+    spec = node._specs()[short]
+    made = spec.internal or (per_instance(node, short) and not spec.storable)
+    whole = whole or (spec.multi and made)
+    if whole and _passes(node.attr(short), flags, wiring):
+        return True
+    for child in under.get(short, []):
+        if _lists(node, under, child, flags, wiring, whole):
+            return True
+    return False
+
+
 def _list_plug(
-    wiring: Wiring, node: Node, start: Attribute, flags: dict[str, Any]
+    wiring: Wiring,
+    start: Attribute,
+    under: dict[str, list[str]],
+    aliases: dict[str, str],
+    flags: dict[str, Any],
 ) -> list[str]:
     """`listAttr` of a plug, the attribute then those under it. With
     `multi` a multi gives its elements, those the file sets or connects,
     each by its alias when it has one. A name is the multis the attribute
-    is in, then its own."""
+    is in, then its own. `under` is what `_under` gives of its node and
+    `aliases` the alias of each plug that has one."""
+    node = start.node
     specs = node._specs()
-    under = _under(node)
     short_names = bool(flags.get("shortNames"))
-    aliases = {target: alias for alias, target in node.aliases().items()}
     listed: list[str] = []
 
     def label(short: str) -> str:
         return short if short_names else long_name(node, short)
 
     def element(path: str, shown: list[str], whole: list[str], short: str) -> None:
-        listed.append(aliases.get(".".join(whole), ".".join(shown)))
+        if _passes(node.attr(path), flags, lambda: wiring):
+            listed.append(aliases.get(".".join(whole), ".".join(shown)))
         if not specs[short].multi:
             shown, whole = shown[:-1], whole[:-1]
         for child in under.get(short, []):
@@ -1231,71 +1348,55 @@ def list_attr(
     check_flags("listAttr", flags, _LIST_FLAGS)
     words = strings(args)
     if any("." in word for word in words):
-        if set(flags) - {"multi", "shortNames"}:
+        if set(flags) - {"multi", "shortNames"} - _PLUG_FILTERS:
             raise NotImplementedError(f"listAttr of a plug with {sorted(flags)}")
         found = []
         for word in words:
             if "." not in word:
                 raise NotImplementedError("listAttr of plugs and nodes")
             # Every element, as with no index
-            start = _plug(wiring().names, word.replace("[*]", ""))
-            found += _list_plug(wiring(), start.node, start, flags)
+            plain = word.replace("[*]", "")
+            owners, parts = plug_owners(names, plain)
+            if parts and not has_attribute(owners[0][0], plain.partition(".")[2]):
+                raise NotImplementedError(f"listAttr of the component {word}")
+            start = _plug(names, plain)
+            node = start.node
+            found += _list_plug(wiring(), start, _under(node), _aliased(node), flags)
         return found or None
     nodes = []
     for name in words:
         nodes += names.pick(name)
     if flags.get("multi"):
-        if set(flags) - {"multi", "shortNames", "string"} or "string" not in flags:
-            # Maya lists the elements its session made, which no file tells
-            raise NotImplementedError("listAttr multi of every attribute")
+        handled = ("multi", "shortNames", *_PLUG_FILTERS)
+        check_flags("listAttr -multi", flags, handled)
         found = []
         for node, _ in nodes:
-            for short in _under(node).get("", []):
-                shown = long_name(node, short)
-                if not any(fnmatchcase(shown, p) for p in strings((flags["string"],))):
+            under = _under(node)
+            aliases = _aliased(node)
+            for short in under.get("", []):
+                if not _lists(node, under, short, flags, wiring, True):
                     continue
-                found += _list_plug(wiring(), node, node.attr(short), flags)
+                if "string" not in flags:
+                    if _lists(node, under, short, flags, wiring):
+                        # Maya lists those its session made, no file tells them
+                        raise NotImplementedError(
+                            f"listAttr multi of {node.name}, with {short}"
+                        )
+                found += _list_plug(wiring(), node.attr(short), under, aliases, flags)
         return found or None
-    patterns = strings((flags["string"],)) if "string" in flags else []
     categories = strings((flags["category"],)) if "category" in flags else []
     found = []
     for node, _ in nodes:
-        added = set(node._added_names.values())
         # Maya lists an attribute that has an alias by it
-        aliases = {target: alias for alias, target in node.aliases().items()}
+        aliases = _aliased(node)
         for shown, path in _listed(node):
-            if flags.get("userDefined") and path.split(".")[0] not in added:
-                continue
-            leaf = shown.rpartition(".")[2]
-            if patterns and not any(fnmatchcase(leaf, p) for p in patterns):
-                continue
             attribute = node.attr(path)
-            if flags.get("visible") and _details(attribute).hidden:
-                continue
-            if flags.get("settable") and not _details(attribute).settable:
-                # A flag of the attribute, whatever locks or drives the plug
-                continue
             if categories:
                 # The categories the file gives, Maya's own are not known
                 made = node._added(path.rpartition(".")[2])
                 if made is None or not set(categories) & set(made.categories):
                     continue
-            if flags.get("keyable") and not attribute.keyable:
-                continue
-            if flags.get("locked") or flags.get("unlocked"):
-                state = attribute.locked
-                if _is_proxy(attribute):
-                    state = locked(wiring(), attribute)
-                if flags.get("locked") and not state:
-                    continue
-                if flags.get("unlocked") and state:
-                    continue
-            if flags.get("channelBox") and not attribute.channel_box:
-                continue
-            if flags.get("scalar") and not _scalar(attribute):
-                continue
-            spec = attribute.spec
-            if flags.get("hasData") and spec is not None and spec.kind == "message":
+            if not _passes(attribute, flags, wiring):
                 continue
             alias = aliases.get(shown)
             if flags.get("shortNames"):
@@ -1324,7 +1425,7 @@ def _queried(node: Node, name: str) -> Attribute | None:
         parent = None
         for part in name.split("."):
             short = node._short_name(part)
-            if parent is not None and specs[short].parent != parent:
+            if specs[short].parent != parent:
                 return None
             parent = short
     return node.attr(name)
@@ -1422,12 +1523,30 @@ def _attribute_type(node: Node, spec: AttributeSpec, details: AttributeDetails) 
     return "typed"
 
 
-_QUERY_FLAGS = (
-    "node",
+# `attributeQuery` flags of one relation, one name and one value. Of several
+# names Maya gives the first of these
+_QUERY_LISTS = ("listParent", "listChildren", "listSiblings")
+_QUERY_NAMES = ("shortName", "longName", "niceName", "attributeType", "categories")
+_QUERY_LIMITS = {
+    "minimum": ("min", "min value"),
+    "maximum": ("max", "max value"),
+    "softMin": ("softMin", "soft min value"),
+    "softMax": ("softMax", "soft max value"),
+    "range": ("range", "both a min and a max value"),
+    "softRange": ("softRange", "both a soft min and a soft max value"),
+}
+_QUERY_VALUES = (*_QUERY_LIMITS, "listEnum", "listDefault", "numberOfChildren")
+# The limits each flag asks the existence of
+_QUERY_EXIST = {
+    "minExists": ("minimum",),
+    "maxExists": ("maximum",),
+    "rangeExists": ("minimum", "maximum"),
+    "softMinExists": ("softMin",),
+    "softMaxExists": ("softMax",),
+    "softRangeExists": ("softMin", "softMax"),
+}
+_QUERY_STATES = (
     "exists",
-    "longName",
-    "shortName",
-    "attributeType",
     "multi",
     "keyable",
     "channelBox",
@@ -1437,132 +1556,178 @@ _QUERY_FLAGS = (
     "writable",
     "connectable",
     "usedAsFilename",
-    "enum",
-    "numberOfChildren",
-    "range",
-    "softRange",
     "usedAsColor",
-    "listParent",
-    "listChildren",
-    "listEnum",
-    "listDefault",
-    "minExists",
-    "maxExists",
-    "minimum",
-    "maximum",
-    "softMinExists",
-    "softMaxExists",
-    "softMin",
-    "softMax",
+    "enum",
+    "message",
     "indexMatters",
-    "niceName",
-    "categories",
+    "internal",
+    "internalGet",
+    "internalSet",
+    "cachedInternally",
 )
+_QUERY_WHERE = ("node", "type", "typeExact")
+
+
+def _node_asked(names: Names, flags: dict[str, Any]) -> tuple[Node, bool]:
+    """The node `attributeQuery` asks of, or a node of the type it names,
+    and whether it asks of the type."""
+    node = None
+    if "node" in flags:
+        word = str(flags["node"])
+        if is_pattern(word):
+            raise NotImplementedError(f"attributeQuery of the nodes of {word}")
+        found = []
+        if word:
+            try:
+                found = plug_owners(names, word)[0]
+            except ValueError:
+                pass
+        if len(found) != 1:
+            reason = "More than one object matches" if found else "No object matches"
+            raise TypeError(f"{reason} name: {word}")
+        node = found[0][0]
+    asked = flags.get("type", flags.get("typeExact"))
+    if asked is None:
+        if node is None:
+            raise RuntimeError("No nodes or node types specified.")
+        return node, False
+    if asked not in PARENT_TYPES:
+        raise RuntimeError("Unable to find specified node type.")
+    return names.scene._type_node(asked), True
 
 
 def attribute_query(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
-    check_flags("attributeQuery", flags, _QUERY_FLAGS)
-    (name,) = strings(args)
-    if "node" not in flags:
-        raise NotImplementedError("attributeQuery without node")
-    (word,) = first_of(names, (flags["node"],))
-    node, _ = names.one(word)
+    known = (*_QUERY_LISTS, *_QUERY_NAMES, *_QUERY_VALUES, *_QUERY_EXIST)
+    check_flags("attributeQuery", flags, (*known, *_QUERY_STATES, *_QUERY_WHERE))
+    name = one_string(args)
+    asked = [flag for flag in flags if flag not in _QUERY_WHERE]
+    lists = [flag for flag in _QUERY_LISTS if flag in asked]
+    values = [flag for flag in _QUERY_VALUES if flag in asked]
+    states = [flag for flag in _QUERY_STATES if flag in asked]
+    if not asked:
+        raise RuntimeError("No information was requested.")
+    if len(values) > 1 or (values and (lists or states)):
+        raise RuntimeError("Only boolean flags can be combined.")
+    if len(lists) > 1:
+        raise RuntimeError("ls|lc|lp flags cannot be combined.")
+    node, of_type = _node_asked(names, flags)
+    if not has_attribute(node, name):
+        name = unaliased(node, name)
     attribute = _queried(node, name)
-    if flags.get("exists"):
-        return attribute is not None
     spec = None if attribute is None else attribute.spec
     if attribute is None or spec is None:
+        if "exists" in asked:
+            return False
         raise RuntimeError("Attribute name not recognized.")
+    if of_type and node._added(spec.short_name) is not None:
+        return False
+    if lists:
+        return _related(node, spec, lists[0])
+    if "listEnum" in asked:
+        enum_names = _details(attribute).enum_names
+        return None if enum_names is None else [enum_names]
+    if "numberOfChildren" in asked:
+        return [len(spec.children)] if spec.children else None
+    for flag in _QUERY_NAMES:
+        if flag in asked:
+            return _named(attribute, spec, flag)
+    if "listDefault" in asked:
+        return default_values(attribute)
+    limits = _limits(attribute)
+    if values:
+        return _limit_asked(limits, spec, values[0])
+    # Every state asked has to hold
+    held = True
+    for flag in states:
+        held = _state(attribute, spec, flag) and held
+    for flag, needed in _QUERY_EXIST.items():
+        if flag in asked:
+            held = held and all(limits.get(limit) is not None for limit in needed)
+    return held
+
+
+def _related(node: Node, spec: AttributeSpec, flag: str) -> list[str] | None:
+    """The parent, the children or the siblings of an attribute."""
+    if flag == "listChildren":
+        children = spec.children
+    elif spec.parent is None:
+        return None
+    elif flag == "listParent":
+        children = (spec.parent,)
+    else:
+        siblings = node._specs()[spec.parent].children
+        children = tuple(name for name in siblings if name != spec.short_name)
+    return [long_name(node, child) for child in children] or None
+
+
+def _named(attribute: Attribute, spec: AttributeSpec, flag: str) -> Any:
+    """A name, the type or the categories of an attribute."""
+    node = attribute.node
+    added = node._added(spec.short_name)
+    if flag == "shortName":
+        return spec.short_name
+    long = long_name(node, spec.short_name)
+    if flag == "longName":
+        return long
+    if flag == "attributeType":
+        return _attribute_type(node, spec, _details(attribute))
+    if flag == "niceName":
+        if added is None:
+            return nice_attribute_name(node.type, long)
+        return added.nice_name or nice_added_name(long)
+    if added is not None:
+        return list(added.categories)
+    if spec.short_name in plugin_attributes(node.type, node.scene.version):
+        raise NotImplementedError("attributeQuery of categories a plugin gives")
+    return []
+
+
+def _state(attribute: Attribute, spec: AttributeSpec, flag: str) -> bool:
+    """What a flag of `attributeQuery` that answers yes or no tells."""
+    node = attribute.node
     added = node._added(spec.short_name)
     details = _details(attribute)
-    if flags.get("longName"):
-        return long_name(node, spec.short_name)
-    if flags.get("shortName"):
-        return spec.short_name
-    if flags.get("attributeType"):
-        return _attribute_type(node, spec, details)
-    if flags.get("multi"):
-        return spec.multi
-    if flags.get("keyable"):
-        return spec.keyable
-    if flags.get("channelBox"):
-        return spec.channel_box
-    if flags.get("hidden"):
-        return details.hidden
-    if flags.get("storable"):
-        return spec.storable
-    if flags.get("readable"):
-        return details.readable
-    if flags.get("writable"):
-        return details.writable
-    if flags.get("connectable"):
-        return details.connectable
-    if flags.get("usedAsFilename"):
+    if flag == "usedAsFilename":
         if added is not None:
             return added.used_as_filename
         return spec.short_name in file_attribute_names(node.type)
-    if flags.get("usedAsColor"):
-        return details.used_as_color
-    if flags.get("indexMatters"):
-        return not details.indexless
-    if flags.get("niceName") or flags.get("categories"):
-        if added is None or (flags.get("niceName") and added.nice_name is None):
-            # A name Maya makes from the long name, categories of its own
-            raise NotImplementedError(
-                "attributeQuery of a name or categories Maya gives"
-            )
-        return added.nice_name if flags.get("niceName") else list(added.categories)
-    if flags.get("listParent"):
-        if spec.parent is None:
-            return None
-        return [long_name(node, spec.parent)]
-    if flags.get("listChildren"):
-        children = [long_name(node, child) for child in spec.children]
-        return children or None
-    if flags.get("listEnum"):
-        return None if details.enum_names is None else [details.enum_names]
-    if flags.get("enum"):
+    if flag == "enum":
         return _attribute_type(node, spec, details) == "enum"
-    if flags.get("numberOfChildren"):
-        return [len(spec.children)] if spec.children else None
-    if flags.get("listDefault"):
-        return default_values(attribute)
-    limits = _limits(attribute)
-    exists = {
-        "minExists": "minimum",
-        "maxExists": "maximum",
-        "softMinExists": "softMin",
-        "softMaxExists": "softMax",
+    if flag == "cachedInternally" or (flag.startswith("internal") and spec.internal):
+        raise NotImplementedError(f"attributeQuery {flag} of {attribute.name}")
+    states = {
+        "exists": True,
+        "multi": spec.multi,
+        "keyable": spec.keyable,
+        "channelBox": spec.channel_box,
+        "hidden": details.hidden,
+        "storable": spec.storable,
+        "readable": details.readable,
+        "writable": details.writable,
+        "connectable": details.connectable,
+        "usedAsColor": details.used_as_color,
+        "message": spec.kind == "message",
+        "indexMatters": not details.indexless,
     }
-    for flag, limit in exists.items():
-        if flags.get(flag):
-            return limits.get(limit) is not None
-    for flag, low, high in (
-        ("range", "minimum", "maximum"),
-        ("softRange", "softMin", "softMax"),
-    ):
-        if not flags.get(flag):
-            continue
-        lowest, highest = limits.get(low), limits.get(high)
-        if lowest is None or highest is None:
-            if flag == "softRange":
-                raise NotImplementedError("attributeQuery softRange with no limits")
-            raise RuntimeError(
-                "Can only query -range for attributes with both a min and a max value."
-            )
-        return [*lowest, *highest]
-    words = {"minimum": "min", "maximum": "max", "softMin": "soft min"}
-    for flag in exists.values():
-        if not flags.get(flag):
-            continue
-        if limits.get(flag) is not None:
-            return limits[flag]
-        if spec.kind not in NUMBER_KINDS and not spec.children:
-            # Text and data have no limit to ask
-            return None
-        asked = words.get(flag, "soft max")
-        short = asked.replace("soft m", "softM")
-        raise RuntimeError(
-            f"Can only query -{short} for attributes with a {asked} value."
+    return states.get(flag, False)
+
+
+def _limit_asked(
+    limits: dict[str, list[float] | None], spec: AttributeSpec, flag: str
+) -> list[float] | None:
+    """A limit or both of a range."""
+    if flag in ("range", "softRange"):
+        low, high = (
+            ("minimum", "maximum") if flag == "range" else ("softMin", "softMax")
         )
-    raise NotImplementedError("attributeQuery with none of its handled flags")
+        lowest, highest = limits.get(low), limits.get(high)
+        if lowest is not None and highest is not None:
+            return [*lowest, *highest]
+    elif limits.get(flag) is not None:
+        return limits[flag]
+    elif spec.kind not in NUMBER_KINDS and not spec.children:
+        # Text and data have no limit to ask
+        return None
+    short, needed = _QUERY_LIMITS[flag]
+    what = needed if needed.startswith("both") else f"a {needed}"
+    raise RuntimeError(f"Can only query -{short} for attributes with {what}.")

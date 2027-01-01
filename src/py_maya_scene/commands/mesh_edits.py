@@ -4,6 +4,7 @@ Measured in Maya 2022 and 2025."""
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +13,7 @@ from ..binary.scene_chunks import float32_or_infinity
 from ..binary.scene_chunks import float32_or_infinity as rounded
 from .component_sets import check_groups, groups_of, renew
 from .components import (
+    component_of,
     components,
     holder_name,
     is_component,
@@ -19,7 +21,14 @@ from .components import (
     points_named,
 )
 from .edits import set_attr
-from .flags import check_flags, check_no_history, single, strings
+from .flags import (
+    COMMAND_ERROR,
+    FAILED,
+    check_flags,
+    check_no_history,
+    single,
+    strings,
+)
 from .geometry import (
     _shape_named,
     keep_colours,
@@ -29,7 +38,7 @@ from .geometry import (
     stored,
 )
 from .mesh_queries import converted, meshes_of
-from .polygons import Draft, hard_borders, looks, vertex_normals
+from .polygons import Draft, _renumbered, hard_borders, looks, vertex_normals
 from .transforms import dot, inverse, parent_matrix, point, unit
 
 if TYPE_CHECKING:
@@ -38,6 +47,8 @@ if TYPE_CHECKING:
     from ..models.node import Node
     from .components import Components, Counts
     from .connections import Wiring
+
+log = logging.getLogger(__name__)
 
 # What Maya answers an edit of a mesh whose shape is locked
 LOCKED_MESH = (
@@ -206,7 +217,7 @@ def move_vertex(
     _, path, parts = one_mesh(wiring, args)
     node = _mesh_with_sets(wiring, path, "polyMoveVertex")
     if node.locked:
-        raise RuntimeError(LOCKED_MESH)
+        raise RuntimeError(f"{LOCKED_MESH}\n{FAILED.format('polyMoveVertex')}")
     mesh = stored(wiring, node)
     assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
     vertices: set[int] = set()
@@ -401,7 +412,7 @@ def color_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
         return [name]
     if name not in names:
         if flags.get("currentColorSet"):
-            raise RuntimeError("Maya command error")
+            raise RuntimeError(COMMAND_ERROR)
         raise RuntimeError("Specified color set does not exist on the polygonal object")
     position = names.index(name)
     index = sets.indices[name]
@@ -487,6 +498,8 @@ def uv_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
         sets.write(listed, sets.mesh.current_uv)
         return [name]
     if name not in names:
+        if flags.get("edit") and flags.get("currentUVSet"):
+            return None
         raise RuntimeError(f"UV set {name} does not exist.")
     position = names.index(name)
     index = sets.indices[name]
@@ -558,54 +571,106 @@ def _corners(mesh: geo.Mesh, word: str) -> list[int]:
     return corners
 
 
+def _mean_colour(held: list[list[float]], word: str) -> list[float]:
+    """The colour of a vertex from those of its corners, as 32 bit floats,
+    zero with none."""
+    colour = [0.0, 0.0, 0.0, 0.0]
+    if not held:
+        return colour
+    found = [[float32_or_infinity(v) for v in one] for one in held]
+    if any(other != found[0] for other in found):
+        raise NotImplementedError(
+            f"polyColorPerVertex query of {word}, its corners differ"
+        )
+    for axis in range(4):
+        total = 0.0
+        for other in found:
+            total = float32_or_infinity(total + other[axis])
+        colour[axis] = float32_or_infinity(total / len(found))
+    return colour
+
+
 def color_per_vertex(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> Any:
     """Colour the vertices of a mesh with no history in its current colour
-    set, made when there is none, or with `query` the colour of a vertex."""
-    check_flags(
-        "polyColorPerVertex", flags, ("query", "colorRGB", "alpha", "notUndoable")
-    )
+    set, made when there is none, `remove` their colours, or with `query`
+    the colours of vertices."""
+    handled = ("query", "colorRGB", "alpha", "notUndoable", "remove")
+    check_flags("polyColorPerVertex", flags, handled)
     word = single("polyColorPerVertex", args)
     node = _mesh_with_sets(wiring, word.partition(".")[0], "polyColorPerVertex")
     sets = _Sets(wiring, node, False)
-    mesh = sets.mesh
-    corners = _corners(mesh, word)
     # None for the whole mesh
     chosen: list[int] | None = points_named(wiring, [word])
-    if chosen is not None and len(chosen) * 3 == len(mesh.points):
+    if chosen is not None and len(chosen) * 3 == len(sets.mesh.points):
         chosen = None
-    listed = list(mesh.colour_sets)
     if flags.get("query"):
-        if chosen is None or len(chosen) != 1:
-            raise NotImplementedError(f"polyColorPerVertex query of {word}")
-        if not listed:
-            raise RuntimeError("No components were found to query.")
-        _, _, colours, ids = listed[mesh.current_colour]
-        found = []
-        for position, vertex in enumerate(corners):
-            if vertex == chosen[0] and ids and ids[position] >= 0:
-                start = ids[position] * 4
-                found.append(
-                    [float32_or_infinity(v) for v in colours[start : start + 4]]
-                )
-        colour = [0.0, 0.0, 0.0, 0.0]
-        if found:
-            if any(other != found[0] for other in found):
-                raise NotImplementedError(
-                    f"polyColorPerVertex query of {word}, its corners differ"
-                )
-            # Maya sums the corners and divides as 32 bit floats
-            for axis in range(4):
-                total = 0.0
-                for other in found:
-                    total = float32_or_infinity(total + other[axis])
-                colour[axis] = float32_or_infinity(total / len(found))
+        return _colours_of(sets.mesh, word, chosen, flags)
+    if flags.get("remove"):
+        _remove_colours(sets, word, chosen)
+        return None
+    _colour(sets, word, chosen, flags)
+    return None
+
+
+def _colours_of(
+    mesh: geo.Mesh, word: str, chosen: list[int] | None, flags: dict[str, Any]
+) -> list[float]:
+    """The colours of vertices, or their alphas, each the mean of its corners."""
+    if chosen is None:
+        raise NotImplementedError(f"polyColorPerVertex query of {word}")
+    if not mesh.colour_sets:
+        raise RuntimeError("No components were found to query.")
+    _, _, colours, ids = mesh.colour_sets[mesh.current_colour]
+    held: dict[int, list[list[float]]] = {}
+    wanted = set(chosen)
+    for corner, number in zip(_corners(mesh, word), ids):
+        if number >= 0 and corner in wanted:
+            colour = list(colours[number * 4 : number * 4 + 4])
+            held.setdefault(corner, []).append(colour)
+    told: list[float] = []
+    for vertex in chosen:
+        colour = _mean_colour(held.get(vertex, []), word)
         if flags.get("colorRGB"):
-            return colour[:3]
-        if flags.get("alpha"):
-            return [colour[3]]
-        raise NotImplementedError(f"polyColorPerVertex query of {sorted(flags)}")
+            told += colour[:3]
+        elif flags.get("alpha"):
+            told.append(colour[3])
+        else:
+            raise NotImplementedError(f"polyColorPerVertex -query of {sorted(flags)}")
+    return told
+
+
+def _remove_colours(sets: _Sets, word: str, chosen: list[int] | None) -> None:
+    mesh = sets.mesh
+    if not mesh.colour_sets:
+        raise RuntimeError(COMMAND_ERROR)
+    names = sets.wiring.names
+    if is_component(names, word):
+        kind = component_of(names, word)[2]
+        if kind == "e":
+            log.warning("No vertex or vertex-face components were selected.")
+            raise RuntimeError(COMMAND_ERROR)
+        if kind != "vtx":
+            raise NotImplementedError(f"polyColorPerVertex -remove of {word}")
+    corners = _corners(mesh, word)
+    listed = list(mesh.colour_sets)
+    name, representation, colours, ids = listed[mesh.current_colour]
+    gone = set(corners if chosen is None else chosen)
+    left = []
+    for vertex, number in zip(corners, ids or [-1] * len(corners)):
+        left.append(-1 if vertex in gone else number)
+    kept, left = _renumbered(colours, 4, left, by_use=True)
+    listed[mesh.current_colour] = (name, representation, kept, left if kept else [])
+    sets.write(listed, mesh.current_colour)
+
+
+def _colour(
+    sets: _Sets, word: str, chosen: list[int] | None, flags: dict[str, Any]
+) -> None:
+    mesh = sets.mesh
+    corners = _corners(mesh, word)
+    listed = list(mesh.colour_sets)
     if flags.get("colorRGB") is None:
         raise NotImplementedError("polyColorPerVertex with no colorRGB")
     given = [float(v) for v in flags["colorRGB"]]
@@ -659,4 +724,3 @@ def color_per_vertex(
     listed[current] = (name, representation, colours, ids)
     sets.mesh = hard_borders(mesh)
     sets.write(listed, current)
-    return None

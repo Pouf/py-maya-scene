@@ -21,13 +21,15 @@ from ..resolvers.type_details import attribute_order
 from ..units import frames_per_second, round_half_away, scene_value
 from .animx import Key, auto_tangent, evaluate, flat_tangent
 from .connections import key_plug
-from .flags import check_flags, strings
+from .flags import check_flags, several, strings
 from .nodes import (
     check_plug,
     has_attribute,
+    having,
     indexed,
     is_a,
     long_name,
+    owner,
     unaliased,
 )
 
@@ -370,11 +372,11 @@ def _inside(
     return True
 
 
-def _with_shapes(node: Node) -> list[Node]:
-    """A node, and under a transform the shapes right below it, the
+def _with_shapes(node: Node, shapes: bool = True) -> list[Node]:
+    """A node, and under a transform with `shapes` those right below it, the
     intermediate ones too, whose plugs the key commands take with its own."""
     found = [node]
-    if node.is_transform:
+    if shapes and node.is_transform:
         for child in node.children:
             if child._is_shape:
                 found.append(child)
@@ -393,12 +395,19 @@ def _leaves(attribute: Attribute) -> list[Attribute]:
     return [node.attr(child) for child in spec.children]
 
 
+def _has(node: Node, attribute: str) -> bool:
+    return has_attribute(node, attribute) and indexed(node, attribute)
+
+
 def nodes_named(names: Names, word: str) -> list[Node]:
     """The nodes a word of a key command names, several for a pattern, from
-    the last one when it names a plug (`ctrl*.tx`), those that have it. A
-    shape goes with its transform when the pattern names both."""
+    the last one when it names a plug (`ctrl*.tx`), those that have it, all
+    those of one name included. A shape goes with its transform when the
+    pattern names both."""
     name, dot, attribute = word.partition(".")
-    found = [node for node, _ in names.pick(name)]
+    # Of the nodes that share a name, those that have the plug
+    holders = having(names, name, attribute) if dot else []
+    found = [node for node, _ in holders or names.pick(name)]
     if len(found) == 1:
         return found
     ids = {id(node) for node in found}
@@ -407,7 +416,7 @@ def nodes_named(names: Names, word: str) -> list[Node]:
         if not (node._is_shape and id(node.parent) in ids):
             kept.append(node)
     if dot:
-        kept = [node for node in reversed(kept) if has_attribute(node, attribute)]
+        kept = [node for node in reversed(kept) if _has(node, attribute)]
     return kept
 
 
@@ -416,15 +425,18 @@ def plugs_of(
 ) -> list[Attribute]:
     """The plugs a key command names. With `attribute`, the plugs of those
     names on each node and on the shapes right under it, a name none of
-    them has left out as Maya does. `twice` gives a plug only a shape has
+    them has left out as Maya does. With `shape` off the shapes only answer
+    for a name the node does not have. `twice` gives a plug only a shape has
     two times, as `setKeyframe` counts it."""
-    given = flags.get("attribute")
-    attributes = [given] if isinstance(given, str) else list(given or [])
+    shapes = bool(flags.get("shape", True))
+    attributes = several(flags.get("attribute"))
     found: list[Attribute] = []
     for word in words:
         node_name, dot, attribute = word.partition(".")
         nodes = nodes_named(names, word)
         if dot:
+            if len(nodes) == 1:
+                nodes = [owner(names, node_name, attribute)[0]]
             for node in nodes:
                 found += _leaves(node.attr(attribute))
             continue
@@ -433,12 +445,12 @@ def plugs_of(
         for node in nodes:
             for name in attributes:
                 own = has_attribute(node, str(name))
-                for holder in _with_shapes(node):
+                for holder in _with_shapes(node, shapes or not own):
                     if not has_attribute(holder, str(name)):
                         continue
                     plugs = _leaves(holder.attr(str(name)))
                     found += plugs
-                    if twice and not own:
+                    if twice and shapes and not own:
                         found += plugs
     return found
 
@@ -454,7 +466,8 @@ def curves_named(
         words = []
         for plug in plugs_of(names, strings(args), flags):
             words.append(_plug_name(names, plug))
-    found = curves_of(wiring, words, unlocked)
+    shapes = bool(flags.get("shape", True))
+    found = curves_of(wiring, words, unlocked, shapes=shapes)
     if flags.get("float") is not None or flags.get("index") is not None:
         return found
     kept = []
@@ -472,45 +485,47 @@ def _plug_name(names: Names, plug: Attribute) -> str:
 
 
 def curves_of(
-    wiring: Wiring, words: list[str], unlocked: bool = False, ordered: bool = True
+    wiring: Wiring,
+    words: list[str],
+    unlocked: bool = False,
+    ordered: bool = True,
+    shapes: bool = True,
 ) -> list[Curve]:
     """The curves named, or driving the plugs named. A node named alone
-    means its keyable plugs, and under a transform those of its shapes
-    after them. `unlocked` leaves out the curves of locked plugs, as
-    `keyframe` does. Without `ordered` the curves of a node come in any
+    means its keyable plugs, and under a transform with `shapes` those of
+    its shapes after them. `unlocked` leaves out the curves of locked plugs,
+    as `keyframe` does. Without `ordered` the curves of a node come in any
     order."""
     names = wiring.names
     found = []
     for word in words:
-        node_name, dot, _ = word.partition(".")
+        node_name, dot, asked = word.partition(".")
         nodes = nodes_named(names, word)
         if len(nodes) != 1:
-            # A pattern, which may name a curve and the node it drives
-            several = [f"{names.name(node)}{word[len(node_name) :]}" for node in nodes]
-            curves = {}
-            for curve in curves_of(wiring, several, unlocked, ordered):
-                curves.setdefault(id(curve.node), curve)
-            found += curves.values()
+            each = [f"{names.name(node)}{word[len(node_name) :]}" for node in nodes]
+            found += curves_of(wiring, each, unlocked, ordered, shapes)
             continue
         node = nodes[0]
-        if not dot and is_a(node, "animCurve"):
+        if dot:
+            node = owner(names, node_name, asked)[0]
+        elif is_a(node, "animCurve"):
             found.append(Curve(node))
             continue
-        asked = word.partition(".")[2]
-        if dot:
-            check_plug(word)
-        if dot and not has_attribute(node, asked):
-            asked = unaliased(node, asked)
-        if dot and not (has_attribute(node, asked) and indexed(node, asked)):
-            raise ValueError(f"No object matches name: {word}")
         wanted = set()
         if dot:
+            check_plug(word)
+            if not has_attribute(node, asked):
+                asked = unaliased(node, asked)
+            if not (has_attribute(node, asked) and indexed(node, asked)):
+                raise ValueError(f"No object matches name: {word}")
             wanted.add(long_name(node, asked))
             spec = node.attr(asked).spec
             # The keys of a compound are those of its children
             for child in spec.children if spec is not None else ():
                 wanted.add(long_name(node, child))
-        holders = [node] if dot else _with_shapes(node)
+        if not (dot or shapes) and node._is_shape:
+            continue
+        holders = [node] if dot else _with_shapes(node, shapes)
         for holder in holders:
             driving = _driving(wiring, holder, word, wanted if dot else None, unlocked)
             if len(driving) > 1 and ordered:
@@ -527,7 +542,11 @@ def curves_of(
                     driving = _by_compound(wiring, holder, driving)
             for _, curve_node in driving:
                 found.append(Curve(curve_node))
-    return found
+    # A curve named twice, or with the node it drives, counts once
+    once: dict[int, Curve] = {}
+    for curve in found:
+        once.setdefault(id(curve.node), curve)
+    return list(once.values())
 
 
 def _by_compound(
@@ -610,33 +629,20 @@ def _place(places: dict[str, int], attribute: str) -> tuple[int, str]:
 
 
 def key_range(given: Any) -> tuple[float, float]:
-    """A range of keys, as one number, two, or Maya's text with a colon,
-    open on a side that names no number."""
-    while isinstance(given, (list, tuple)) and len(given) == 1:
+    """A range of keys, one number or two, open on a side that is None. Maya
+    takes the ends in any order."""
+    if isinstance(given, list):
+        if len(given) > 1:
+            raise NotImplementedError(f"keys picked by {given!r}")
         given = given[0]
-    if isinstance(given, (int, float)):
-        return float(given), float(given)
-    if isinstance(given, str):
-        low, colon, high = given.partition(":")
-        if not colon:
-            return float(low), float(low)
-        return (float(low) if low else -math.inf, float(high) if high else math.inf)
-    if len(given) != 2 or isinstance(given[0], (list, tuple)):
-        raise NotImplementedError(f"keys picked by {given!r}")
-    return float(given[0]), float(given[1])
-
-
-def _several(given: Any) -> list[Any]:
-    """What a flag that can be used several times is given each time."""
-    if isinstance(given, (list, tuple)):
-        if all(isinstance(item, (list, tuple)) for item in given):
-            return list(given)
-    return [given]
+    low = -math.inf if given[0] is None else float(given[0])
+    high = math.inf if given[-1] is None else float(given[-1])
+    return min(low, high), max(low, high)
 
 
 def in_ranges(places: list[int], given: Any) -> list[int]:
     """The places of keys that an `index` flag keeps."""
-    ranges = [key_range(one) for one in _several(given)]
+    ranges = [key_range(one) for one in several(given)]
     return [i for i in places if any(low <= i <= high for low, high in ranges)]
 
 
@@ -646,11 +652,11 @@ def check_ranges(command: str, flags: dict[str, Any]) -> None:
     if flags.get("index") is not None:
         if flags.get("time") is not None or flags.get("float") is not None:
             raise RuntimeError(f"{command}Cannot specify both an index and a time")
-        ranges = [key_range(one) for one in _several(flags["index"])]
+        ranges = [key_range(one) for one in several(flags["index"])]
         if len(ranges) > 1 and any(low != high for low, high in ranges):
             raise RuntimeError(f"{command}Invalid argument for flag '-index'")
     if flags.get("time") is not None and not flags.get("eval"):
-        ranges = [key_range(one) for one in _several(flags["time"])]
+        ranges = [key_range(one) for one in several(flags["time"])]
         if len(ranges) > 1 and any(low != high for low, high in ranges):
             raise RuntimeError(
                 f"{command}Cannot specify more than one range with flag '-time'"
@@ -697,6 +703,8 @@ _KEYFRAME_FLAGS = (
     "name",
     "selected",
     "attribute",
+    "shape",
+    "tickDrawSpecial",
 )
 
 
@@ -714,16 +722,22 @@ def keyframe_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
     check_flags("keyframe", flags, _KEYFRAME_FLAGS)
     if flags.get("selected") is True:
         flags = dict(flags, selected=wiring.selected_keys)
+    asked = [flag for flag in _KEYFRAME_ANSWERS if flags.get(flag)]
+    changes = {"timeChange", "floatChange", "valueChange"}.intersection(asked)
+    if flags.get("keyframeCount") and (changes or flags.get("name")):
+        raise RuntimeError("Invalid flag combination")
+    if flags.get("name") and changes:
+        raise RuntimeError("Invalid flag combination")
     curves = curves_named(wiring, args, flags, True)
     if flags.get("selected"):
         curves = [curve for curve in curves if flags["selected"].of(curve.node)]
     if flags.get("keyframeCount"):
+        if flags.get("eval"):
+            return 0
         return sum(len(_picked(curve, flags)) for curve in curves)
     if flags.get("name"):
         return [curve.name for curve in curves] or None
     found: list[Any] = []
-    # Maya gives the times when it is asked for nothing
-    asked = [flag for flag in _KEYFRAME_ANSWERS if flags.get(flag)]
     for curve in curves:
         if flags.get("eval"):
             span = curve.span(flags)
@@ -741,20 +755,19 @@ def keyframe_query(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
             found.append(curve.value(given) / curve.size)
             continue
         inputs = flags.get("timeChange" if curve.timed else "floatChange")
-        if curve.timed and not asked:
+        if asked == ["breakdown"] or (curve.timed and not asked):
+            # Maya gives the times when it is asked for nothing
             inputs = True
         for index in _picked(curve, flags):
-            if inputs and flags.get("valueChange"):
-                # Maya gives the input and the value of each key in turn
-                found += [curve.inputs[index], curve.values[index] / curve.size]
-            elif inputs:
-                found.append(curve.inputs[index])
-            elif flags.get("valueChange"):
-                found.append(curve.values[index] / curve.size)
-            elif flags.get("indexValue"):
+            if flags.get("breakdown") and not curve.breakdowns.get(index):
+                continue
+            # What is asked of each key comes in turn
+            if flags.get("indexValue"):
                 found.append(index)
-            elif flags.get("breakdown") and curve.breakdowns.get(index):
+            if inputs:
                 found.append(curve.inputs[index])
+            if flags.get("valueChange"):
+                found.append(curve.values[index] / curve.size)
     return found or None
 
 
@@ -778,6 +791,7 @@ _TANGENT_FLAGS = (
     "index",
     "absolute",
     "selected",
+    "shape",
 )
 
 
@@ -798,7 +812,8 @@ def key_tangent_query(
     seconds and y in internal units, angles in degrees and weights in the
     scene's units."""
     check_flags("keyTangent", flags, _TANGENT_FLAGS)
-    picking = ("query", "time", "float", "index", "absolute", "attribute", "selected")
+    places = ("time", "float", "index", "absolute", "attribute", "selected", "shape")
+    picking = ("query", *places)
     asked = [flag for flag in flags if flag not in picking]
     if len(asked) != 1:
         # Maya gives these of each key in turn, in this order
@@ -853,22 +868,19 @@ def stored_time(names: Names) -> float:
 
 def find_keyframe(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """The time of the first, last, next or previous key, next and previous
-    from `time` or the current time. Curves of no time answer 0. With
+    from `time` or the current time, which is the answer for no curve. Curves of no time answer 0. With
     `curve`, the names of the curves instead."""
-    check_flags("findKeyframe", flags, ("which", "time", "curve", "attribute"))
+    check_flags("findKeyframe", flags, ("which", "time", "curve", "attribute", "shape"))
     curves = curves_named(wiring, args, flags)
     if flags.get("curve"):
-        if "which" in flags or "time" in flags:
-            raise NotImplementedError(f"findKeyframe -curve with {sorted(flags)}")
         return [curve.name for curve in curves] or None
-    which = flags.get("which")
+    which = flags.get("which", "next")
     if which not in ("first", "last", "next", "previous"):
         raise NotImplementedError(f"findKeyframe -which {which}")
+    span = _range(flags, "time")
+    now = span[0] if span is not None else stored_time(wiring.names)
     if not curves:
-        if which != "last":
-            raise NotImplementedError(f"findKeyframe -which {which} of no curve")
-        # Maya then answers the current time
-        return stored_time(wiring.names)
+        return now
     # The keys of every curve named count as one list of times
     times = set()
     for curve in curves:
@@ -881,8 +893,6 @@ def find_keyframe(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) 
         return inputs[0]
     if which == "last":
         return inputs[-1]
-    span = _range(flags, "time")
-    now = span[0] if span is not None else stored_time(wiring.names)
     # Past the last key or before the first, Maya stops at the end
     if which == "next":
         later = [value for value in inputs if value > now]

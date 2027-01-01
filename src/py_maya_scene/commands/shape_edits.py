@@ -3,6 +3,7 @@ primitives, measured in Maya 2022 and 2025."""
 
 from __future__ import annotations
 
+import logging
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -20,7 +21,7 @@ from .edits import (
     resolved_name,
     set_attr,
 )
-from .flags import check_flags, strings
+from .flags import COMMAND_ERROR, check_flags, strings
 from .geometry import keep_colours, keep_tags, keep_uvs
 from .names import in_namespace
 from .node_edits import _free_name, create_named
@@ -32,7 +33,12 @@ if TYPE_CHECKING:
     from .names import Names
 
 
+log = logging.getLogger(__name__)
+
 _CURVE_FLAGS = ("degree", "point", "knot", "name", "periodic")
+
+
+_NO_SPAN = "Need at least (degree + 1) control vertices to create a curve span"
 
 
 def curve(
@@ -45,17 +51,31 @@ def curve(
     given, under a transform named `name` or `curve1`, its shape the next
     `curveShape`."""
     check_flags("curve", flags, _CURVE_FLAGS)
+    if flags.get("periodic") and flags.get("knot") is None:
+        log.warning('Ignoring "-per".  Must specify knots with the "-per" option.')
+        if flags.get("point"):
+            raise RuntimeError(COMMAND_ERROR)
+        raise RuntimeError(_NO_SPAN)
     if flags.get("periodic") or strings(args):
         raise NotImplementedError("curve that is periodic or edits a curve")
     degree = int(flags.get("degree", 3))
+    if degree < 1:
+        log.warning("Curve/Surface degree cannot be less than 1 (using 1)")
+        degree = 1
     given = [tuple(float(n) for n in p) for p in flags.get("point") or []]
     count = len(given)
+    if not count:
+        raise RuntimeError(_NO_SPAN)
     if count <= degree:
-        raise RuntimeError("Not enough points for the degree.")
+        # Maya makes a curve of no span
+        raise NotImplementedError(f"curve of {count} points and degree {degree}")
     if flags.get("knot") is not None:
         knots = [float(k) for k in flags["knot"]]
         if len(knots) != count + degree - 1:
-            raise RuntimeError("Wrong number of knots.")
+            size = "short" if len(knots) < count + degree - 1 else "long"
+            raise RuntimeError(
+                f"Knot vector is too {size}.  Must have length (#CVs + degree - 1)"
+            )
     else:
         spans = count - degree
         knots = (
@@ -83,6 +103,8 @@ _PLANE_VALUES = {
     "height": "height",
     "subdivisionsX": "subdivisionsWidth",
     "subdivisionsY": "subdivisionsHeight",
+    "subdivisionsWidth": "subdivisionsWidth",
+    "subdivisionsHeight": "subdivisionsHeight",
     "axis": "axis",
     "createUVs": "createUVs",
 }
@@ -108,8 +130,8 @@ def poly_plane(
     mesh, tags = primitives.plane(
         _size(flags, "width", linear),
         _size(flags, "height", linear),
-        int(flags.get("subdivisionsX", 10)),
-        int(flags.get("subdivisionsY", 10)),
+        int(flags.get("subdivisionsWidth", flags.get("subdivisionsX", 10))),
+        int(flags.get("subdivisionsHeight", flags.get("subdivisionsY", 10))),
         _axis(flags),
         int(flags.get("createUVs", 1)),
     )
@@ -124,6 +146,9 @@ _CUBE_VALUES = {
     "subdivisionsX": "subdivisionsWidth",
     "subdivisionsY": "subdivisionsHeight",
     "subdivisionsZ": "subdivisionsDepth",
+    "subdivisionsWidth": "subdivisionsWidth",
+    "subdivisionsHeight": "subdivisionsHeight",
+    "subdivisionsDepth": "subdivisionsDepth",
     "axis": "axis",
     "createUVs": "createUVs",
 }
@@ -183,9 +208,9 @@ def poly_cube(
         _size(flags, "height", linear),
         _size(flags, "depth", linear),
         (
-            int(flags.get("subdivisionsX", 1)),
-            int(flags.get("subdivisionsY", 1)),
-            int(flags.get("subdivisionsZ", 1)),
+            int(flags.get("subdivisionsWidth", flags.get("subdivisionsX", 1))),
+            int(flags.get("subdivisionsHeight", flags.get("subdivisionsY", 1))),
+            int(flags.get("subdivisionsDepth", flags.get("subdivisionsZ", 1))),
         ),
         _axis(flags),
         int(flags.get("createUVs", 3)),

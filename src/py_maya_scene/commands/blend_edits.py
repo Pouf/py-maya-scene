@@ -7,7 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, NamedTuple, Sequence
 
-from .attributes import _indices, locked, resolved
+from ..resolvers.attribute_specs import NUMBER_KINDS
+from .attributes import _details, _indices, locked, resolved
 from .connections import (
     Plug,
     adder,
@@ -71,6 +72,12 @@ def takes_keys(wiring: Wiring, plug: Attribute, timed: bool) -> bool:
     """Whether Maya keys a plug, over time or with `timed` off by a driver.
     Something else than a curve must drive a translate or a rotate, which
     it blends with the keys. Driven keys do not go through two blends."""
+    if plug.spec is not None and plug.spec.kind not in NUMBER_KINDS:
+        # Text and data take no key
+        return False
+    details = _details(plug)
+    if not details.connectable or not details.writable:
+        return False
     sides = first_sides(wiring, plug)
     if not timed and sides and not curve_or_none(wiring, sides[0]):
         return False
@@ -154,12 +161,11 @@ def _weigh(
     wiring: Callable[[], Wiring],
     blend: Node,
     node: Node,
-    driver: Node,
+    name: str,
     value: int,
 ) -> str | None:
     """Drive the weight of a `pairBlend` from a new attribute of the node,
     named after what drives it."""
-    name = _leaf(driver)
     for part in (_leaf(node), "Constraint", "_"):
         name = name.replace(part, "")
     name = f"blend{name[:1].upper()}{name[1:]}"
@@ -195,7 +201,7 @@ def blend_keys(
     blend = _put(names, wiring, taken, _SECOND_SIDE)
     for driven, value in zip(taken, values):
         blend.attr(f"i{driven.channel}1")._write(value)
-    _weigh(names, wiring, blend, node, taken[0].source.node, 0)
+    _weigh(names, wiring, blend, node, _leaf(taken[0].source.node), 0)
     for mode in sorted(set(_MODES.values())):
         blend.attr(mode)._write(_SECOND_SIDE)
     return blend.attr(f"i{plug._path[-1][0]}1")
@@ -237,10 +243,12 @@ def blend_constraint(
     constraint: Node,
     node: Node,
     outputs: list[tuple[str, str]],
+    called: str,
 ) -> Blended:
     """Blend what a constraint gives with what drives the channels of the
     node. `outputs` holds the long names of the plugs of the constraint,
-    each with the channel it is for. The weight starts at its side."""
+    each with the channel it is for. The weight starts at its side, driven by
+    an attribute named after the name `called`."""
     taken = []
     for _, channel in outputs:
         entry = wiring().into(node.attr(channel))
@@ -254,7 +262,7 @@ def blend_constraint(
         if channel not in fed:
             plugs = (f"{blend_name}.o{channel}", f"{name}.{channel}")
             connect_attr(scene, wiring(), plugs, {})
-    weight = _weigh(names, wiring, blend, node, constraint, 1)
+    weight = _weigh(names, wiring, blend, node, called, 1)
     if any(channel[0] == "r" for _, channel in outputs):
         plugs = (f"{name}.rotateOrder", f"{blend_name}.rotateOrder")
         connect_attr(scene, wiring(), plugs, {})

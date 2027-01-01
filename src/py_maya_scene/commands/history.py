@@ -145,6 +145,8 @@ def list_history(
 ) -> list[str] | None:
     check_flags("listHistory", flags, _FLAGS)
     found: list[str] = []
+    if not args:
+        raise RuntimeError("Found no items to list the history for.")
     for word in strings(args):
         # Each object has its history whole, a node two share comes twice
         found += _history_of(wiring, word, flags)
@@ -229,7 +231,9 @@ def _history_of(wiring: Wiring, word: str, flags: dict[str, Any]) -> list[str]:
     for node in found.values():
         if node.type == "colorManagementGlobals":
             continue
-        if node.attr("ihi").value < (1 if grouped else interest):
+        # A plugin node of no known type has the default interest
+        held = 2 if node.attr("ihi").spec is None else node.attr("ihi").value
+        if held < (1 if grouped else interest):
             continue
         if prune and node.is_dag and (node is start or _dag_object(node)):
             continue

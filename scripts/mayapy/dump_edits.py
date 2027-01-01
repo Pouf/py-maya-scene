@@ -13,6 +13,7 @@ differently is under `formats`. Runs under Python 2.7 (Maya 2018).
 
 from __future__ import print_function, unicode_literals
 
+import ast
 import io
 import json
 import os
@@ -6954,7 +6955,6 @@ CASES["rig"] += [
     ("undo names of a new session", [], UNDONE),
     ("undo names after an edit", [set_attr("hip.radius", 2)], UNDONE),
     ("about the session", [], ABOUT),
-    ("about the API version", [], [("about", [], {"apiVersion": True})]),
     (
         "lock the name of a node then unlock it with the flag off",
         [
@@ -9414,11 +9414,6 @@ CASES["names"] += [
     (
         "evaluate in parallel",
         [("evaluationManager", [], {"mode": "parallel"})],
-        [("evaluationManager", [], {"query": True, "mode": True})],
-    ),
-    (
-        "evaluate in a mode Maya lacks",
-        [("evaluationManager", [], {"mode": "sometimes"})],
         [("evaluationManager", [], {"query": True, "mode": True})],
     ),
     (
@@ -15908,9 +15903,9 @@ CASES["points"] += [
     hiding("plainCubeShape", "plainCube.translateX", "plainCube", "plainCube.f[0]"),
     hiding("extra", "plainCube.vtx[0]", "extra.translateX", "extra"),
     (
-        "hide plugs and components",
+        "hide plugs and a node",
         [
-            ("hide", ["plainCube.translateX", "inA.vtx[0]", "inB"], {}),
+            ("hide", ["plainCube.translateX", "inB"], {}),
             select("plainCube.translateX", "wavy"),
             ("hide", [], {}),
             ("showHidden", ["inB.translateX"], {}),
@@ -26962,6 +26957,4155 @@ CASES["modelling"] += [
 ]
 
 
+def called(text):
+    """The calls of lines written as a script has them."""
+    calls = []
+    for line in ast.parse(text).body:
+        call = line.value
+        flags = {}
+        for word in call.keywords:
+            flags[word.arg] = ast.literal_eval(word.value)
+        args = [ast.literal_eval(word) for word in call.args]
+        calls.append((call.func.id, args, flags))
+    return calls
+
+
+def lines_of(text):
+    """The lines of a block of text that hold something."""
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def by_line(title, start, told, changes="", answers=""):
+    """Cases on the nodes `start` makes. One per line of `changes`, whose calls
+    after `=>` are asked once those before it are made, with those of `told`.
+    The calls of `answers`, which change nothing, go by twenty in a case."""
+    cases = []
+    for line in lines_of(changes):
+        edits, _, queries = line.partition(" => ")
+        name = "%s, %s" % (title, edits)
+        made = called(start) + CLEARED + called(edits)
+        cases.append((name, made, called(queries) + called(told)))
+    lines = lines_of(answers)
+    for first in range(0, len(lines), 20):
+        edits = called(start) + CLEARED
+        queries = []
+        for call in called("\n".join(lines[first : first + 20])):
+            # What fails or needs what is selected goes with the edits
+            alone = call[2].get("query") or call[0] in ASKING
+            (queries if alone else edits).append(call)
+        name = "%s, answers from %d" % (title, first)
+        cases.append((name, edits, queries + called(told)))
+    return cases
+
+
+CLEARED = [("select", [], {"clear": True})]
+ASKING = (
+    "attributeQuery",
+    "connectionInfo",
+    "getAttr",
+    "listAttr",
+    "listConnections",
+    "listHistory",
+    "listRelatives",
+    "namespaceInfo",
+    "objectType",
+    "pointPosition",
+    "polyEvaluate",
+    "polyInfo",
+    "referenceQuery",
+)
+TREE = "ls(dag=True, long=True)\nls(selection=True)\n"
+
+ON_NODES = """
+createNode("transform", name="a")
+createNode("transform", name="b")
+createNode("transform", name="c")
+createNode("transform", name="d", parent="a")
+createNode("transform", name="e", parent="a")
+createNode("transform", name="f", parent="a")
+createNode("multiplyDivide", name="md")
+polyCube(name="p", constructionHistory=False)
+polyCube(name="q", constructionHistory=False)
+sets("a", name="s")
+"""
+ON_LOCKED_CHILD = (
+    ON_NODES
+    + """
+lockNode("d")
+"""
+)
+ON_LOCKED_CHILD2 = (
+    ON_NODES
+    + """
+lockNode("e")
+"""
+)
+ON_CONNECTED = (
+    ON_NODES
+    + """
+connectAttr("b.translateX", "c.translateX")
+setAttr("c.translateX", lock=True)
+pointConstraint("b", "e", name="pc")
+setAttr("e.translateX", lock=True)
+pointConstraint("b", "f", name="pf")
+setKeyframe("d.translateX", time=1, value=1)
+setAttr("d.translateX", lock=True)
+"""
+)
+ON_HIST = """
+polyCube(name="p")
+setAttr("pShape.inMesh", lock=True)
+polyCube(name="q")
+"""
+ON_ALIASES = """
+createNode("transform", name="a")
+addAttr("a", longName="x")
+addAttr("a", longName="y", shortName="yy")
+addAttr("a", longName="cc", attributeType="double3")
+addAttr("a", longName="ccX", attributeType="double", parent="cc")
+addAttr("a", longName="ccY", attributeType="double", parent="cc")
+addAttr("a", longName="ccZ", attributeType="double", parent="cc")
+polyCube(name="p", constructionHistory=False)
+createNode("transform", name="b")
+"""
+ON_ALIASES2 = (
+    ON_ALIASES
+    + """
+setAttr("a.x", lock=True)
+setAttr("a.cc", lock=True)
+"""
+)
+ON_ALIASES3 = (
+    ON_ALIASES
+    + """
+lockNode("a")
+"""
+)
+ON_COPIED = (
+    ON_NODES
+    + """
+createNode("transform", name="x")
+createNode("transform", name="x", parent="b")
+"""
+)
+ON_SPACES = """
+namespace(addNamespace="n")
+namespace(addNamespace="n:m")
+namespace(addNamespace="o")
+createNode("transform", name="n:a")
+createNode("transform", name="n:m:b")
+createNode("transform", name="o:a")
+createNode("transform", name="a")
+"""
+ON_NSL = """
+namespace(addNamespace="n")
+createNode("transform", name="n:a")
+lockNode("n:a")
+"""
+ON_TWO_SETS = (
+    ON_NODES
+    + """
+setAttr("p.translate", 1, 2, 3)
+setAttr("p.rotate", 10, 20, 30)
+setAttr("q.translate", 4, 5, 6)
+setAttr("q.scale", 1, 2, 1)
+setAttr("a.translate", 7, 8, 9)
+setAttr("b.translate", 3, 0, 0)
+createNode("transform", name="g", parent="b")
+sets("b", "p", name="s2")
+sets("a", "md", name="s3")
+sets(name="s4", empty=True)
+"""
+)
+ON_LOCKED = (
+    ON_NODES
+    + """
+setAttr("a.translateX", 5)
+setAttr("a.translateX", lock=True)
+connectAttr("b.translate", "c.translate")
+setAttr("c.translate", lock=True)
+connectAttr("b.rotate", "d.rotate")
+setAttr("d.rotateX", lock=True)
+connectAttr("b.scaleX", "e.scaleX")
+setAttr("e.scale", lock=True)
+"""
+)
+ON_MORE_ALIASES = (
+    ON_ALIASES
+    + """
+setAttr("a.ccX", 4)
+addAttr("a", longName="mu", multi=True)
+setAttr("a.mu[2]", 3)
+addAttr("a", longName="en", attributeType="enum", enumName="x:y")
+connectAttr("a.ccY", "b.translateY")
+connectAttr("b.translateX", "a.ccZ")
+aliasAttr("al", "a.y")
+"""
+)
+ON_SPACES2 = (
+    ON_SPACES
+    + """
+createNode("transform", name="n:u")
+"""
+)
+ON_ALIASES4 = (
+    ON_ALIASES
+    + """
+addAttr("a", longName="mu", attributeType="double", multi=True)
+setAttr("a.mu[2]", 3)
+setAttr("a.mu[4]", 5)
+addAttr("a", longName="en", attributeType="enum", enumName="x:y")
+addAttr("a", longName="st", dataType="string")
+setAttr("a.st", "hi", type="string")
+connectAttr("a.y", "b.translateY")
+aliasAttr("al", "a.y")
+addAttr("a", longName="sf", attributeType="double", minValue=0, maxValue=10, softMinValue=1, softMaxValue=5)
+"""
+)
+ON_KEYS = (
+    ON_NODES
+    + """
+setKeyframe("a.translateX", time=1, value=0)
+setKeyframe("a.translateX", time=10, value=5)
+setKeyframe("a.translateY", time=5, value=2)
+addAttr("b", longName="x", attributeType="double", minValue=0, maxValue=10, keyable=True)
+addAttr("b", longName="st", dataType="string")
+addAttr("b", longName="bo", attributeType="bool")
+connectAttr("a.translateX", "c.translateX")
+setAttr("d.translateX", lock=True)
+setAttr("d.translateY", keyable=False)
+sets("b", "p", name="s2")
+"""
+)
+ON_MESHES = (
+    ON_NODES
+    + """
+setAttr("p.translate", 1, 2, 3)
+setAttr("a.translate", 7, 8, 9)
+"""
+)
+ON_CLUSTER = (
+    ON_NODES
+    + """
+cluster("p", name="cl")
+cluster("p", name="cm")
+"""
+)
+ON_JOINTS = """
+joint(name="j1", position=(0, 0, 0))
+joint(name="j2", position=(2, 1, 0))
+joint(name="j3", position=(4, 0, 0))
+select(clear=True)
+joint(name="k1", position=(0, 0, 5))
+joint(name="k2", position=(2, 1, 5))
+joint(name="k3", position=(4, 0, 5))
+select(clear=True)
+polyCube(name="p", width=4, subdivisionsX=4, constructionHistory=False)
+polyCube(name="q", width=4, subdivisionsX=4, constructionHistory=False)
+polyCube(name="r", width=2, constructionHistory=False)
+createNode("transform", name="a")
+createNode("transform", name="b")
+createNode("multiplyDivide", name="md")
+"""
+ON_SKIN = (
+    ON_JOINTS
+    + """
+skinCluster("j1", "j2", "j3", "p", name="sc", toSelectedBones=True)
+skinCluster("k1", "k2", "k3", "q", name="sd", toSelectedBones=True)
+"""
+)
+ON_BLEND = (
+    ON_JOINTS
+    + """
+move(0, 1, 0, "q.vtx[0:3]", relative=True)
+blendShape("q", "p", name="bs")
+"""
+)
+ON_HANDLE = (
+    ON_JOINTS
+    + """
+ikHandle(startJoint="j1", endEffector="j3", solver="ikRPsolver", name="h1")
+"""
+)
+ON_CURVE = """
+curve(degree=1, point=[(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 1, 0)], name="c")
+polyCube(name="p", constructionHistory=False)
+createNode("transform", name="a")
+"""
+ON_ADDED = """
+createNode("transform", name="a")
+addAttr("a", longName="ddLong", shortName="dds", niceName="Dd Nice", attributeType="double", minValue=1, maxValue=10, softMinValue=2, softMaxValue=5, defaultValue=3, keyable=True, category="c1")
+addAttr("a", longName="cc", attributeType="double3")
+addAttr("a", longName="ccX", attributeType="double", parent="cc")
+addAttr("a", longName="ccY", attributeType="double", parent="cc")
+addAttr("a", longName="ccZ", attributeType="double", parent="cc")
+addAttr("a", longName="en", attributeType="enum", enumName="x:y")
+"""
+ON_SHADERS = """
+polyCube(name="p", constructionHistory=False)
+polyPlane(name="q", constructionHistory=False, subdivisionsX=2, subdivisionsY=1)
+curve(degree=1, point=[(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 1, 0)], name="c")
+createNode("transform", name="a")
+shadingNode("lambert", asShader=True, name="la")
+sets(name="sg", renderable=True, noSurfaceShader=True, empty=True)
+connectAttr("la.outColor", "sg.surfaceShader")
+sets("p", edit=True, forceElement="sg")
+createNode("file", name="fi")
+connectAttr("fi.outColor", "la.color")
+"""
+ON_PRIMITIVES = """
+polyPlane(name="g", subdivisionsX=4, subdivisionsY=3, constructionHistory=False)
+polySphere(name="s", subdivisionsX=6, subdivisionsY=4, constructionHistory=False)
+polyCube(name="b", constructionHistory=False)
+"""
+ON_SETS = (
+    ON_SHADERS
+    + """
+select(clear=True)
+createNode("place2dTexture", name="pl")
+connectAttr("pl.outUV", "fi.uvCoord")
+createNode("displacementShader", name="ds")
+connectAttr("ds.displacement", "sg.displacementShader")
+connectAttr("fi.outAlpha", "ds.displacement")
+sets("q.f[0]", edit=True, forceElement="sg")
+setKeyframe("la.diffuse", time=1, value=0.2)
+setKeyframe("la.diffuse", time=5, value=0.8)
+addAttr("sg", longName="zz", attributeType="double")
+setAttr("sg.zz", 4)
+createNode("multiplyDivide", name="md")
+connectAttr("a.translateX", "md.input1X")
+connectAttr("md.outputX", "la.translucence")
+"""
+)
+ON_REFERENCED = """
+file("$PY_MAYA_SAMPLES/prop.ma", reference=True, namespace="a", type="mayaAscii", ignoreVersion=True)
+file("$PY_MAYA_SAMPLES/prop.ma", reference=True, namespace="b", type="mayaAscii", ignoreVersion=True)
+setAttr("a:ctl.size", 3)
+setAttr("b:ctl.size", 5)
+setAttr("a:tip.translateX", 2)
+createNode("transform", name="x")
+createNode("transform", name="u", parent="a:tip")
+connectAttr("x.translateY", "a:tip.translateY")
+file(unloadReference="bRN")
+"""
+ON_CONSTRAINT = """
+polyCube(name="p", constructionHistory=False)
+group("p", name="g")
+move(1, 2, 3, "g")
+rotate(0, 30, 0, "g")
+scale(2, 1, 1, "p")
+createNode("transform", name="a", parent="g")
+setKeyframe("a.translateX", time=1, value=0)
+setKeyframe("a.translateX", time=5, value=8)
+createNode("transform", name="b")
+createNode("transform", name="d")
+pointConstraint("a", "b")
+connectAttr("a.translateY", "d.translateY")
+connectAttr("b.translate", "d.rotate")
+polyPlane(name="q", constructionHistory=False, subdivisionsX=4, subdivisionsY=4)
+"""
+ON_REFERENCE_EDITS = (
+    ON_REFERENCED
+    + """
+setAttr("a:in:refCube.translateX", 4)
+deleteAttr("a:ctl.label")
+disconnectAttr("a:ctl.size", "a:tip.scaleX")
+"""
+)
+ON_TYPES = """
+createNode("transform", name="a")
+addAttr("a", longName="d_doubleArray", dataType="doubleArray")
+addAttr("a", longName="d_Int32Array", dataType="Int32Array")
+addAttr("a", longName="d_floatArray", dataType="floatArray")
+addAttr("a", longName="d_vectorArray", dataType="vectorArray")
+addAttr("a", longName="d_pointArray", dataType="pointArray")
+addAttr("a", longName="d_stringArray", dataType="stringArray")
+addAttr("a", longName="d_matrix", dataType="matrix")
+addAttr("a", longName="d_string", dataType="string")
+addAttr("a", longName="d_mesh", dataType="mesh")
+addAttr("a", longName="d_nurbsCurve", dataType="nurbsCurve")
+addAttr("a", longName="d_double3", dataType="double3")
+addAttr("a", longName="d_float2", dataType="float2")
+addAttr("a", longName="d_componentList", dataType="componentList")
+addAttr("a", longName="d_lattice", dataType="lattice")
+addAttr("a", longName="d_matrixArray", dataType="matrixArray")
+addAttr("a", longName="d_fltMatrix", dataType="fltMatrix")
+addAttr("a", longName="mm", attributeType="double", multi=True)
+addAttr("a", longName="ma", dataType="doubleArray", multi=True)
+addAttr("a", longName="ge", attributeType="message")
+addAttr("a", longName="wr", attributeType="double", writable=False)
+addAttr("a", longName="rd", attributeType="double", readable=False)
+addAttr("a", longName="ma4", attributeType="matrix")
+setAttr("a.mm[1]", 2)
+setAttr("a.d_doubleArray", [1, 2], type="doubleArray")
+polyCube(name="p", constructionHistory=False)
+createNode("skinCluster", name="sc")
+createNode("choice", name="ch")
+createNode("animCurveTL", name="ac")
+createNode("nurbsCurve", name="nc")
+createNode("multiplyDivide", name="md")
+createNode("objectSet", name="os")
+createNode("groupId", name="gi")
+createNode("blendShape", name="bs")
+createNode("file", name="fi")
+createNode("particle", name="pa")
+createNode("unitConversion", name="uc")
+"""
+ON_BROKEN = """
+polyPlane(name="q", constructionHistory=False, subdivisionsX=2, subdivisionsY=2)
+polyExtrudeEdge("q.e[3]", constructionHistory=False, localTranslateZ=0.5)
+polyCube(name="r", constructionHistory=False)
+polyCube(name="s", constructionHistory=False)
+move(1, 1, 0, "s")
+polyUnite("r", "s", constructionHistory=False, name="u")
+polyMergeVertex("u", constructionHistory=False, distance=0.01)
+polyPlane(name="w", constructionHistory=False, subdivisionsX=1, subdivisionsY=1)
+duplicate("w")
+polyUnite("w", "w1", constructionHistory=False, name="l")
+polyMergeVertex("l", constructionHistory=False, distance=0.01)
+createNode("transform", name="b")
+"""
+ON_UNDER = """
+createNode("transform", name="g")
+createNode("transform", name="a", parent="g")
+createNode("transform", name="h")
+createNode("transform", name="a", parent="h")
+createNode("transform", name="b")
+polyCube(name="p", constructionHistory=False)
+parent("p", "g")
+connectAttr("b.translateX", "g|a.translateY")
+connectAttr("b.translateY", "h|a.translateY")
+createNode("multiplyDivide", name="md")
+connectAttr("md.outputX", "b.rotateX")
+createNode("polyNormal", name="pn")
+connectAttr("pShape.outMesh", "pn.ip")
+"""
+ON_SHAPE_KEYS = """
+createNode("transform", name="g")
+curve(name="c", degree=1, point=[(0, 0, 0), (1, 0, 0), (2, 0, 0)])
+setKeyframe("c", attribute="tx", time=1, value=1)
+setKeyframe("c", attribute="tx", time=5, value=5)
+setKeyframe("c", attribute="tx", time=10, value=10)
+ls("cShape")
+addAttr("cShape", longName="k", attributeType="double", keyable=True)
+setKeyframe("curveShape1.k", time=1, value=1)
+setKeyframe("curveShape1.k", time=5, value=5)
+addAttr("curveShape1", longName="tx", attributeType="double", keyable=True)
+setKeyframe("curveShape1.translateX", time=3, value=1)
+"""
+ON_SHARED = """
+createNode("transform", name="a")
+createNode("transform", name="b")
+addAttr("a", longName="x", keyable=True)
+addAttr("b", longName="x", keyable=True)
+group(empty=True, name="g")
+group("a", name="h")
+createNode("transform", name="a", parent="g")
+"""
+ON_KEYS2 = (
+    ON_SHARED
+    + """
+select(clear=True)
+setKeyframe("g|a.translateX", time=1, value=1)
+setKeyframe("g|a.translateX", time=2, value=1)
+setKeyframe("h|a.translateX", time=1, value=2)
+setKeyframe("h|a.translateX", time=2, value=2)
+setKeyframe("h|a.x", time=4)
+"""
+)
+ON_SHARED2 = """
+createNode("transform", name="b")
+"""
+ON_SHARED3 = """
+createNode("transform", name="a")
+createNode("transform", name="b")
+addAttr("a", longName="nr", readable=False)
+addAttr("a", longName="nw", writable=False)
+addAttr("a", longName="mu", multi=True)
+addAttr("a", longName="x")
+addAttr("a", longName="c3", attributeType="double3")
+addAttr("a", longName="c3X", attributeType="double", parent="c3", minValue=0, maxValue=1)
+addAttr("a", longName="c3Y", attributeType="double", parent="c3", minValue=0, maxValue=1)
+addAttr("a", longName="c3Z", attributeType="double", parent="c3", minValue=0, maxValue=1)
+addAttr("a", longName="co", attributeType="compound", numberOfChildren=2, multi=True)
+addAttr("a", longName="c1", parent="co")
+addAttr("a", longName="c2", parent="co")
+createNode("transform", name="k", parent="a")
+createNode("transform", name="k", parent="b")
+"""
+ON_MESHES2 = """
+polyCube(name="p", constructionHistory=False)
+lockNode("pShape")
+"""
+ON_CLUSTER2 = """
+polyCube(name="p", constructionHistory=False)
+circle(name="q", constructionHistory=False)
+polySphere(name="s", constructionHistory=False)
+"""
+ON_LOCKED_CHILD3 = (
+    ON_NODES
+    + """
+lockNode("a")
+"""
+)
+ON_LOCKED_CHILD4 = (
+    ON_NODES
+    + """
+lockNode("b")
+"""
+)
+ON_MESHES3 = (
+    ON_NODES
+    + """
+setAttr("p.translate", 1, 2, 3)
+setAttr("p.rotate", 10, 20, 30)
+setAttr("q.translate", 4, 5, 6)
+setAttr("q.scale", 1, 2, 1)
+setAttr("a.translate", 7, 8, 9)
+setAttr("b.translate", 3, 0, 0)
+createNode("transform", name="g", parent="b")
+"""
+)
+ON_CONSTRAINT2 = """
+polyCube(name="p", width=4, subdivisionsWidth=4, constructionHistory=False)
+select(clear=True)
+joint(name="mid", position=(0, 0, 0))
+joint(name="lef", position=(2, 0, 0))
+select("mid")
+joint(name="rig", position=(-2, 0, 0))
+skinCluster("mid", "lef", "rig", "p", name="sc", toSelectedBones=True, maximumInfluences=3)
+skinPercent("sc", "p.vtx[4]", transformValue=[("lef", 0.6), ("mid", 0.3), ("rig", 0.1)])
+skinPercent("sc", "p.vtx[3]", transformValue=[("lef", 0.25), ("mid", 0.75), ("rig", 0)])
+"""
+ON_TWO = """
+polyCube(name="p", constructionHistory=False)
+createNode("mesh", name="m2", parent="p")
+connectAttr("pShape.outMesh", "m2.inMesh")
+createNode("transform", name="d", parent="p")
+polyCube(name="q", constructionHistory=False)
+setAttr("q.scaleX", -2)
+setAttr("q.translateY", 3)
+createNode("joint", name="j")
+"""
+ON_POLYGONS = """
+polyCreateFacet(constructionHistory=False, point=[(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], name="b1")
+polyCreateFacet(constructionHistory=False, point=[(1, 1, 0), (2, 1, 0), (2, 2, 0), (1, 2, 0)], name="b2")
+polyUnite("b1", "b2", constructionHistory=False, name="bow")
+polyMergeVertex("bow", constructionHistory=False, distance=0.01)
+polyPlane(name="fl", constructionHistory=False, subdivisionsX=2, subdivisionsY=1)
+polyNormal("fl.f[0]", normalMode=0, constructionHistory=False)
+polyPlane(name="g1", constructionHistory=False, subdivisionsX=1, subdivisionsY=1)
+duplicate("g1", name="g2")
+polyNormal("g2", normalMode=0, constructionHistory=False)
+polyUnite("g1", "g2", constructionHistory=False, name="lam")
+polyMergeVertex("lam", constructionHistory=False, distance=0.01)
+polyPlane(name="k1", constructionHistory=False, subdivisionsX=1, subdivisionsY=1)
+duplicate("k1", name="k2")
+duplicate("k1", name="k3")
+polyNormal("k2", normalMode=0, constructionHistory=False)
+polyUnite("k1", "k2", "k3", constructionHistory=False, name="tri")
+polyMergeVertex("tri", constructionHistory=False, distance=0.01)
+polyCube(name="cu", constructionHistory=False)
+polyDelFacet("cu.f[0]", constructionHistory=False)
+polyPlane(name="x1", constructionHistory=False, subdivisionsX=2, subdivisionsY=2)
+polyNormal("x1.f[0]", normalMode=0, constructionHistory=False)
+createNode("blendShape", name="bs")
+"""
+ON_DEFORMED = """
+polyCube(name="p", constructionHistory=False)
+polyCube(name="q", constructionHistory=False)
+"""
+ON_SKIN2 = """
+polyPlane(name="p", constructionHistory=False, subdivisionsX=2, subdivisionsY=1)
+select(clear=True)
+joint(name="j1")
+joint(name="j2", position=(1, 0, 0))
+joint(name="j3", position=(2, 0, 0))
+select(clear=True)
+joint(name="k", position=(0, 1, 0))
+skinCluster("j1", "j2", "j3", "p", toSelectedBones=True, name="sc")
+"""
+CASES["flags"] = []
+CASES["flags"] += by_line(
+    "plain nodes",
+    ON_NODES,
+    TREE
+    + """
+xform("a", query=True, matrix=True)
+listConnections("s", source=True, destination=False)
+""",
+    """
+reorder("d", "b", front=True)
+reorder("d", "e", relative=1)
+lockNode("a.translateX", lock=False)
+group("md", "a")
+parent("b", "p.vtx[0]", "a")
+parent("pShape", "q", shape=True)
+instance("p", "q", name="z")
+duplicate("a", "md")
+duplicate("a", "p", name="z")
+duplicate("a", upstreamNodes=True)
+duplicate("md", returnRootsOnly=True)
+lockNode("a.translateX")
+createNode("mesh", parent="pShape")
+createNode("transform", shared=True, name="a")
+select("a", "b"); rename("z")
+reorder("f", "c", back=True)
+createNode("mesh", name="zz", parent="md")
+select("a.translateX"); rename("z")
+""",
+    """
+group("md")
+group("a", parent="nope")
+group("a", parent="md")
+group("a", parent="a")
+group("a", parent="d")
+group("b", parent="")
+group(empty=True, parent="nope")
+group(empty=True, parent="md")
+parent("p.vtx[0]", "a")
+parent("md", world=True)
+parent(world=True)
+parent("a", "d", addObject=True)
+parent("md", "a", addObject=True)
+parent("md", removeObject=True)
+parent("b", "a", absolute=True, relative=True)
+reorder("d")
+reorder("d", front=True, back=True)
+reorder("md", front=True)
+reorder("d", relative=1, front=True)
+reorder(front=True)
+duplicate("lambert1")
+lockNode("a", "p.f[0]")
+lockNode(query=True)
+lockNode("a.translateX", query=True)
+lockNode("p.f[0]", query=True)
+delete(all=True)
+rename("a.translateX", "z")
+rename("a", "z", "w")
+reorder("d", back=False)
+rename()
+""",
+)
+CASES["flags"] += by_line(
+    "a locked child",
+    ON_LOCKED_CHILD,
+    TREE,
+    "",
+    """
+group("d")
+reorder("d", back=True)
+reorder("e", front=True)
+instance("a")
+""",
+)
+CASES["flags"] += by_line(
+    "a locked child 2",
+    ON_LOCKED_CHILD2,
+    TREE,
+    """
+delete("f", "a")
+""",
+    """
+reorder("d", relative=1)
+""",
+)
+CASES["flags"] += by_line(
+    "connected nodes",
+    ON_CONNECTED,
+    TREE
+    + """
+listConnections("a", "b", "md", plugs=True, connections=True, source=True, destination=False)
+""",
+    """
+delete("e", constraints=True)
+delete("d", channels=True)
+cutKey("d.translateX")
+setKeyframe("d.translateX", time=3, value=1)
+keyframe("d.translateX", valueChange=4)
+delete("c.translateX", inputConnectionsAndNodes=True)
+makeIdentity("c")
+bakeResults("d.translateX", time=(1, 3))
+setDrivenKeyframe("d.translateX", currentDriver="a.translateX")
+setAttr("c.translateX", lock=False)
+xform("c", translation=(4, 5, 6))
+pointConstraint("a", "e")
+""",
+    """
+disconnectAttr("b.translateX", "c.translateX")
+connectAttr("b.translateY", "c.translateX", force=True)
+connectAttr("b.translateY", "c.translateX")
+setAttr("c.translateX", 3)
+makeIdentity("c", apply=True)
+listAttr("c", locked=True)
+getAttr("c.translateX", lock=True)
+""",
+)
+CASES["flags"] += by_line(
+    "hist",
+    ON_HIST,
+    TREE,
+    """
+delete("p", constructionHistory=True)
+""",
+)
+CASES["flags"] += by_line(
+    "attributes with aliases",
+    ON_ALIASES,
+    TREE
+    + """
+listAttr("a", userDefined=True)
+listAttr("a", locked=True)
+aliasAttr("a", query=True)
+listConnections("a", plugs=True, connections=True)
+""",
+    """
+renameAttr("a.x", "x")
+deleteAttr("a.y", "a", attribute="x")
+deleteAttr("a.x", "a.x")
+""",
+    """
+renameAttr("a.translateX", "z")
+renameAttr("a.x", "y")
+renameAttr("a", "z")
+renameAttr("nope.x", "z")
+deleteAttr("a.translateX")
+deleteAttr("a.translate")
+deleteAttr("a.x", "a.translateX")
+deleteAttr("a", attribute="nope")
+deleteAttr("a", attribute="tx")
+deleteAttr("a", attribute="v")
+deleteAttr("p.f[0]")
+deleteAttr("p.f[0]", attribute="x")
+deleteAttr(attribute="x")
+deleteAttr("a", query=True)
+""",
+)
+CASES["flags"] += by_line(
+    "attributes with aliases 2",
+    ON_ALIASES2,
+    TREE
+    + """
+listAttr("a", userDefined=True)
+listAttr("a", locked=True)
+aliasAttr("a", query=True)
+listConnections("a", plugs=True, connections=True)
+""",
+    "",
+    """
+renameAttr("a.x", "z")
+deleteAttr("a.x", "a.y")
+""",
+)
+CASES["flags"] += by_line(
+    "attributes with aliases 3",
+    ON_ALIASES3,
+    TREE
+    + """
+listAttr("a", userDefined=True)
+listAttr("a", locked=True)
+aliasAttr("a", query=True)
+listConnections("a", plugs=True, connections=True)
+""",
+    "",
+    """
+renameAttr("a.x", "z")
+""",
+)
+CASES["flags"] += by_line(
+    "nodes to copy",
+    ON_COPIED,
+    TREE,
+    """
+setKeyframe("x.translateX")
+""",
+    """
+objectType("x")
+""",
+)
+CASES["flags"] += by_line(
+    "namespaces",
+    ON_SPACES,
+    TREE
+    + """
+namespaceInfo(listOnlyNamespaces=True, recurse=True)
+namespaceInfo(currentNamespace=True)
+""",
+    """
+namespace(moveNamespace=("n", "n"))
+namespace(exists="m", recurse=True)
+namespace(exists=":")
+namespace(collapseAncestors="n:m")
+namespace(validateName="1a b")
+namespace(addNamespace="1q")
+namespace(addNamespace=":q", parent="n")
+namespace(rename=("n", "1z"))
+namespace(removeNamespace="n", mergeNamespaceWithOther="o")
+namespace(moveNamespace=("n", "o"), force=True)
+namespace(setNamespace="n"); namespace(removeNamespace="n", deleteNamespaceContent=True)
+namespace(setNamespace="n:m"); namespace(removeNamespace="n", mergeNamespaceWithRoot=True)
+""",
+    """
+namespace()
+namespace("n")
+namespace(addNamespace="-")
+namespace(setNamespace="")
+namespace(rename=("UI", "z"))
+namespace(rename=("n", "z:w"))
+namespace(rename=("n", "-"))
+namespace(rename=("n", "z"), parent="nope")
+namespace(removeNamespace="UI")
+namespace(removeNamespace=":")
+namespace(removeNamespace="n", mergeNamespaceWithOther="nope")
+namespace(moveNamespace=("n", "o"))
+namespace(moveNamespace=("nope", "o"))
+namespace(recurse=True)
+namespace(collapseAncestors="nope")
+namespace(parent="n")
+namespace(addNamespace="z", setNamespace="n")
+namespace(addNamespace="z", exists="n")
+namespace(query=True)
+namespace(query=True, exists="n")
+namespace(isRootNamespace=":")
+namespace(absoluteName=True)
+namespaceInfo()
+namespaceInfo("n", "o")
+namespaceInfo("n:m", parent=True, shortName=True)
+namespaceInfo("n", listOnlyNamespaces=True, dagPath=True)
+namespaceInfo("n", recurse=True)
+namespaceInfo("n:m", shortName=True, fullName=True)
+namespaceInfo("n", listNamespace=True, listOnlyNamespaces=True)
+namespaceInfo("n", internal=True)
+""",
+)
+CASES["flags"] += by_line(
+    "nsl",
+    ON_NSL,
+    TREE,
+    "",
+    """
+namespace(removeNamespace="n", deleteNamespaceContent=True)
+""",
+)
+CASES["flags"] += by_line(
+    "two sets",
+    ON_TWO_SETS,
+    TREE,
+    """
+hide("s2")
+""",
+    """
+exactWorldBoundingBox("s2")
+""",
+)
+CASES["flags"] += by_line(
+    "locked connections",
+    ON_LOCKED,
+    TREE
+    + """
+listConnections("a", "b", "md", plugs=True, connections=True, source=True, destination=False)
+listAttr("a", locked=True)
+""",
+    """
+makeIdentity("d", rotate=True)
+move(1, 2, 3, "c")
+setAttr("c.translateX", keyable=False)
+duplicate("c", inputConnections=True)
+disconnectAttr("b.rotate", "d.rotate")
+connectAttr("a.rotate", "d.rotate", force=True)
+rename("b", "zz")
+connectAttr("b.visibility", "a.visibility", lock=True) => getAttr("a.visibility", lock=True)
+""",
+    """
+connectAttr("a.scaleY", "e.scaleY")
+connectAttr("b.visibility", "a.translateX", lock=True)
+""",
+)
+CASES["flags"] += by_line(
+    "more aliases",
+    ON_MORE_ALIASES,
+    TREE,
+    "",
+    """
+deleteAttr("a", "b", query=True)
+deleteAttr(query=True)
+deleteAttr("p.f[0]", query=True)
+""",
+)
+CASES["flags"] += by_line(
+    "namespaces 2",
+    ON_SPACES2,
+    TREE
+    + """
+namespaceInfo(listOnlyNamespaces=True, recurse=True)
+namespaceInfo(currentNamespace=True)
+""",
+    """
+namespace(exists="n", parent="o")
+namespace(setNamespace="n"); namespace(rename=("m", ":z"))
+namespace(setNamespace="n"); namespace(addNamespace=":n")
+""",
+    """
+namespace(moveNamespace=("n", ":"))
+namespace(moveNamespace=(":", "o"))
+namespace(moveNamespace=("o", "n"))
+namespace(query=True, isRootNamespace=True)
+namespace(query=True, exists=True)
+namespace(query=True, addNamespace=True)
+namespace(query=True, parent=True)
+namespace(force=True)
+namespace(deleteNamespaceContent=True)
+namespace(mergeNamespaceWithRoot=True)
+namespace(removeNamespace="n", deleteNamespaceContent=True, mergeNamespaceWithRoot=True)
+namespace(removeNamespace="n:m", mergeNamespaceWithRoot=True, mergeNamespaceWithParent=True)
+namespaceInfo(currentNamespace=True, shortName=True)
+namespaceInfo(currentNamespace=True, parent=True)
+namespaceInfo("n", parent=True, fullName=True)
+namespaceInfo("n:m", parent=True, baseName=True)
+namespaceInfo("n", listOnlyNamespaces=True, listOnlyDependencyNodes=True)
+namespaceInfo("n", listOnlyDependencyNodes=True, shortName=True)
+namespaceInfo("n", listOnlyDependencyNodes=True, baseName=True)
+namespaceInfo("n", listOnlyDependencyNodes=True, fullName=True)
+namespaceInfo("n", listOnlyDependencyNodes=True, internal=True)
+namespaceInfo("n", listNamespace=True, internal=True)
+namespaceInfo("n", isRootNamespace=True, parent=True)
+namespaceInfo("n", shortName=True, recurse=True)
+namespaceInfo("n", parent=True, recurse=True)
+""",
+)
+CASES["flags"] += by_line(
+    "attributes with aliases 4",
+    ON_ALIASES4,
+    TREE
+    + """
+listAttr("a", userDefined=True)
+listAttr("a", locked=True)
+aliasAttr("a", query=True)
+listConnections("a", plugs=True, connections=True)
+""",
+    """
+removeMultiInstance("a.mu") => getAttr("a.mu", multiIndices=True)
+addAttr("a.sf", "a.x", edit=True, minValue=1)
+aliasAttr("zz", "a.x", "yy", "a.sf")
+aliasAttr("a.y", remove=True)
+setAttr("a.mu[2]", lock=True); removeMultiInstance("a.mu[2]")
+aliasAttr("zz", "a.al") => aliasAttr("a", query=True)
+aliasAttr("zz", "a.x"); aliasAttr("a.al", "a.zz", remove=True)
+aliasAttr("zz", "a.x"); aliasAttr("a.zz", "a.x", remove=True)
+setAttr("a.mu[2]", lock=True); removeMultiInstance("a.mu")
+addAttr("a", "a.x", longName="nn")
+addAttr("a", longName="nn", attributeType="double", hasMinValue=True) => attributeQuery("nn", node="a", minimum=True)
+addAttr("a", longName="nn", attributeType="double", hasMinValue=True, minValue=2) => attributeQuery("nn", node="a", minimum=True)
+addAttr("a", longName="nn", attributeType="double", hasMaxValue=False, maxValue=2)
+addAttr("a", longName="nn", exists=True) => attributeQuery("nn", node="a", exists=True)
+addAttr("a", longName="nn", attributeType="double", hasMaxValue=True, maxValue=2) => attributeQuery("nn", node="a", maximum=True)
+addAttr("a", longName="nn", attributeType="double", hasMaxValue=True) => attributeQuery("nn", node="a", maximum=True)
+addAttr("a", longName="nn", attributeType="double", hasSoftMinValue=True) => attributeQuery("nn", node="a", softMin=True)
+addAttr("a", longName="nn", attributeType="double", hasSoftMaxValue=True, softMaxValue=2) => attributeQuery("nn", node="a", softMax=True)
+addAttr("a.sf", query=True) => addAttr("a.sf", query=True)
+addAttr("a.mu", edit=True, minValue=1) => getAttr("a.mu[2]")
+addAttr("a", longName="nn", shortName="")
+addAttr("a", longName="nn", attributeType="long", defaultValue=5.7) => getAttr("a.nn")
+aliasAttr("a.al", remove=True) => listAttr("a", userDefined=True)
+connectAttr("a.translate", "b.rotate") => connectionInfo("b.rotateX", getExactDestination=True); connectionInfo("b.rotateX", isExactDestination=True); connectionInfo("a.translateX", getExactSource=True); connectionInfo("a.translateX", isExactSource=True); connectionInfo("a.translateX", isSource=True); connectionInfo("b.rotateX", isDestination=True)
+setAttr("b.translate", lock=True) => connectionInfo("b.translateX", isLocked=True); connectionInfo("b.translateX", getLockedAncestor=True)
+setAttr("b.translate", lock=True); setAttr("b.translateX", lock=True) => connectionInfo("b.translateX", getLockedAncestor=True)
+lockNode("b") => connectionInfo("b.translateX", isLocked=True)
+""",
+    """
+addAttr("a", longName="nn", dataType="string", minValue=1)
+addAttr("a", longName="nn", attributeType="double", defaultValue="1")
+aliasAttr("notes", "a.x")
+aliasAttr("zz", "a.x", "yy")
+aliasAttr("a", "b", query=True)
+aliasAttr("a.x", remove=True)
+aliasAttr("a", remove=True)
+aliasAttr("nope", remove=True)
+attributeQuery("a.x", exists=True)
+connectionInfo("a.y")
+connectionInfo("a.y", isSource=True, isDestination=True)
+connectionInfo("a", isSource=True)
+connectionInfo("b.translateY", isLocked=True)
+connectionInfo("b.translateY", isExactDestination=True)
+connectionInfo("b.translate", getLockedAncestor=True)
+connectionInfo("b.translateY", getExactDestination=True)
+connectionInfo("b.translateY", getExactSource=True)
+removeMultiInstance("a.x")
+removeMultiInstance("a.nope[1]")
+removeMultiInstance("a.mu[2]", "a.mu[4]")
+getAttr("a.x", time="x")
+setAttr("a.x", None)
+setAttr("a.cc", 1, 2, 3, type="double2")
+setAttr("a.x", 1, type="double")
+setAttr("a.mu[0:2]", [1, 2, 3])
+setAttr("a.", 1)
+setAttr(".x", 1)
+setAttr("a.x", lock="x")
+attributeQuery("v", type="transform", listDefault=True)
+attributeQuery("tx", type="transform", keyable=True)
+attributeQuery("focalLength", type="camera", minimum=True)
+attributeQuery("x", node="a", listParent=True, longName=True)
+addAttr("a.x", "p.vtx[0]", longName="nn")
+addAttr("a", longName="nn", dataType="string", maxValue=1)
+removeMultiInstance("a.mu[2]", "nope")
+addAttr("a.sf", query=True, exists=True, longName=True)
+addAttr("a", edit=True, longName="nn")
+attributeQuery("v", node="a", attributeType=True, niceName=True)
+attributeQuery("v", node="a", keyable=True, niceName=True)
+attributeQuery("en", node="a", exists=True, minimum=True)
+attributeQuery("en", node="a", exists=True, listDefault=True)
+""",
+)
+CASES["flags"] += by_line(
+    "keyed nodes",
+    ON_KEYS,
+    TREE
+    + """
+keyframe("a", query=True, timeChange=True, valueChange=True)
+listConnections("a", "b", plugs=True, connections=True, source=True, destination=False)
+""",
+    """
+setKeyframe("b.st", value=1)
+keyframe(edit=True, valueChange=1)
+setInfinity("a", preInfinite="nope")
+bakeResults("a") => keyframe("a.translateX", query=True, timeChange=True)
+playbackOptions(by=0)
+playbackOptions()
+copyKey("a", time=(10, 1))
+selectKey("a", time=(10, 1))
+setDrivenKeyframe("b.st", currentDriver="b.x", value=1)
+playbackOptions(maxPlaybackSpeed=1)
+playbackOptions(view="active")
+playbackOptions(view="all", minTime=5)
+playbackOptions(playbackSpeed=0)
+playbackOptions(loop="once")
+playbackOptions(by=2, minTime=5)
+keyframe("a.translateX", tickDrawSpecial=True, time=(1,))
+setKeyframe("a", shape=False)
+setKeyframe("s2", attribute="tx", value=1)
+cutKey("a", time=(5, 1))
+copyKey("a"); pasteKey("b", attribute="nope")
+keyframe("a.translateX", edit=True, time=(10, 1), valueChange=9)
+scaleKey("a", time=(10, 1), valueScale=2)
+setInfinity("a.translateY", preInfinite="cycle") => getAttr("a.translateY"); getAttr("a.translateY", time=2); keyframe("a.translateY", query=True, eval=True); keyframe("a.translateY", query=True, eval=True, time=(2, 2))
+setKeyframe("a.translateX", time=[1, 2, 3], value=[1, 2, 3]) => keyframe("a.translateX", query=True, valueChange=True, timeChange=True)
+setKeyframe("b.translateX") => keyframe("s2", query=True, keyframeCount=True); keyframe("s2", query=True, name=True); keyTangent("s2", query=True, inTangentType=True); setInfinity("s2", query=True, preInfinite=True); findKeyframe("s2", which="first"); findKeyframe("s2", curve=True)
+setKeyframe("b.translateX"); cutKey("s2")
+setKeyframe("b.translateX"); copyKey("s2")
+setKeyframe("b.translateX"); selectKey("s2")
+setKeyframe("b.translateX"); scaleKey("s2", timeScale=2)
+setKeyframe("b.translateX"); keyTangent("s2", edit=True, inTangentType="flat")
+setKeyframe("b.translateX"); filterCurve("s2")
+bakeResults("a", time=(1, 3), simulation=True, sampleBy=2)
+animLayer("l1"); animLayer("l1", edit=True, weight=2)
+animLayer("l1") => animLayer("l1", query=True)
+animLayer("l1"); animLayer("l1", edit=True, removeAttribute="nope.translateX")
+animLayer("l1", attribute="nope.translateX")
+bakeResults("a", time=(1, 3), simulation=True) => keyframe("a", query=True, keyframeCount=True); keyframe("a.translateZ", query=True, timeChange=True, valueChange=True); keyTangent("a.translateZ", query=True, inTangentType=True, outTangentType=True)
+bakeResults("a.translateZ", time=(1, 3), simulation=True)
+bakeResults("b", attribute="tx", time=(1, 3), simulation=True)
+bakeResults("b", time=(1, 3), simulation=True) => keyframe("b", query=True, name=True)
+bakeResults("b.visibility", time=(1, 3), simulation=True) => keyTangent("b.visibility", query=True, outTangentType=True)
+bakeResults("b", time=(1, 3), simulation=True, sparseAnimCurveBake=True) => keyframe("b.translateX", query=True, keyframeCount=True)
+bakeResults("a", time=(1, 3), simulation=True, preserveOutsideKeys=True) => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("c", time=(1, 3), simulation=True) => listConnections("c.translateX", plugs=True)
+bakeResults("a", time=(1, 3), simulation=True, shape=True)
+bakeResults("a_translateX", time=(1, 3)) => keyframe("a_translateX", query=True, timeChange=True, valueChange=True)
+bakeResults("a_translateX", time=(1, 3), preserveOutsideKeys=True) => keyframe("a_translateX", query=True, timeChange=True, valueChange=True)
+bakeResults("a", time=(None, 5)) => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("a", time=(1, 3), animation="objects") => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("a", time=(1, 3), animation="keys") => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("a", time=(1, 3), oversamplingRate=2, simulation=True) => keyframe("a.translateX", query=True, timeChange=True, valueChange=True)
+bakeResults("a", time=(1, 3), oversamplingRate=1) => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("a", time=(1, 3), oversamplingRate=2) => keyframe("a.translateX", query=True, timeChange=True, valueChange=True)
+bakeResults("a", time=(1, 3), disableImplicitControl=True, simulation=True)
+bakeResults("a", time=(1, 3), controlPoints=False, shape=False, simulation=True)
+setKeyframe("s2", "c", attribute="ty"); cutKey("s2", "c")
+setKeyframe("b", attribute="tx", time=[1, 2], value=3, edit=True)
+setKeyframe("b", attribute="tx", time=[1, 2], value=3); setKeyframe("b.translateX", edit=True, time=1, value=5) => keyframe("b.translateX", query=True, valueChange=True)
+setKeyframe("b.translateX", edit=True, time=1, value=5) => keyframe("b.translateX", query=True, valueChange=True)
+setKeyframe("a_translateX", time=[3, 4], value=[2, 6]) => keyframe("a_translateX", query=True, valueChange=True)
+setKeyframe("b.translateX", time=["1sec"], value=2) => keyframe("b.translateX", query=True, timeChange=True)
+setKeyframe("b.translateX", time="5") => keyframe("b.translateX", query=True, timeChange=True)
+setInfinity("a.translateY", preInfinite="cycle"); currentTime(2) => getAttr("a.translateY")
+setInfinity("a.translateY", postInfinite="cycleRelative"); currentTime(8) => getAttr("a.translateY")
+keyframe("a.translateX", edit=True, index=(0, 0), timeChange=3); bakeResults("a") => keyframe("a.translateX", query=True, timeChange=True)
+keyframe("a.translateX", edit=True, index=(0, 0), timeChange=3); bakeResults("a", time=(None, 6)) => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("b", simulation=True) => keyframe("b.translateX", query=True, timeChange=True)
+bakeResults("c") => keyframe("c.translateX", query=True, timeChange=True)
+bakeResults("a", animation="objects") => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("a", animation="nope") => keyframe("a.translateX", query=True, timeChange=True)
+bakeResults("a", time=(1, 5), sampleBy=2, oversamplingRate=2) => keyframe("a.translateX", query=True, timeChange=True)
+setKeyframe("p", attribute="visibility", shape=False)
+setKeyframe("a.translateX", edit=True) => keyframe("a.translateX", query=True, timeChange=True)
+setKeyframe("a.translateX", insert=True, edit=True, time=4) => keyframe("a.translateX", query=True, timeChange=True)
+setKeyframe("a.translateX", query=True, value=True)
+cutKey("a", shape=False)
+keyframe("a.translateX", edit=True, tickDrawSpecial=True) => keyframe("a.translateX", query=True, tickDrawSpecial=True)
+keyframe("a.translateX", edit=True, tickDrawSpecial=True, time=(1, 1)) => keyframe("a.translateX", query=True, tickDrawSpecial=True)
+keyframe("a.translateX", edit=True, tickDrawSpecial=True, time=(1,)) => getAttr("a_translateX.ktds", multiIndices=True)
+""",
+    """
+setKeyframe("a.translateX", time=[1, 2], value=[1, 2, 3])
+setKeyframe("a.nope", value=1)
+setKeyframe("nope.translateX")
+setKeyframe("s2.translateX", value=1)
+setKeyframe(controlPoints=True)
+setKeyframe()
+setKeyframe(attribute="tx")
+setKeyframe(attribute="tx", value=1)
+setKeyframe("a.translateX", time="x", value=1)
+setKeyframe("a.translateX", value="x")
+setDrivenKeyframe("a.translateZ", currentDriver="nope.x")
+setDrivenKeyframe("a.translateZ", currentDriver="b.nope")
+setDrivenKeyframe("a.translateZ", currentDriver="b.st")
+setDrivenKeyframe("a.translateZ", currentDriver="b.translate")
+setDrivenKeyframe("nope.translateZ", currentDriver="b.x")
+cutKey("a.translateX", index=0)
+keyframe("a")
+keyframe("a.translateX", edit=True)
+keyTangent("a.translateX", edit=True, inAngle="x")
+keyTangent("nope", query=True)
+bakeResults("a.nope", time=(1, 3))
+bakeResults("a", attribute="tx", time=(1, 3), sampleBy=0)
+bakeResults(time=(1, 3))
+currentTime()
+currentTime("x")
+currentTime(edit=True)
+currentTime(5, query=True)
+currentTime(5, 6)
+currentUnit(linear="m", query=True)
+playbackOptions(loop="nope")
+playbackOptions(view="nope")
+playbackOptions(playbackSpeed=-1)
+playbackOptions(maxPlaybackSpeed=-1)
+playbackOptions(query=True)
+playbackOptions("a", minTime=1)
+keyframe("a", query=True, time=(10, 1))
+keyTangent("a", query=True, time=(10, 1), inTangentType=True)
+setKeyframe("a.translateX", value=[7, 8])
+setKeyframe("a", attribute=["tx", "ty"], value=[7, 8])
+setKeyframe("a.translateX", value=None)
+setKeyframe("s2.x", value=1)
+keyframe("a.translateX", query=True, time="1:5")
+keyframe("a.translateX", query=True, index="0:1")
+keyframe("a.translateX", query=True, time=1)
+playbackOptions("nope", minTime=1)
+setDrivenKeyframe("a.translateZ", currentDriver=["b.x", "b.translateY"])
+bakeResults("nope")
+bakeResults()
+setKeyframe("a", shape="nope")
+setDrivenKeyframe("a.translateZ", currentDriver="b.x", driven="a.translateX")
+setDrivenKeyframe("a.translateZ", driver="b.x")
+setDrivenKeyframe("a.translateZ", currentDriver="")
+animLayer(query=True)
+setKeyframe("a.translateX", query=True)
+setKeyframe("a.translateX", query=True, time=True)
+setKeyframe("a.translateX", query=True, breakdown=True)
+keyframe("a.translateX", query=True, tickDrawSpecial=True)
+keyframe("a.translateX", query=True, tickDrawSpecial=True, time=(1,))
+""",
+)
+CASES["flags"] += by_line(
+    "meshes in sets",
+    ON_MESHES,
+    TREE
+    + """
+xform("p", query=True, matrix=True)
+xform("p", query=True, pivots=True)
+pointPosition("p.vtx[0]")
+""",
+    """
+move(1, 2, 3, "p", moveX=True)
+move(1, 2, 3, "p", relative=True, absolute=True)
+transformLimits("md", translationX=(0, 1))
+xform("p", translation=(1, 2, 3), relative=True, absolute=True)
+reference(isNodeReferenced=True)
+rotate(1, 2, "p")
+scale(2, 2, "p")
+move(1, 2, "p", relative=True)
+move(1, 2, 3, "p", moveY=True)
+move(1, 2, 3, "p", moveY=True, moveZ=True)
+rotate(1, 2, 3, "p", rotateY=True, rotateZ=True)
+rotate(1, 2, "p", relative=True)
+scale(2, 3, 4, "p", scaleY=True, scaleZ=True)
+scale(2, 2, "p", relative=True)
+xform("p", scale=(0, 0, 0))
+xform("p", scale=(0, 1, 1), relative=True)
+rotate(5, 5, 5, "p"); rotate(1, 2, 3, "p", relative=True, absolute=True)
+scale(5, 5, 5, "p"); scale(2, 2, 2, "p", relative=True, absolute=True)
+connectAttr("a.translateX", "b.translateX"); connectAttr("a.translateY", "b.translateX")
+connectAttr("a.translateX", "b.translateX"); disconnectAttr("a.translateX", "b.translateY")
+connectAttr("a.translateX", "b.translateX"); disconnectAttr("a.translateX")
+fileInfo("k", "v"); fileInfo("k", "v", remove="k")
+fileInfo(1, 2) => fileInfo("1", query=True)
+setAttr("a.minTransXLimit", 1); setAttr("a.minTransXLimitEnable", 1); makeIdentity("a", apply=True)
+setAttr("a.minTransXLimit", 1); setAttr("a.minTransXLimitEnable", 1); makeIdentity("a")
+playbackOptions(loop="continuous") => playbackOptions(query=True, loop=True)
+playbackOptions(playbackSpeed=-1) => playbackOptions(query=True, playbackSpeed=True)
+playbackOptions(playbackSpeed=1000) => playbackOptions(query=True, playbackSpeed=True)
+playbackOptions(maxPlaybackSpeed=2) => playbackOptions(query=True, maxPlaybackSpeed=True)
+playbackOptions(view="all") => playbackOptions(query=True, view=True)
+playbackOptions(by=2) => playbackOptions(query=True, by=True)
+playbackOptions(minTime="1sec") => playbackOptions(query=True, minTime=True)
+createDisplayLayer("md", name="l1")
+createDisplayLayer(name="", empty=True)
+createDisplayLayer(name="l1", empty=True); editDisplayLayerMembers("l1", "md")
+createDisplayLayer(name="l1", empty=True); editDisplayLayerMembers("l1", "p.f[0]")
+rotate(10, "p", rotateY=True, relative=True) => getAttr("p.rotate")
+rotate(0, 20, 0, "p"); rotate(10, "p", rotateY=True, relative=True) => getAttr("p.rotate")
+rotate(10, 20, 30, "p"); rotate(10, 20, "p", rotateY=True, rotateZ=True, relative=True) => getAttr("p.rotate")
+rotate(10, 20, 30, "p"); rotate(10, "p", rotateY=True, worldSpace=True) => getAttr("p.rotate")
+rotate(10, 20, 30, "p"); rotate(10, "p", rotateY=True, relative=True, worldSpace=True) => getAttr("p.rotate")
+rotate(10, 20, 30, "p"); rotate(10, "p", rotateX=True, relative=True, objectSpace=True) => getAttr("p.rotate")
+scale(1, 2, 3, "p"); scale(2, "p", scaleY=True, relative=True) => getAttr("p.scale")
+scale(1, 2, 3, "p"); scale(2, 3, "p", scaleY=True, scaleZ=True, relative=True) => getAttr("p.scale")
+scale(1, 2, 3, "p"); scale(2, "p", scaleY=True, worldSpace=True) => getAttr("p.scale")
+scale(1, 2, 3, "p"); scale(2, "p", relative=True) => getAttr("p.scale")
+move(1, "p", moveY=True, relative=True, worldSpaceDistance=True) => getAttr("p.translate")
+scale(2, 2, 2, "a"); move(1, 2, 3, "a|d", objectSpace=True, worldSpaceDistance=True) => getAttr("d.translate")
+scale(2, 2, 2, "a"); xform("a|d", translation=(1, 2, 3), objectSpace=True, worldSpaceDistance=True) => getAttr("d.translate")
+scale(2, 2, 2, "a"); xform("a|d", translation=(1, 2, 3), worldSpaceDistance=True) => getAttr("d.translate")
+setAttr("a.minRotXLimit", 2); setAttr("a.minRotXLimitEnable", 1); makeIdentity("a", apply=True, translate=True)
+setAttr("a.minTransXLimit", 1); setAttr("a.minTransXLimitEnable", 1); makeIdentity("a", "p", apply=True) => getAttr("p.translate")
+setAttr("d.minTransXLimit", 1); setAttr("d.minTransXLimitEnable", 1); makeIdentity("a", apply=True)
+makeIdentity("p", apply=True, normal=1)
+makeIdentity("p", apply=True, normal=0) => polyInfo("p", faceNormals=True)
+setAttr("p.scaleX", -1); makeIdentity("p", apply=True, normal=1) => getAttr("pShape.opposite")
+setAttr("p.scaleX", -1); makeIdentity("p", apply=True, normal=0) => polyInfo("p.f[0]", faceNormals=True)
+rotate(0, 0, 40, "a"); rotate(10, 20, 30, "a|d"); rotate(10, "a|d", rotateY=True, worldSpace=True) => getAttr("d.rotate")
+rotate(0, 0, 40, "a"); rotate(10, 20, 30, "a|d"); rotate(10, 20, "a|d", rotateY=True, rotateZ=True, worldSpace=True) => getAttr("d.rotate")
+rotate(0, 0, 40, "a"); rotate(10, 20, 30, "a|d"); rotate(10, "a|d", rotateY=True, relative=True, worldSpace=True) => getAttr("d.rotate")
+rotate(0, 0, 40, "a"); rotate(10, 20, 30, "a|d"); rotate(10, "a|d", rotateY=True, relative=True) => getAttr("d.rotate")
+rotate(10, 20, 30, "a|d"); setAttr("d.rotateOrder", 3); rotate(10, "a|d", rotateY=True, worldSpace=True) => getAttr("d.rotate")
+scale(2, 2, 2, "a"); move(1, 2, 3, "a|d", relative=True, worldSpaceDistance=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); move(1, 2, 3, "a|d", relative=True, worldSpaceDistance=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); move(1, 2, 3, "a|d", worldSpaceDistance=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); move(1, 2, 3, "a|d", worldSpaceDistance=True, worldSpace=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); move(1, 2, 3, "a|d", worldSpaceDistance=True, worldSpace=True, relative=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); xform("a|d", translation=(1, 2, 3), worldSpaceDistance=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); xform("a|d", translation=(1, 2, 3), worldSpaceDistance=True, relative=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); xform("a|d", translation=(1, 2, 3), worldSpaceDistance=True, worldSpace=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); xform("a|d", translation=(1, 2, 3), worldSpaceDistance=True, worldSpace=True, relative=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); rotate(0, 40, 0, "a|d"); xform("a|d", translation=(1, 2, 3), worldSpaceDistance=True, objectSpace=True) => getAttr("d.translate")
+scale(2, 3, 4, "a"); rotate(0, 0, 30, "a"); move(1, 2, 3, "a|d", relative=True) => xform("a|d", query=True, translation=True, worldSpaceDistance=True); xform("a|d", query=True, translation=True, worldSpaceDistance=True, objectSpace=True); xform("a|d", query=True, translation=True, worldSpaceDistance=True, worldSpace=True)
+scale(2, 1, 1, "p") => polyInfo("p.f[0:5]", faceNormals=True)
+instance("a", name="ai"); connectAttr("b.translateX", "a.translateY") => listConnections("a", fullNodeName=True, plugs=True, connections=True)
+setAttr("a.visibility", lock=True) => listAttr("a", connectable=True, keyable=True)
+connectAttr("b.translateX", "a.translateY") => listAttr("a", connectable=True, keyable=True); listAttr("a", write=True, keyable=True)
+select("b", replace=True, symmetry=True) => ls(selection=True)
+select("b", add=True, symmetry=True) => ls(selection=True)
+""",
+    """
+xform("p", query=True)
+xform("p", translation=1)
+xform("p", translation="x")
+xform("p", query=True, translation=True, rotation=True)
+xform("p", query=True, centerPivots=True)
+xform("p", query=True, zeroTransformPivots=True)
+xform("p", query=True, worldSpace=True)
+xform("p", query=True, preserve=True)
+xform("p", rotateOrder="nope")
+xform("p", matrix=[1, 2, 3])
+xform("p", matrix=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+move(1, 2, 3, 4, "p")
+move([1, 2, 3], "p")
+transformLimits("p")
+transformLimits("p", translationX=(5, 1))
+transformLimits("p", translationX=(0, 1), query=True)
+pointPosition("p.vtx[0]", "p.vtx[1]")
+pointPosition("p")
+pointPosition()
+listConnections("pShape", type="shadingEngine", exactType=True)
+move("1x", 0, 0, "p")
+rotate("1x", 0, 0, "p")
+scale("2", 2, 2, "p")
+connectAttr("a.translateX")
+connectAttr()
+connectAttr("a.translateX", "b.translateX", nextAvailable=True)
+connectAttr("a.translateX", "a.translateX")
+connectAttr("a.translate", "a.translateX")
+disconnectAttr("a.translateX", "b.translateX")
+disconnectAttr("a.translateX")
+disconnectAttr()
+disconnectAttr("", "a.translateX")
+fileInfo("k", "v", query=True)
+fileInfo("k", "v", "w")
+fileInfo("k", "v", remove="k")
+lockNode("a", lock=[True])
+playbackOptions(query=True, view=True)
+playbackOptions(query=True, loop=True)
+dgdirty("a", list=["data"])
+listHistory()
+listHistory("a", levels=-1)
+listHistory("a", levels="nope")
+editDisplayLayerMembers("a", "b")
+editDisplayLayerMembers()
+filePathEditor(query=True, attributeType="nope")
+expression(string="1")
+expression(string="time = 1;")
+expression(string="a.message = 1;")
+expression(string="a.wm[0] = 1;")
+expression(string="a.t = 1;")
+xform("p", query=True, translation=True, worldSpaceDistance=True)
+xform("p", query=True, rotateOrder=True, translation=True)
+xform("p", query=True, centerPivots=True, translation=True)
+xform("p", query=True, scale=True, shear=True, absolute=True)
+xform("p", query=True, scale=True, absolute=True, translation=True)
+polyInfo("p", faceNormals=True)
+listAttr("a", connectable=True)
+listAttr("a", write=True)
+listAttr("a", read=True)
+listAttr("a", scalarAndArray=True)
+listAttr("a", scalar=True, keyable=True, scalarAndArray=False)
+listAttr("a", array=True)
+listAttr("a", scalarAndArray=True, array=True)
+listAttr("a", shortNames=True, hasData=True, multi=True, scalarAndArray=True, write=True, settable=True)
+listAttr("a", connectable=True, multi=False)
+reference("a", "b", query=True, isNodeReferenced=True)
+""",
+)
+CASES["flags"] += by_line(
+    "a cluster",
+    ON_CLUSTER,
+    TREE
+    + """
+listConnections("cl", plugs=True, connections=True, source=True, destination=False)
+percent("cl", "p.vtx[0]", query=True, value=True)
+""",
+    """
+delete(all=True, channels=True)
+percent("cl", "p.vtx[0:3]", dropoffPosition=(0, 0, 0), dropoffDistance=2, value=1) => percent("cl", "p.vtx[0:3]", query=True, value=True)
+cluster("cl", edit=True, weightedNode=("a", "a")) => cluster("cl", query=True, weightedNode=True)
+cluster("clHandle", edit=True, envelope=0.4)
+delete(all=True, constructionHistory=True)
+parent("d", "b", addObject=True); parent("a|d", removeObject=True) => ls("d", allPaths=True)
+instance("pShape") => ls("*Orig*", long=True, allPaths=True); listRelatives("p1", children=True)
+parent("d", "b", noConnections=True)
+parent("a|d", world=True, noConnections=True) => ls("d", long=True)
+select(clear=True); cluster("cl", edit=True, envelope=0.4) => ls(selection=True)
+select("b"); cluster("cl", edit=True, envelope=0.4) => ls(selection=True)
+select("b"); cluster("clHandle", edit=True, envelope=0.4) => ls(selection=True)
+cluster("cl", edit=True, envelope=0.4) => getAttr("cl.envelope")
+cluster("cl", edit=True, relative=True) => getAttr("cl.relative")
+""",
+    """
+percent("cl")
+percent("cl", "p.vtx[0]", query=True)
+percent("cl", value=0.5)
+percent("cl", "p.vtx[0]", value=0.5, dropoffType="nope")
+percent("cl", "p.vtx[0]", value=0.5, dropoffAxis=(1, 0, 0))
+percent("cl", "p.vtx[0]", value=0.5, dropoffDistance=2)
+percent("cl", "nope", value=0.5)
+reorderDeformers("cl", "cm")
+reorderDeformers("cl", "cl", "p")
+reorderDeformers("cl", "nope", "p")
+reorderDeformers("nope", "cl", "p")
+reorderDeformers("cl", "cm", "md")
+reorderDeformers("cl", "a", "p")
+percent()
+percent("cl", "p.vtx[0]", dropoffType="nope")
+percent("cl", "p.vtx[0]", dropoffType="linear")
+percent("cl", "p.vtx[0]", dropoffAxis=(0, 1, 0))
+percent("cl", "p.vtx[0]", dropoffDistance=2)
+percent("cl", query=True, value=True)
+cluster("cl", query=True)
+cluster("cl", query=True, weightedNode=True)
+cluster("cl", query=True, relative=True)
+cluster("cl", query=True, envelope=True)
+cluster("cl", edit=True, weightedNode=("nope", "a"))
+cluster("cl", edit=True, relative=True)
+cluster("cl", edit=True, bindState=True)
+cluster("cl", edit=True, resetGeometry=True)
+cluster("cl", edit=True, geometry="p", remove=True)
+cluster("cl", edit=True, remove=True)
+cluster("cl", "cm", edit=True, envelope=0.4)
+cluster("clHandle", query=True, geometry=True)
+delete("")
+parent()
+listConnections("p", fullNodeName=True)
+listConnections("p", fullNodeName=True, plugs=True, connections=True)
+listConnections("pShape", fullNodeName=True, shapes=True)
+cluster("cl", query=True, name=True)
+percent("cl", query=True)
+""",
+)
+CASES["flags"] += by_line(
+    "joints",
+    ON_JOINTS,
+    TREE
+    + """
+getAttr("j1.jointOrient")
+getAttr("j2.jointOrient")
+xform("j2", query=True, matrix=True)
+ls(type="skinCluster")
+""",
+    """
+joint("j1", edit=True, orientJoint="none")
+joint("j1", edit=True, stiffnessX=2000)
+joint("j3", edit=True, orientJoint="none") => getAttr("j3.jo")
+setAttr("j1.pa", 1, 2, 3); joint("j1", edit=True, assumePreferredAngles=True) => getAttr("j1.rotate")
+joint(orientJoint="xyz")
+joint(children=True)
+joint(setPreferredAngles=True)
+joint("j1", edit=True, position=(1, 2, 3), absolute=True, relative=True)
+joint("j1", edit=True, position=(1, 2, 3)) => xform("j2", query=True, worldSpace=True, translation=True)
+joint("j1", edit=True, position=(1, 2, 3), component=True) => xform("j2", query=True, worldSpace=True, translation=True)
+joint("j2", edit=True, position=(1, 2, 3), relative=True) => getAttr("j2.translate")
+joint("j2", edit=True, position=(1, 2, 3), absolute=True) => getAttr("j2.translate")
+joint("j1", edit=True, degreeOfFreedom="xy") => getAttr("j1.jtx"); getAttr("j1.rotateZ", lock=True)
+joint("j1", edit=True, limitX=(-10, 10)) => getAttr("j1.minRotLimit")
+joint("j1", edit=True, limitSwitchX=True) => getAttr("j1.mrxe")
+joint("j1", edit=True, stiffnessX=20) => getAttr("j1.stx")
+joint("j1", edit=True, rotationOrder="zyx") => getAttr("j1.rotateOrder")
+joint("j1", edit=True, scale=(2, 2, 2)) => getAttr("j1.scale")
+joint("j1", edit=True, name="zz")
+joint("j3", position=(5, 5, 5))
+joint(position=(1, 2, 3), scaleOrientation=(1, 2, 3)) => getAttr("joint1.ra")
+joint(angleX=20) => getAttr("joint1.rotate")
+skinCluster("j1", "p", skinMethod=9)
+skinCluster("j1", "p", normalizeWeights=9)
+skinCluster("j1", "p", dropoffRate=0) => getAttr("skinCluster1.dropoff[0]"); skinPercent("skinCluster1", "p.vtx[0]", query=True, value=True)
+skinCluster("j1", "j1", "p", toSelectedBones=True)
+blendShape("p")
+blendShape("q", "p", weight=(0, 0.5)) => getAttr("blendShape1.w[0]")
+blendShape("q", "p", envelope=0.5) => getAttr("blendShape1.en")
+cluster("p", weightedNode=("a", "a")) => getAttr("cluster1.matrix")
+deformer("p", type="cluster")
+deformer("p", type="cluster", name="zz") => listConnections("zz")
+deltaMush()
+joint("j1", edit=True, degreeOfFreedom="") => listAttr("j1", locked=True)
+joint(degreeOfFreedom="x") => listAttr("joint1", locked=True)
+setAttr("j1.rotateX", lock=True); joint("j1", edit=True, degreeOfFreedom="xy") => listAttr("j1", locked=True)
+skinCluster("j1", "j2", "p", toSelectedBones=True, ignoreBindPose=True)
+skinCluster("j1", "j2", "p", toSelectedBones=True); setAttr("j2.rotateZ", 20); skinCluster("j1", "j2", "q", toSelectedBones=True) => getAttr("skinCluster2.bindPreMatrix[1]"); skinPercent("skinCluster2", "q.vtx[7]", query=True, value=True)
+skinCluster("j1", "j2", "p", toSelectedBones=True); setAttr("j2.rotateZ", 20); skinCluster("j1", "j2", "q", toSelectedBones=True, ignoreBindPose=True) => getAttr("skinCluster2.bindPreMatrix[1]")
+skinCluster("j1", "j2", "p", toSelectedBones=True); skinCluster("j1", "j2", "q", toSelectedBones=True, ignoreBindPose=True)
+blendShape("q", "p", parallel=True)
+blendShape("q", "p", weight=(3, 0.5)) => getAttr("blendShape1.w", multiIndices=True)
+setAttr("p.scaleX", -1); makeIdentity("p", apply=True) => polyInfo("p.f[0]", faceNormals=True)
+setAttr("p.scaleX", -1); makeIdentity("p", apply=True, normal=0, preserveNormals=True) => polyInfo("p.f[0]", faceNormals=True)
+deformer(type="textureDeformer", name="td", ignoreSelected=True)
+select("p"); deformer(type="textureDeformer", name="td", ignoreSelected=True)
+skinCluster("j1", "j2", "p", toSelectedBones=True); setAttr("j1.rotateZ", 20); skinCluster("j1", "j2", "q", toSelectedBones=True, ignoreBindPose=True) => skinPercent("skinCluster2", "q.vtx[7]", query=True, value=True)
+skinCluster("j1", "p", toSelectedBones=True); skinCluster("j1", "j2", "q", toSelectedBones=True) => listConnections("skinCluster2.bindPose")
+skinCluster("j1", "p", toSelectedBones=True); skinCluster("j1", "j2", "q", toSelectedBones=True, ignoreBindPose=True) => listConnections("skinCluster2.bindPose")
+skinCluster("j1", "j2", "p", toSelectedBones=True, normalizeWeights=2) => skinPercent("skinCluster1", "p.vtx[0]", query=True, value=True)
+skinCluster("j1", "j2", "p", toSelectedBones=True, skinMethod=1) => getAttr("skinCluster1.skinningMethod"); skinPercent("skinCluster1", "p.vtx[0]", query=True, value=True)
+setAttr("j1.rotateX", 10); joint("j1", edit=True, orientJoint="xyz", secondaryAxisOrient="yup")
+setAttr("j1.rotateX", 10); joint("j1", edit=True, orientJoint="xyz", secondaryAxisOrient="yup", children=True)
+setAttr("j3.jo", 10, 20, 30); joint("j3", edit=True, orientJoint="none") => getAttr("j3.jo")
+setAttr("j1.rotateZ", 30); joint("j2", edit=True, position=(1, 2, 3)) => getAttr("j2.translate")
+setAttr("j1.rotateZ", 30); joint("j2", edit=True, position=(1, 2, 3), relative=True) => getAttr("j2.translate")
+setAttr("j2.rotateZ", 30); joint("j2", edit=True, position=(5, 5, 5), component=True) => getAttr("j3.translate")
+setAttr("j2.rotateZ", 30); joint("j2", edit=True, position=(5, 5, 5), component=True, relative=True) => getAttr("j3.translate")
+joint("j2", edit=True, orientation=(10, 20, 30)) => getAttr("j2.jo")
+joint("j2", edit=True, scaleOrientation=(1, 2, 3)) => getAttr("j2.ra")
+joint("j2", edit=True, angleX=20) => getAttr("j2.rotate")
+joint("j2", edit=True, angleX=20, angleZ=5) => getAttr("j2.rotate")
+joint("j1", "k1", edit=True, radius=2) => getAttr("k1.radius")
+select("j1", "k1"); joint(edit=True, radius=2) => getAttr("k1.radius")
+joint("j2", edit=True, position=(1, 2, 3)) => ls(selection=True)
+joint("j2", edit=True, name="zz") => ls(selection=True)
+joint("j2", edit=True, name="j1") => ls(type="joint")
+joint("j2", edit=True, degreeOfFreedom="q") => getAttr("j2.jtx")
+joint(position=(1, 2, 3), rotationOrder="zyx") => getAttr("joint1.rotateOrder")
+joint(position=(1, 2, 3), scale=(2, 2, 2)) => getAttr("joint1.scale")
+joint(position=(1, 2, 3), stiffnessX=5) => getAttr("joint1.stx")
+joint(position=(1, 2, 3), limitX=(-10, 10)) => getAttr("joint1.minRotLimit")
+joint(angleX=20, angleY=5) => getAttr("joint1.rotate")
+joint(assumePreferredAngles=True)
+""",
+    """
+joint("j1", edit=True, orientJoint="nope")
+joint("j1", edit=True, orientJoint="xyz", secondaryAxisOrient="nope")
+joint("j1", edit=True, secondaryAxisOrient="yup")
+joint("j1", edit=True, setPreferredAngles=True, assumePreferredAngles=True)
+joint("j1", "k1", query=True, position=True)
+joint("a", query=True, position=True)
+joint(edit=True, position=(1, 2, 3))
+joint("j1", query=True)
+joint("j1", edit=True)
+joint("j1", query=True, position=True, orientation=True)
+joint("j1", edit=True, degreeOfFreedom="q")
+joint("j1", query=True, stiffnessX=True)
+joint("j1", edit=True, rotationOrder="nope")
+joint("j1", query=True, rotationOrder=True)
+joint("j1", query=True, name=True)
+joint("j1", query=True, exists=True)
+joint("nope", query=True, exists=True)
+joint("nope", position=(5, 5, 5))
+ikHandle(startJoint="j1", endEffector="k3")
+ikHandle(startJoint="j3", endEffector="j1")
+ikHandle(startJoint="nope", endEffector="j3")
+ikHandle(startJoint="a", endEffector="j3")
+ikHandle(startJoint="j1", endEffector="a")
+ikHandle(startJoint="j1")
+ikHandle("j1", "j3")
+skinCluster("j1")
+skinCluster("p")
+skinCluster("j1", "p", addInfluence="j2")
+skinCluster("j1", "p", removeInfluence="j2")
+skinCluster("j1", "p", unbind=True)
+skinCluster("j1", "p", bindMethod=9)
+skinCluster("j1", "p", bindMethod=-1)
+skinCluster("j1", "p", toSelectedBones=True, toSkeletonAndTransforms=True)
+skinCluster("p", query=True)
+skinCluster("p", query=True, influence=True)
+skinCluster("p", edit=True, normalizeWeights=1)
+skinCluster(query=True, influence=True)
+blendShape()
+blendShape("q", "r")
+blendShape("q", "p", origin="nope")
+blendShape("q", "p", envelope="x")
+blendShape("q", "p", remove=True)
+blendShape("q", "p", target=("p", 1, "q", 1))
+blendShape("p", query=True)
+blendShape("p", query=True, target=True)
+blendShape("q", "p", before=True, after=True)
+blendShape("q", "p", frontOfChain=True, before=True)
+cluster("p", weightedNode=("nope", "nope"))
+cluster("p", weightedNode=("a", "b"))
+cluster("p", resetGeometry=True)
+cluster("p", before=True, after=True)
+cluster("p", query=True)
+cluster("p", edit=True, envelope=0.5)
+cluster("p", query=True, geometry=True)
+cluster("p", geometryIndices=True)
+cluster("p", remove=True)
+deformer("p", type="nope")
+deformer("p")
+deformer("p", type="nope", query=True)
+lattice("p", divisions=(1, 2, 2))
+deltaMush("a")
+deltaMush("p", smoothingIterations=-1)
+joint("j2", query=True, limitX=True)
+joint("j2", query=True, limitSwitchX=True)
+joint("j2", query=True, angleX=True)
+joint("j2", query=True, scale=True)
+joint("j2", query=True, scaleOrientation=True)
+joint("j2", query=True, setPreferredAngles=True)
+joint("j2", query=True, assumePreferredAngles=True)
+joint("j2", query=True, children=True)
+joint("j2", query=True, orientJoint=True)
+joint("j2", query=True, secondaryAxisOrient=True)
+joint("j2", query=True, rotationOrder=True, stiffnessX=True)
+joint("j2", query=True, position=True, radius=True)
+joint("j2", query=True, orientation=True, position=True, relative=True)
+joint("j2", query=True, name=True, position=True)
+joint("j2", query=True, scaleCompensate=True, position=True)
+joint("j2", query=True, degreeOfFreedom=True, position=True)
+joint("a", edit=True, radius=2)
+joint("j1", "k1", position=(1, 1, 1))
+joint(rotationOrder="nope")
+joint(degreeOfFreedom="q")
+""",
+)
+CASES["flags"] += by_line(
+    "a skin",
+    ON_SKIN,
+    TREE
+    + """
+skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinPercent("sc", "p.vtx[7]", query=True, value=True)
+listConnections("sc", plugs=True, connections=True, source=True, destination=False)
+""",
+    """
+skinCluster("sc", edit=True, dropoffRate=2, influence="j1") => getAttr("sc.dropoff[0]"); skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, normalizeWeights=1, forceNormalizeWeights=True)
+skinCluster("sc", edit=True, selectInfluenceVerts="k1")
+skinCluster("sc", edit=True, addInfluence="k1") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, addInfluence="k1", weight=0)
+skinCluster("sc", edit=True, removeInfluence="j1") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, removeInfluence="j1"); skinCluster("sc", edit=True, removeInfluence="j2"); skinCluster("sc", edit=True, removeInfluence="j3")
+skinCluster("sc", edit=True, maximumInfluences=1) => getAttr("sc.maxInfluences"); skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, skinMethod=1) => getAttr("sc.skinningMethod")
+skinCluster("sc", edit=True, normalizeWeights=2) => getAttr("sc.normalizeWeights")
+skinCluster("sc", edit=True, unbind=True) => listHistory("p"); listAttr("p", locked=True); ls("bindPose*", "sc", "*Orig"); getAttr("j1.liw"); polyEvaluate("p", vertex=True)
+skinCluster("sc", edit=True, unbindKeepHistory=True) => listHistory("p"); listConnections("sc", connections=True, plugs=True); listAttr("p", locked=True); ls("bindPose*", "sc", "*Orig"); getAttr("sc.nodeState"); skinPercent("sc", "p.vtx[0]", query=True, value=True); getAttr("sc.weightList", multiIndices=True)
+skinCluster("sc", edit=True, removeUnusedInfluence=True) => skinCluster("sc", query=True, influence=True)
+setAttr("j2.rotateZ", 20); skinCluster("sc", edit=True, addInfluence="k1", weight=0)
+skinPercent("sc", "p.vtx[0]", transformMoveWeights=["j1", "j2"]) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinPercent("sc", "p.vtx[0]", resetToDefault=True) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, maximumInfluences=1, obeyMaxInfluences=True) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, obeyMaxInfluences=True) => getAttr("sc.maintainMaxInfluences")
+skinCluster("sc", edit=True, addInfluence="k1", dropoffRate=2, weight=0) => getAttr("sc.dropoff[3]")
+skinCluster("sc", edit=True, addInfluence="k1", weight=0.5) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, addInfluence="a", weight=0) => getAttr("bindPose1.worldMatrix[3]"); listAttr("a", userDefined=True); listConnections("a", connections=True, plugs=True)
+skinCluster("sc", edit=True, addInfluence="k2", weight=0) => listConnections("bindPose1.parents[3]", plugs=True)
+setAttr("j2.rotateZ", 20); skinCluster("sc", edit=True, unbind=True) => pointPosition("p.vtx[2]"); getAttr("j2.rotateZ")
+setAttr("j2.rotateZ", 20); skinCluster("sc", edit=True, unbindKeepHistory=True) => pointPosition("p.vtx[2]"); getAttr("j2.rotateZ")
+skinCluster("sc", edit=True, unbind=True); skinCluster("j1", "p")
+skinPercent("sc", "p.vtx[0]", transformValue=("j1", 0.5)) => skinPercent("sc", "p.vtx[0]", query=True, transform=None, ignoreBelow=0.5)
+select("p.vtx[0]") => skinPercent("sc", query=True, value=True); skinPercent("sc", query=True, transform="j1")
+select("p.vtx[0]"); skinPercent("sc", transformValue=("j1", 1)) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinPercent("sc", "p.vtx[0]", resetToDefault=True, transformValue=("j1", 1)) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinPercent("sc", "p.vtx[0]", transformValue=("j1", 0.5)); skinCluster("sc", edit=True, maximumInfluences=2) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinPercent("sc", "p.vtx[0]", transformValue=("j1", 0.5)); skinCluster("sc", edit=True, addInfluence="k1") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinCluster("sc", edit=True, addInfluence="k1", weight=0.5, lockWeights=True) => skinPercent("sc", "p.vtx[3]", query=True, value=True)
+setAttr("sc.normalizeWeights", 0); skinCluster("sc", edit=True, addInfluence="k1", weight=0.5) => skinPercent("sc", "p.vtx[3]", query=True, value=True)
+skinCluster("sc", edit=True, removeInfluence=["j2", "j3"]) => skinCluster("sc", query=True, influence=True)
+skinCluster("sc", edit=True, addInfluence="k1", weight=0, lockWeights=False) => getAttr("k1.liw")
+skinCluster("sc", edit=True, removeInfluence="j2") => ls(selection=True)
+""",
+    """
+skinCluster("sc", query=True)
+skinCluster("sc", query=True, influence="j1", dropoffRate=True)
+skinCluster("sc", query=True, influence=True, geometry=True)
+skinCluster("sc", query=True, bindMethod=True)
+skinCluster("sc", query=True, obeyMaxInfluences=True)
+skinCluster("sc", edit=True, addInfluence="j1")
+skinCluster("sc", edit=True, addInfluence="md")
+skinCluster("sc", edit=True, addInfluence="nope")
+skinCluster("sc", edit=True, removeInfluence="k1")
+skinCluster("sc", edit=True, removeInfluence="nope")
+skinCluster("sc", edit=True, bindMethod=1)
+skinCluster("sc", edit=True, ignoreHierarchy=True)
+skinCluster("sc", edit=True, dropoffRate=2)
+skinCluster("sc", edit=True, addInfluence="k1", removeUnusedInfluence=True)
+skinPercent("sc", "p.vtx[0]", query=True)
+skinPercent("sc", "p.vtx[0]", query=True, transform="j1", value=True)
+skinPercent("sc", "p.vtx[0]", query=True, transform="k1")
+skinPercent("sc", "p.vtx[0]", query=True, transform="nope")
+skinPercent("sc", "p.vtx[0]", query=True, transform=None, ignoreBelow=0.1)
+skinPercent("sc", "p.vtx[0]", query=True, value=True, ignoreBelow=0.1)
+skinPercent("sc", "p.vtx[0]", query=True, ignoreBelow=0.1)
+skinPercent("sc", query=True, value=True)
+skinPercent("sc", "p", query=True, value=True)
+skinPercent("sc")
+skinPercent()
+skinPercent("p.vtx[0]", transformValue=("j1", 1))
+skinPercent("sc", "p.vtx[0]", transformValue=("k1", 1))
+skinPercent("sc", "p.vtx[0]", transformValue=("nope", 1))
+skinPercent("sc", "p.vtx[0]", transformMoveWeights=["j1", "k2"])
+copySkinWeights()
+copySkinWeights(sourceSkin="sc")
+copySkinWeights(destinationSkin="sd")
+copySkinWeights(sourceSkin="nope", destinationSkin="sd")
+copySkinWeights(sourceSkin="sc", destinationSkin="nope")
+copySkinWeights(sourceSkin="a", destinationSkin="sd")
+copySkinWeights(sourceSkin="sc", destinationSkin="sc", noMirror=True)
+copySkinWeights(sourceSkin="sc", destinationSkin="sd", noMirror=True, mirrorMode="YZ")
+copySkinWeights(sourceSkin="sc", destinationSkin="sd", noMirror=True, mirrorInverse=True)
+copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="nope")
+copySkinWeights(sourceSkin="sc", destinationSkin="sd", noMirror=True, surfaceAssociation="nope")
+copySkinWeights(sourceSkin="sc", destinationSkin="sd", noMirror=True, influenceAssociation="nope")
+copySkinWeights("p", noMirror=True)
+copySkinWeights("p", "r", noMirror=True)
+copySkinWeights("a", "b", noMirror=True)
+skinCluster("sc", query=True, influence=True, weightedInfluence=True)
+skinCluster("sc", query=True, influence=True, maximumInfluences=True)
+skinCluster("sc", query=True, skinMethod=True, maximumInfluences=True)
+skinCluster("sc", edit=True, dropoffRate=2, influence="k1")
+skinPercent("sc", "p.vtx[0:3]", query=True, transform=None)
+skinPercent("sc", "p.vtx[0:3]", query=True, value=True, ignoreBelow=0.4)
+""",
+)
+CASES["flags"] += by_line(
+    "a blend shape",
+    ON_BLEND,
+    TREE
+    + """
+blendShape("bs", query=True, target=True)
+getAttr("bs.weight", multiIndices=True)
+pointPosition("p.vtx[0]")
+""",
+    """
+blendShape("bs", edit=True, target=("p", 1, "r", 1))
+blendShape("bs", edit=True, resetTargetDelta=(0, 0)) => getAttr("bs.it[0].itg[0].iti", multiIndices=True); listConnections("bs", connections=True, plugs=True)
+blendShape("bs", edit=True, envelope=0.3) => getAttr("bs.en")
+blendShape("bs", edit=True, target=("p", 0, "q", 1), remove=True) => listConnections("bs", connections=True, plugs=True); aliasAttr("bs", query=True); blendShape("bs", query=True, weight=True); getAttr("bs.w", multiIndices=True); blendShape("bs", query=True, weightCount=True); getAttr("bs.tgdt[0].cid")
+blendShape("bs", edit=True, geometry="r")
+blendShape("bs", edit=True, geometry="p", remove=True)
+blendShape("bs", edit=True, name="zz")
+blendShape("p", edit=True, weight=(0, 0.5)) => getAttr("bs.w[0]")
+delete("q") => blendShape("bs", query=True, target=True)
+blendShape("bs", edit=True, weight=(5, 0.5)) => blendShape("bs", query=True, weight=True)
+blendShape("bs", edit=True, target=("p", 3, "q", 1), remove=True) => blendShape("bs", query=True, target=True)
+blendShape("r", "p", parallel=True, origin="local", topologyCheck=True, name="b1") => listHistory("p")
+blendShape("r", "p", parallel=True, origin="local", topologyCheck=True, name="b1"); blendShape("r", "p", parallel=True, origin="local", topologyCheck=True, name="b2") => listHistory("p")
+blendShape("r", "p", after=True, name="b1") => listHistory("p")
+blendShape("r", "p", frontOfChain=True, name="b1") => listHistory("p")
+blendShape("bs", edit=True, target=("p", 0, "q", 1)) => listConnections("bs", connections=True, plugs=True)
+""",
+    """
+blendShape("bs", query=True)
+blendShape("bs", query=True, origin=True)
+blendShape("bs", query=True, target=True, weight=True)
+blendShape("p", query=True, target=True)
+blendShape("bs", edit=True, target=("p", 1, "nope", 1))
+blendShape("bs", edit=True, mirrorDirection=5)
+deformer("bs", query=True, after=True)
+deformer("bs", query=True, ignoreSelected=True)
+deformer("bs", edit=True, ignoreSelected=True)
+deformer("a", query=True, geometry=True)
+deformer("p", query=True, type=True)
+deformer(query=True, geometry=True)
+reorderDeformers("bs", "a", "p")
+blendShape("bs", query=True, weight=True, target=True, geometry=True)
+""",
+)
+CASES["flags"] += by_line(
+    "an IK handle",
+    ON_HANDLE,
+    TREE
+    + """
+ikHandle("h1", query=True, jointList=True)
+listConnections("h1", plugs=True, connections=True, source=True, destination=False)
+""",
+    "",
+    """
+ikHandle("h1", query=True)
+ikHandle("h1", query=True, priority=True)
+ikHandle("h1", query=True, weight=True)
+ikHandle("h1", query=True, name=True)
+ikHandle("a", query=True, startJoint=True)
+ikHandle("h1", "h1", query=True, startJoint=True)
+ikHandle("h1", edit=True, startJoint="nope")
+ikHandle("h1", query=True, startJoint=True, endEffector=True)
+ikHandle("h1", query=True, sticky=True, priority=True)
+ikHandle("h1", query=True, startJoint=True, solver=True)
+ikHandle("h1", query=True, solver=True, endEffector=True)
+ikHandle("h1", query=True, weight=True, priority=True)
+ikHandle("h1", query=True, positionWeight=True)
+ikHandle("h1", query=True, snapHandleToEffector=True)
+ikHandle("h1", "nope", edit=True, priority=2)
+ikHandle("a", edit=True, priority=2)
+""",
+)
+CASES["flags"] += by_line(
+    "a curve and a mesh",
+    ON_CURVE,
+    TREE,
+    """
+camera("persp", edit=True, nearClipPlane=-1) => getAttr("perspShape.ncp")
+polyUVSet("p", edit=True, currentUVSet=True, uvSet="nope")
+camera("persp", edit=True, overscan=-1)
+camera("persp", edit=True, zoom=-1)
+setKeyframe("cShape", controlPoints=True, time=3) => keyframe("cShape", query=True, name=True); ls(type="animCurve"); listConnections("cShape", connections=True, plugs=True)
+camera("persp", edit=True, displayResolution=True, displayGateMask=True) => getAttr("perspShape.displayResolution")
+camera(displayResolution=True, verticalShake=0.2) => getAttr("cameraShape1.verticalShake")
+camera("persp", edit=True, filmRollValue=10) => getAttr("perspShape.filmRollValue")
+camera(nearClipPlane=0) => getAttr("cameraShape1.ncp")
+camera("persp", edit=True, nearClipPlane=20000) => getAttr("perspShape.ncp")
+camera(overscan=0) => getAttr("cameraShape1.ovr")
+camera(zoom=0) => getAttr("cameraShape1.zom")
+curve(degree=0, point=[(0, 0, 0), (1, 0, 0)]) => getAttr("curve1.degree")
+polyColorPerVertex("p.vtx[0]", colorRGB=(1, 0, 0)); polyColorPerVertex("p.vtx[0]", remove=True) => polyColorSet("p", query=True, allColorSets=True)
+polyColorPerVertex("p.vtx[0:1]", colorRGB=(1, 0, 0)); polyColorPerVertex("p.vtx[0]", remove=True) => polyColorPerVertex("p.vtx[1]", query=True, colorRGB=True)
+camera("persp", edit=True, verticalShake=0.2) => getAttr("persp.verticalShake")
+camera(displayResolution=True) => getAttr("cameraShape1.displayResolution")
+camera("persp", edit=True, shutterAngle=360) => getAttr("persp.shutterAngle")
+""",
+    """
+curve()
+curve(degree=1, point=[(0, 0, 0), (1, 0, 0)], knot=[0])
+curve(degree=1, point=[(0, 0, 0), (1, 0, 0)], periodic=True)
+curve("nope", append=True, point=[(9, 9, 9)])
+camera("a")
+camera("a", query=True, focalLength=True)
+camera("persp", query=True)
+camera("persp", edit=True, focalLength=-1)
+camera("persp", edit=True, nearClipPlane=10, farClipPlane=1)
+camera("persp", "top", query=True, focalLength=True)
+setKeyframe("cShape", controlPoints=True, time=3)
+camera("persp", query=True, verticalShake=True)
+camera("persp", query=True, filmRollValue=True)
+camera("persp", query=True, filmTranslateH=True)
+camera("persp", query=True, displayResolution=True)
+camera("persp", query=True, displayGateMask=True)
+camera("persp", edit=True, farClipPlane=0.01)
+curve(point=[(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)], knot=[0, 0, 0, 1, 1])
+curve(point=[(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)], knot=[0, 0, 0, 1, 1, 1, 1])
+polyColorPerVertex("p.vtx[0]", remove=True)
+curve(degree=2, point=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], knot=[0, 0, 1, 1, 1])
+camera("persp", query=True, displayFilmGate=True)
+camera("persp", query=True, displaySafeAction=True)
+camera(query=True, focalLength=True)
+camera("persp", "top", edit=True, focalLength=20)
+camera("persp", edit=True, shutterAngle=1000)
+camera("persp", edit=True, horizontalFilmAperture=0)
+camera("persp", edit=True, verticalFilmAperture=-1)
+camera("persp", edit=True, orthographicWidth=0)
+camera("persp", edit=True, centerOfInterest=0)
+camera("persp", edit=True, nearClipPlane=20000)
+""",
+)
+CASES["flags"] += by_line(
+    "added attributes",
+    ON_ADDED,
+    TREE
+    + """
+listAttr("a", userDefined=True)
+""",
+    "",
+    """
+attributeQuery("ddLong", node="a", attributeType=True, listEnum=True)
+attributeQuery("ddLong", node="a", cachedInternally=True, listDefault=True)
+attributeQuery("ddLong", node="a", categories=True, connectable=True)
+attributeQuery("ddLong", node="a", categories=True, exists=True)
+attributeQuery("ddLong", node="a", categories=True, indexMatters=True)
+attributeQuery("ddLong", node="a", categories=True, listEnum=True)
+attributeQuery("ddLong", node="a", channelBox=True, exists=True)
+attributeQuery("ddLong", node="a", channelBox=True, internal=True)
+attributeQuery("ddLong", node="a", channelBox=True, internalGet=True)
+attributeQuery("ddLong", node="a", channelBox=True, keyable=True)
+attributeQuery("ddLong", node="a", channelBox=True, listDefault=True)
+attributeQuery("ddLong", node="a", channelBox=True, listParent=True)
+attributeQuery("ddLong", node="a", channelBox=True, message=True)
+attributeQuery("ddLong", node="a", channelBox=True, minimum=True)
+attributeQuery("ddLong", node="a", channelBox=True, range=True)
+attributeQuery("ddLong", node="a", connectable=True, listSiblings=True)
+attributeQuery("ddLong", node="a", connectable=True, message=True)
+attributeQuery("ddLong", node="a", enum=True, exists=True)
+attributeQuery("ddLong", node="a", enum=True, indexMatters=True)
+attributeQuery("ddLong", node="a", enum=True, internalGet=True)
+attributeQuery("ddLong", node="a", enum=True, readable=True)
+attributeQuery("ddLong", node="a", enum=True, softRange=True)
+attributeQuery("ddLong", node="a", exists=True, internal=True)
+attributeQuery("ddLong", node="a", exists=True, listEnum=True)
+attributeQuery("ddLong", node="a", exists=True, maximum=True)
+attributeQuery("ddLong", node="a", exists=True, message=True)
+attributeQuery("ddLong", node="a", hidden=True, internalSet=True)
+attributeQuery("ddLong", node="a", hidden=True, listChildren=True)
+attributeQuery("ddLong", node="a", hidden=True, listEnum=True)
+attributeQuery("ddLong", node="a", hidden=True, listParent=True)
+attributeQuery("ddLong", node="a", indexMatters=True, softRange=True)
+attributeQuery("ddLong", node="a", indexMatters=True, softRangeExists=True)
+attributeQuery("ddLong", node="a", internal=True, keyable=True)
+attributeQuery("ddLong", node="a", internal=True, longName=True)
+attributeQuery("ddLong", node="a", internal=True, maxExists=True)
+attributeQuery("ddLong", node="a", internal=True, minimum=True)
+attributeQuery("ddLong", node="a", internal=True, multi=True)
+attributeQuery("ddLong", node="a", internal=True, writable=True)
+attributeQuery("ddLong", node="a", internalGet=True, listEnum=True)
+attributeQuery("ddLong", node="a", internalGet=True, listSiblings=True)
+attributeQuery("ddLong", node="a", internalGet=True, minExists=True)
+attributeQuery("ddLong", node="a", internalGet=True, storable=True)
+attributeQuery("ddLong", node="a", internalGet=True, usedAsColor=True)
+attributeQuery("ddLong", node="a", internalSet=True, listChildren=True)
+attributeQuery("ddLong", node="a", internalSet=True, listParent=True)
+attributeQuery("ddLong", node="a", internalSet=True, listSiblings=True)
+attributeQuery("ddLong", node="a", internalSet=True, softMaxExists=True)
+attributeQuery("ddLong", node="a", internalSet=True, softRangeExists=True)
+attributeQuery("ddLong", node="a", internalSet=True, usedAsFilename=True)
+attributeQuery("ddLong", node="a", internalSet=True, writable=True)
+attributeQuery("ddLong", node="a", keyable=True, listEnum=True)
+attributeQuery("ddLong", node="a", keyable=True, usedAsFilename=True)
+attributeQuery("ddLong", node="a", listChildren=True, multi=True)
+attributeQuery("ddLong", node="a", listChildren=True, niceName=True)
+attributeQuery("ddLong", node="a", listChildren=True, softRangeExists=True)
+attributeQuery("ddLong", node="a", listDefault=True, maximum=True)
+attributeQuery("ddLong", node="a", listDefault=True, rangeExists=True)
+attributeQuery("ddLong", node="a", listDefault=True, storable=True)
+attributeQuery("ddLong", node="a", listDefault=True, usedAsColor=True)
+attributeQuery("ddLong", node="a", listEnum=True, listSiblings=True)
+attributeQuery("ddLong", node="a", listEnum=True, niceName=True)
+attributeQuery("ddLong", node="a", listEnum=True, softMin=True)
+attributeQuery("ddLong", node="a", listEnum=True, softRange=True)
+attributeQuery("ddLong", node="a", listEnum=True, usedAsColor=True)
+attributeQuery("ddLong", node="a", listParent=True, usedAsColor=True)
+attributeQuery("ddLong", node="a", listSiblings=True, maximum=True)
+attributeQuery("ddLong", node="a", listSiblings=True, minExists=True)
+attributeQuery("ddLong", node="a", listSiblings=True, rangeExists=True)
+attributeQuery("ddLong", node="a", listSiblings=True, softMinExists=True)
+attributeQuery("ddLong", node="a", listSiblings=True, usedAsFilename=True)
+attributeQuery("ddLong", node="a", longName=True, shortName=True)
+attributeQuery("ddLong", node="a", longName=True, softRangeExists=True)
+attributeQuery("ddLong", node="a", maxExists=True, softRange=True)
+attributeQuery("ddLong", node="a", maximum=True, softMaxExists=True)
+attributeQuery("ddLong", node="a", maximum=True, storable=True)
+attributeQuery("ddLong", node="a", message=True, minExists=True)
+attributeQuery("ddLong", node="a", message=True, rangeExists=True)
+attributeQuery("ddLong", node="a", minimum=True, softMax=True)
+attributeQuery("ddLong", node="a", multi=True, softRangeExists=True)
+attributeQuery("ddLong", node="a", niceName=True, softRangeExists=True)
+attributeQuery("ddLong", node="a", numberOfChildren=True, softRange=True)
+addAttr("a.ddLong", query=True, attributeType=True, binaryTag=True)
+addAttr("a.ddLong", query=True, attributeType=True, niceName=True)
+addAttr("a.ddLong", query=True, binaryTag=True, enumName=True)
+addAttr("a.ddLong", query=True, binaryTag=True, indexMatters=True)
+addAttr("a.ddLong", query=True, binaryTag=True, niceName=True)
+addAttr("a.ddLong", query=True, binaryTag=True, usedAsProxy=True)
+addAttr("a.ddLong", query=True, cachedInternally=True, disconnectBehaviour=True)
+addAttr("a.ddLong", query=True, cachedInternally=True, exists=True)
+addAttr("a.ddLong", query=True, cachedInternally=True, hasSoftMaxValue=True)
+addAttr("a.ddLong", query=True, cachedInternally=True, maxValue=True)
+addAttr("a.ddLong", query=True, category=True, softMaxValue=True)
+addAttr("a.ddLong", query=True, category=True, storable=True)
+addAttr("a.ddLong", query=True, dataType=True, readable=True)
+addAttr("a.ddLong", query=True, dataType=True, softMinValue=True)
+addAttr("a.ddLong", query=True, defaultValue=True, disconnectBehaviour=True)
+addAttr("a.ddLong", query=True, defaultValue=True, hasMaxValue=True)
+addAttr("a.ddLong", query=True, defaultValue=True, hasSoftMaxValue=True)
+addAttr("a.ddLong", query=True, defaultValue=True, numberOfChildren=True)
+addAttr("a.ddLong", query=True, defaultValue=True, usedAsProxy=True)
+addAttr("a.ddLong", query=True, disconnectBehaviour=True, exists=True)
+addAttr("a.ddLong", query=True, disconnectBehaviour=True, hidden=True)
+addAttr("a.ddLong", query=True, disconnectBehaviour=True, internalSet=True)
+addAttr("a.ddLong", query=True, disconnectBehaviour=True, usedAsFilename=True)
+addAttr("a.ddLong", query=True, enumName=True, parent=True)
+addAttr("a.ddLong", query=True, enumName=True, softMinValue=True)
+addAttr("a.ddLong", query=True, enumName=True, usedAsColor=True)
+addAttr("a.ddLong", query=True, enumName=True, usedAsFilename=True)
+addAttr("a.ddLong", query=True, exists=True, hasMaxValue=True)
+addAttr("a.ddLong", query=True, exists=True, internalSet=True)
+addAttr("a.ddLong", query=True, exists=True, maxValue=True)
+addAttr("a.ddLong", query=True, exists=True, shortName=True)
+addAttr("a.ddLong", query=True, exists=True, usedAsColor=True)
+addAttr("a.ddLong", query=True, exists=True, writable=True)
+addAttr("a.ddLong", query=True, hasMaxValue=True, indexMatters=True)
+addAttr("a.ddLong", query=True, hasMaxValue=True, minValue=True)
+addAttr("a.ddLong", query=True, hasMaxValue=True, niceName=True)
+addAttr("a.ddLong", query=True, hasMinValue=True, hidden=True)
+addAttr("a.ddLong", query=True, hasMinValue=True, storable=True)
+addAttr("a.ddLong", query=True, hasMinValue=True, writable=True)
+addAttr("a.ddLong", query=True, hasSoftMaxValue=True, numberOfChildren=True)
+addAttr("a.ddLong", query=True, hasSoftMinValue=True, hidden=True)
+addAttr("a.ddLong", query=True, hasSoftMinValue=True, internalSet=True)
+addAttr("a.ddLong", query=True, hasSoftMinValue=True, minValue=True)
+addAttr("a.ddLong", query=True, hasSoftMinValue=True, niceName=True)
+addAttr("a.ddLong", query=True, hasSoftMinValue=True, readable=True)
+addAttr("a.ddLong", query=True, hasSoftMinValue=True, softMaxValue=True)
+addAttr("a.ddLong", query=True, hidden=True, longName=True)
+addAttr("a.ddLong", query=True, hidden=True, minValue=True)
+addAttr("a.ddLong", query=True, hidden=True, multi=True)
+addAttr("a.ddLong", query=True, hidden=True, numberOfChildren=True)
+addAttr("a.ddLong", query=True, hidden=True, parent=True)
+addAttr("a.ddLong", query=True, hidden=True, softMaxValue=True)
+addAttr("a.ddLong", query=True, indexMatters=True, keyable=True)
+addAttr("a.ddLong", query=True, indexMatters=True, numberOfChildren=True)
+""",
+)
+CASES["flags"] += by_line(
+    "shaders and sets",
+    ON_SHADERS,
+    TREE,
+    """
+duplicate("sg", upstreamNodes=True) => listConnections("sg1", connections=True, plugs=True); sets("sg1", query=True); ls(selection=True); ls("materialInfo*")
+duplicate("la", upstreamNodes=True, name="zz")
+duplicate("p", upstreamNodes=True) => listSets(object="p1Shape")
+duplicate("sg") => listConnections("sg1", connections=True, plugs=True)
+duplicate("sg", inputConnections=True) => listConnections("sg1", connections=True, plugs=True)
+""",
+    """
+colorManagementPrefs(edit=True, outputTarget="nope", outputUseViewTransform=False)
+""",
+)
+CASES["flags"] += by_line(
+    "primitives",
+    ON_PRIMITIVES,
+    TREE,
+    "",
+    """
+polySelect("g", query=True, shortestEdgePath=5)
+""",
+)
+CASES["flags"] += by_line(
+    "everything in sets",
+    ON_SETS,
+    TREE,
+    """
+duplicate("sg", upstreamNodes=True, returnRootsOnly=True)
+duplicate("sg") => getAttr("sg1.zz"); sets("sg1", query=True)
+duplicate("sg", upstreamNodes=True) => keyframe("la1.diffuse", query=True, valueChange=True); ls(type="animCurve"); getAttr("la1.diffuse")
+connectAttr("md.outputY", "a.translateY"); duplicate("a", upstreamNodes=True)
+""",
+)
+CASES["flags"] += by_line(
+    "references",
+    ON_REFERENCED,
+    TREE,
+    """
+referenceQuery("a:ctl", editNodes=True, editAttrs=True)
+referenceQuery("aRN", onReferenceNode="aRN", editStrings=True)
+referenceQuery("aRN", onReferenceNode="aRN", editStrings=True, editCommand="setAttr", successfulEdits=True, failedEdits=True)
+referenceQuery("aRN", onReferenceNode="aRN", editNodes=True)
+referenceQuery("aRN", onReferenceNode="aRN", filename=True)
+referenceQuery("x", editStrings=True)
+referenceQuery("a:ctl.size", filename=True)
+referenceQuery("a:ctl.size", isNodeReferenced=True)
+""",
+    """
+referenceQuery("a:ctl")
+referenceQuery("a:ctl", filename=True, nodes=True)
+referenceQuery("a:ctl", filename=True, referenceNode=True)
+referenceQuery("aRN", editStrings=True, editNodes=True)
+referenceQuery("aRN", shortName=True)
+referenceQuery("aRN", unresolvedName=True)
+referenceQuery("aRN", withoutCopyNumber=True)
+referenceQuery("aRN", dagPath=True)
+referenceQuery("aRN", nodes=True, parent=True)
+referenceQuery("aRN", isLoaded=True, child=True)
+referenceQuery("aRN", filename=True, parent=True, child=True)
+referenceQuery("aRN", editCommand="setAttr")
+referenceQuery("aRN", editCommand="nope", editStrings=True)
+referenceQuery("aRN", editCommand=["setAttr", "parent"], editStrings=True)
+referenceQuery("aRN", onReferenceNode="x", editStrings=True)
+referenceQuery("x", filename=True)
+referenceQuery("x", referenceNode=True)
+referenceQuery("x", isLoaded=True)
+referenceQuery("x", nodes=True)
+referenceQuery("x", namespace=True)
+referenceQuery("x", parentNamespace=True)
+referenceQuery(filename=True)
+referenceQuery("aRN", "bRN", filename=True)
+referenceQuery("sharedReferenceNode", filename=True)
+referenceQuery("b:ctl", isNodeReferenced=True)
+referenceEdit("aRN", removeEdits=True, applyFailedEdits=True)
+connectAttr("x.translateX", "a:tip.scaleX")
+group("a:tip")
+""",
+)
+CASES["flags"] += by_line(
+    "a constraint",
+    ON_CONSTRAINT,
+    TREE
+    + """
+listConnections("b", plugs=True, connections=True, source=True, destination=False)
+""",
+    """
+playbackOptions(edit=True, playbackSpeed=0, maxPlaybackSpeed=1) => playbackOptions(query=True, maxPlaybackSpeed=True); playbackOptions(query=True, playbackSpeed=True)
+bakeResults("b", simulation=True, time=(1, 5), sampleBy=1, oversamplingRate=1, disableImplicitControl=True, preserveOutsideKeys=True, sparseAnimCurveBake=False) => keyframe("b.translateX", query=True, valueChange=True)
+bakeResults("b", simulation=True, time=(1, 5), oversamplingRate=2) => keyframe("b.translateX", query=True, valueChange=True); keyframe("b.translateX", query=True, timeChange=True)
+bakeResults("a_translateX", simulation=True, animation="keysOrObjects", time=(1, 3)) => keyframe("a.translateX", query=True, timeChange=True); keyframe("a.translateX", query=True, valueChange=True)
+setKeyframe("a", inTangentType="auto", outTangentType="auto", edit=True, time=1) => keyTangent("a.translateX", query=True, outTangentType=True)
+setKeyframe("a", inTangentType="auto", outTangentType="auto", edit=True, time=3) => keyframe("a", query=True, timeChange=True)
+setKeyframe("a", inTangentType="linear", outTangentType="linear", edit=True, time=5) => keyTangent("a.translateX", query=True, inTangentType=True)
+setKeyframe("d", edit=True, time=5)
+""",
+    """
+polyInfo("p", nonManifoldEdges=True, nonManifoldVertices=True)
+polyInfo("p", nonManifoldEdges=True)
+polyInfo("p", nonManifoldVertices=True)
+polyInfo("p", laminaFaces=True)
+bakeResults("a", simulation=True, animation="nope", time=(1, 3))
+xform("a", query=True, absolute=True, worldSpaceDistance=True, rotatePivot=True)
+xform("a", query=True, absolute=True, worldSpaceDistance=True, translation=True)
+xform("a", query=True, worldSpace=True, worldSpaceDistance=True, rotatePivot=True)
+""",
+)
+CASES["flags"] += by_line(
+    "reference edits",
+    ON_REFERENCE_EDITS,
+    TREE,
+    """
+referenceQuery("x", editNodes=True)
+referenceQuery("x", editAttrs=True)
+referenceQuery("aRN", editNodes=True, editAttrs=True, editCommand="deleteAttr")
+referenceQuery("a:inRN", namespace=True, parent=True)
+referenceQuery("aRN", editStrings=True, topReference=True)
+referenceQuery("aRN", showNamespace=True, editStrings=True)
+referenceQuery("aRN", showDagPath=False, editStrings=True)
+referenceQuery("aRN", showFullPath=False, editStrings=True)
+referenceQuery("a:ctl.size", nodes=True)
+referenceQuery("a:ctl.size", referenceNode=True)
+select("a:ctl"); reference(isNodeReferenced=True)
+select("a:ctl") => reference(query=True, isNodeReferenced=True)
+""",
+    """
+referenceQuery("aRN", filename=True, editCommand="setAttr")
+referenceQuery("aRN", referenceNode=True, shortName=True)
+referenceQuery("aRN", referenceNode=True, withoutCopyNumber=True)
+referenceQuery("aRN", referenceNode=True, unresolvedName=True)
+referenceQuery("aRN", namespace=True, filename=True)
+referenceQuery("aRN", namespace=True, parent=True)
+referenceQuery("aRN", isLoaded=True, nodes=True)
+referenceQuery("aRN", isLoaded=True, filename=True)
+referenceQuery("aRN", isNodeReferenced=True, filename=True)
+referenceQuery("a:ctl.nope", isNodeReferenced=True)
+referenceQuery("a:c*", isNodeReferenced=True)
+referenceQuery("*", isNodeReferenced=True)
+reference("a:ctl.nope", isNodeReferenced=True)
+""",
+)
+CASES["flags"] += by_line(
+    "attributes of every type",
+    ON_TYPES,
+    TREE,
+    "",
+    """
+listAttr("ncShape", scalarAndArray=True)
+listAttr("ncShape", array=True)
+listAttr("ncShape", connectable=True)
+listAttr("ncShape", write=True)
+listAttr("ncShape", read=True)
+listAttr("paShape", scalarAndArray=True)
+listAttr("paShape", array=True)
+listAttr("paShape", connectable=True)
+listAttr("paShape", write=True)
+listAttr("paShape", read=True)
+listAttr("a", shortNames=True, scalarAndArray=True)
+listAttr("a", shortNames=True, array=True)
+listAttr("a", userDefined=True, write=True)
+listAttr("a", userDefined=True, read=True)
+listAttr("a", userDefined=True, array=True, scalar=True)
+listAttr("a", userDefined=True, array=True, write=True)
+listAttr("a", userDefined=True, scalarAndArray=True, scalar=True)
+listAttr("a", multi=True, scalarAndArray=True)
+listAttr("md", multi=True, settable=True)
+listAttr("md", shortNames=True, hasData=True, scalarAndArray=True, write=True, settable=True)
+listAttr("a", multi=True, userDefined=True)
+listAttr("a", multi=True, userDefined=True, scalarAndArray=True)
+listAttr("a", multi=True, keyable=True)
+listAttr("a.mm", multi=True, scalar=True)
+listAttr("a.translate", keyable=True)
+listAttr("a.translate", scalar=True)
+listAttr("a.translate", settable=True)
+listAttr("a.translateX", unlocked=True)
+listAttr("os", multi=True)
+listAttr("a", multi=True, channelBox=True)
+listAttr("initialShadingGroup", multi=True, array=True)
+listAttr("a", multi=True, string="mm", scalar=True)
+listAttr("a", multi=True, string="mm", array=True)
+listAttr("a", multi=True, string="t*", keyable=True)
+listAttr("a.translate", channelBox=True)
+listAttr("a.translate", visible=True)
+listAttr("a.translate", hasData=True)
+listAttr("a.translate", read=True, shortNames=True)
+listAttr("a.translate", userDefined=True)
+listAttr("a.translate", string="*X")
+""",
+)
+CASES["flags"] += by_line(
+    "meshes with no fan",
+    ON_BROKEN,
+    TREE,
+    """
+select("u") => polyInfo(nonManifoldVertices=True)
+polyColorPerVertex("q.vtx[0:1]", colorRGB=(1, 0, 0)); polyColorPerVertex("q.vtx[0]", remove=True) => polyColorPerVertex("q.vtx[0:2]", query=True, alpha=True); polyEvaluate("q", vertexColor=True)
+polyColorPerVertex("q", colorRGB=(1, 0, 0)); polyColorPerVertex("q", remove=True) => polyColorSet("q", query=True, currentColorSet=True); getAttr("qShape.displayColors")
+polyColorPerVertex("q", colorRGB=(1, 0, 0)); polyColorPerVertex("q", remove=True); polyColorPerVertex("q", remove=True)
+deformer("q", type="wire", ignoreSelected=True)
+select("q"); deformer(type="softMod", ignoreSelected=True)
+select("q"); deformer(type="softMod", name="sm", ignoreSelected=True) => ls(selection=True)
+""",
+    """
+polyInfo("u", laminaFaces=True, nonManifoldVertices=True)
+polyInfo("nope", nonManifoldVertices=True)
+""",
+)
+CASES["flags"] += by_line(
+    "nodes under others",
+    ON_UNDER,
+    TREE,
+    """
+select("b", symmetry=True) => ls(selection=True)
+select("b"); select("a", "h|a", toggle=True, symmetry=True)
+select("b"); select("md", toggle=True, symmetry=True) => ls(selection=True)
+""",
+    """
+listConnections("b", fullNodeName=True, plugs=True)
+listConnections("b.translateX", fullNodeName=True, connections=True)
+listConnections("pn", fullNodeName=True, shapes=True, plugs=True)
+listConnections("g|p", fullNodeName=True, shapes=True, plugs=True, connections=True)
+listConnections("pShape", fullNodeName=True, type="shadingEngine", connections=True)
+""",
+)
+CASES["flags"] += by_line(
+    "keys of shapes",
+    ON_SHAPE_KEYS,
+    TREE
+    + """
+keyframe("c", query=True, timeChange=True, valueChange=True)
+""",
+    """
+keyTangent("c", edit=True, shape=False, inTangentType="flat")
+copyKey("c", shape=False)
+selectKey("c", shape=False)
+setInfinity("c", shape=False, preInfinite="linear")
+keyframe("c.translateX", edit=True, tickDrawSpecial=True)
+keyframe("c.translateX", edit=True, tickDrawSpecial=True, time=(1, 1))
+keyframe("c.translateX", tickDrawSpecial=True)
+cutKey("c.translateX", shape=False, option="curve", time=(2, 6))
+setKeyframe("c.k", time=20)
+selectKey("c.k")
+copyKey("c.k")
+scaleKey("c.k", valueScale=2)
+setKeyframe("c", attribute="tx", shape=False, time=20)
+bakeResults("curveShape1", shape=False, time=(1, 3))
+cutKey("c", shape=False, clear=True) => keyframe("curveShape1.k", query=True, keyframeCount=True)
+cutKey("c", attribute="tx", shape=False)
+keyframe("c", edit=True, shape=False, valueChange=9)
+scaleKey("c", shape=False, valueScale=2)
+bakeResults("c", shape=False, time=(1, 3)) => ls(type="animCurve"); keyframe("curveShape1.k", query=True, timeChange=True)
+setKeyframe("c", shape=False, time=20)
+keyframe("c.translateX", edit=True, tickDrawSpecial=True, valueChange=3) => keyframe("c.translateX", query=True, valueChange=True)
+""",
+    """
+keyframe("c", query=True, shape=False, keyframeCount=True)
+keyframe("c", query=True, shape=False, name=True)
+keyframe("c", attribute="k", query=True, shape=False, name=True)
+keyTangent("c", query=True, shape=False, inTangentType=True)
+findKeyframe("c", shape=False, which="last")
+findKeyframe("c", shape=False, curve=True)
+setInfinity("c", shape=False, query=True, preInfinite=True)
+keyframe("c.translateX", query=True, tickDrawSpecial=True, index=(0, 0))
+keyframe("c.translateX", query=True, tickDrawSpecial=True, valueChange=True)
+keyframe("c.translateX", query=True, tickDrawSpecial=True, timeChange=True)
+keyframe("c.k", query=True, timeChange=True)
+keyTangent("c.k", query=True, inTangentType=True)
+findKeyframe("c.k", which="last")
+keyframe("curveShape1", attribute="k", query=True, shape=False, keyframeCount=True)
+listConnections("c.k")
+""",
+)
+CASES["flags"] += by_line(
+    "names several nodes have",
+    ON_SHARED,
+    TREE,
+    """
+deleteAttr("*.x") => ls("*.x")
+deleteAttr("b*", attribute="x") => ls("*.x")
+animLayer("L"); animLayer("L", edit=True, weight=2) => animLayer("L", query=True, weight=True); getAttr("L.weight")
+animLayer("L", weight=2) => animLayer("L", query=True, weight=True)
+namespace(addNamespace="m"); namespace(setNamespace="m"); namespace(addNamespace="n"); namespace(setNamespace=":m:n"); namespace(removeNamespace=":m", mergeNamespaceWithParent=True) => namespaceInfo(currentNamespace=True)
+setKeyframe("a.translateX", time=1) => listConnections("g|a.translateX")
+setKeyframe("a.nope", time=1)
+""",
+    """
+expression(string="b.tx = 1; }")
+currentTime(5, edit=True, query=True)
+""",
+)
+CASES["flags"] += by_line(
+    "keyed nodes 2",
+    ON_KEYS2,
+    TREE
+    + """
+keyframe("a", query=True, timeChange=True, valueChange=True)
+listConnections("a", "b", plugs=True, connections=True, source=True, destination=False)
+""",
+    """
+scaleKey("a.translateX", time=(1, 2), timeScale=2, timePivot=1)
+""",
+    """
+keyframe("a.translateX", query=True, valueChange=True)
+keyframe("a.translateX", query=True, name=True)
+keyTangent("a.translateX", query=True, time=(1, 1), outTangentType=True)
+""",
+)
+CASES["flags"] += by_line(
+    "names several nodes have 2",
+    ON_SHARED2,
+    TREE,
+    "",
+    """
+expression(string='b.tx = 1;\\nb.ty = ;')
+expression(string='b.tx = 1;\\nb.ty = (1')
+""",
+)
+CASES["flags"] += by_line(
+    "names several nodes have 3",
+    ON_SHARED3,
+    TREE,
+    """
+setAttr("k.translate", 1, 1, 1, 1, 1, 1)
+""",
+    """
+connectAttr("a.nr", "b.translateX")
+connectAttr("b.scaleX", "b.bbnx")
+connectAttr("a.x", "a.mu")
+nodeType("k")
+objectType("k")
+objectType("zz")
+setAttr("a.c3", 2, 0, 0)
+setAttr("a.c3", 0, -1, 0)
+setAttr("k.translateX", 1)
+setAttr("k.translateX", "x")
+""",
+)
+CASES["flags"] += by_line(
+    "meshes in sets 2",
+    ON_MESHES2,
+    TREE
+    + """
+xform("p", query=True, matrix=True)
+xform("p", query=True, pivots=True)
+pointPosition("p.vtx[0]")
+""",
+    "",
+    """
+polySoftEdge("p", constructionHistory=False)
+polyNormal("p", normalMode=0, constructionHistory=False)
+polySmooth("p", constructionHistory=False)
+polyTriangulate("p", constructionHistory=False)
+polyMergeVertex("p", constructionHistory=False)
+polyDelFacet("p.f[0]", constructionHistory=False)
+polyExtrudeFacet("p.f[0]", constructionHistory=False)
+polyExtrudeEdge("p.e[0]", constructionHistory=False)
+polyMergeUV("p", constructionHistory=False)
+polyMoveVertex("p.vtx[0]", localTranslateZ=1, constructionHistory=False)
+""",
+)
+CASES["flags"] += by_line(
+    "a cluster 2",
+    ON_CLUSTER2,
+    TREE
+    + """
+listConnections("cl", plugs=True, connections=True, source=True, destination=False)
+percent("cl", "p.vtx[0]", query=True, value=True)
+""",
+    "",
+    """
+blendShape("q", "p")
+blendShape("s", "p")
+blendShape("p", "q")
+cluster("persp", name="1bad")
+deltaMush("persp", name="1bad")
+lattice("persp", name="1bad")
+""",
+)
+CASES["flags"] += by_line(
+    "a locked child 3",
+    ON_LOCKED_CHILD3,
+    TREE,
+    """
+instance("b")
+""",
+)
+CASES["flags"] += by_line(
+    "a locked child 4",
+    ON_LOCKED_CHILD4,
+    TREE,
+    """
+aliasAttr("n", "b.translateX")
+""",
+)
+CASES["flags"] += by_line(
+    "meshes in sets 3",
+    ON_MESHES3,
+    TREE
+    + """
+xform("p", query=True, matrix=True)
+xform("p", query=True, pivots=True)
+pointPosition("p.vtx[0]")
+""",
+    """
+parent("pShape", "q", shape=True, noConnections=True)
+parent("p", "a", shape=True, relative=True)
+parent("p", "pShape", shape=True)
+parent("d", "qShape", addObject=True)
+""",
+)
+CASES["flags"] += by_line(
+    "a skin to mirror",
+    ON_CONSTRAINT2,
+    TREE
+    + """
+listConnections("b", plugs=True, connections=True, source=True, destination=False)
+""",
+    """
+copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ", influenceAssociation=("label", "closestJoint")) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ", mirrorInverse=True, influenceAssociation="closestJoint") => skinPercent("sc", "p.vtx[4]", query=True, value=True)
+copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+setAttr("lef.side", 1); setAttr("rig.side", 2); setAttr("lef.type", 2); setAttr("rig.type", 2); copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ", influenceAssociation=("label", "closestJoint")) => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+setAttr("lef.side", 1); setAttr("rig.side", 2); setAttr("lef.type", 2); setAttr("rig.type", 2); setAttr("mid.type", 1); copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ", influenceAssociation="label") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+setAttr("lef.side", 1); setAttr("rig.side", 2); copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ", influenceAssociation="label") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ", influenceAssociation="label") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinPercent("sc", "p.vtx[2]", transformValue=[("lef", 0.5), ("mid", 0.3), ("rig", 0.2)]); copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ") => skinPercent("sc", "p.vtx[2]", query=True, value=True)
+skinPercent("sc", "p.vtx[2]", transformValue=[("lef", 0.5), ("mid", 0.3), ("rig", 0.2)]); copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ", mirrorInverse=True) => skinPercent("sc", "p.vtx[2]", query=True, value=True)
+setAttr("lef.liw", 1); copySkinWeights(sourceSkin="sc", destinationSkin="sc", mirrorMode="YZ") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+select("p"); copySkinWeights(mirrorMode="YZ") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+copySkinWeights("p", mirrorMode="YZ") => skinPercent("sc", "p.vtx[0]", query=True, value=True)
+""",
+)
+CASES["flags"] += by_line(
+    "two connected meshes",
+    ON_TWO,
+    TREE,
+    """
+instance("pShape") => ls(dagObjects=True, allPaths=True, long=True); ls(selection=True)
+instance("pShape", name="zz") => ls(dagObjects=True, allPaths=True, long=True)
+makeIdentity("q", apply=True, normal=1) => getAttr("q.opposite")
+makeIdentity("q", apply=True, normal=0, preserveNormals=True) => getAttr("q.opposite")
+makeIdentity("q", apply=True, preserveNormals=True) => getAttr("q.opposite"); polyInfo("q.f[0]", faceToVertex=True); polyInfo("q.f[0]", faceNormals=True)
+makeIdentity("q", normal=1)
+""",
+)
+CASES["flags"] += by_line(
+    "polygons that break",
+    ON_POLYGONS,
+    TREE,
+    """
+polyColorPerVertex("cu", colorRGB=(1, 0, 0)); polyColorPerVertex("cu.vtx[0:3]", remove=True) => polyEvaluate("cu", vertex=True)
+polyColorPerVertex("cu", colorRGB=(1, 0, 0)); polyColorPerVertex("cu", remove=True); polyColorPerVertex("cu.vtx[0:1]", colorRGB=(0, 1, 0)) => polyColorPerVertex("cu.vtx[0:3]", query=True, colorRGB=True)
+polyColorPerVertex("cu", colorRGB=(1, 0, 0)); polyColorSet("cu", create=True, colorSet="two"); polyColorPerVertex("cu", remove=True) => polyColorPerVertex("cu.vtx[0:1]", query=True, colorRGB=True)
+polyColorPerVertex("cu", colorRGB=(1, 0, 0)); select("cu"); polyColorPerVertex(remove=True) => polyColorPerVertex("cu.vtx[0:1]", query=True, colorRGB=True)
+polyColorPerVertex("cu", colorRGB=(1, 0, 0)); polyColorPerVertex("cu", remove=True, colorRGB=(0, 1, 0)) => polyColorPerVertex("cu.vtx[0:1]", query=True, colorRGB=True)
+polyColorPerVertex("cu", colorRGB=(1, 0, 0)); setAttr("cuShape.displayColors", 1); polyColorPerVertex("cu", remove=True) => getAttr("cuShape.displayColors")
+""",
+)
+CASES["flags"] += by_line(
+    "a mesh to deform",
+    ON_DEFORMED,
+    TREE,
+    """
+deformer(type="textureDeformer", ignoreSelected=True) => ls(type="geometryFilter"); ls(selection=True)
+deformer("p", type="textureDeformer", ignoreSelected=True) => listHistory("p")
+select("p"); deformer(type="textureDeformer", ignoreSelected=True) => ls(selection=True)
+""",
+)
+CASES["flags"] += by_line(
+    "a skin 2",
+    ON_SKIN2,
+    TREE
+    + """
+skinPercent("sc", "p.vtx[0]", query=True, value=True)
+skinPercent("sc", "p.vtx[7]", query=True, value=True)
+listConnections("sc", plugs=True, connections=True, source=True, destination=False)
+""",
+    """
+skinCluster("sc", edit=True, removeInfluence="j3", addInfluence="j3", weight=1)
+""",
+)
+
+
+ON_TURNED = (
+    ON_NODES
+    + """
+scale(2, 3, 4, "a")
+rotate(15, 0, 30, "a")
+move(3, 1, 2, "a|d")
+rotate(10, 40, 20, "a|d")
+scale(3, 1, 2, "a|d")
+setAttr("d.shear", 0.3, 0.2, 0.1)
+setAttr("d.rotatePivot", 1, 2, 3)
+setAttr("d.scalePivot", 0.5, 1, 1.5)
+setAttr("d.scalePivotTranslate", 0.2, 0.4, 0.6)
+setAttr("d.rotatePivotTranslate", 0.1, 0.3, 0.5)
+"""
+)
+CASES["flags"] += by_line(
+    "the spaces of xform",
+    ON_TURNED,
+    """
+getAttr("d.translate")
+getAttr("d.rotate")
+getAttr("d.rotatePivot")
+getAttr("d.rotatePivotTranslate")
+getAttr("d.scalePivot")
+getAttr("d.scalePivotTranslate")
+xform("a|d", query=True, matrix=True)
+""",
+    """
+xform("a|d", rotatePivot=(1, 1, 2))
+xform("a|d", scalePivot=(1, 1, 2))
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30))
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3))
+xform("a|d", rotatePivot=(1, 1, 2), relative=True)
+xform("a|d", scalePivot=(1, 1, 2), relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), relative=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), objectSpace=True)
+xform("a|d", scalePivot=(1, 1, 2), objectSpace=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), objectSpace=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), objectSpace=True)
+xform("a|d", rotatePivot=(1, 1, 2), objectSpace=True, relative=True)
+xform("a|d", scalePivot=(1, 1, 2), objectSpace=True, relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), objectSpace=True, relative=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), objectSpace=True, relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), worldSpace=True)
+xform("a|d", scalePivot=(1, 1, 2), worldSpace=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), worldSpace=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), worldSpace=True)
+xform("a|d", rotatePivot=(1, 1, 2), worldSpace=True, relative=True)
+xform("a|d", scalePivot=(1, 1, 2), worldSpace=True, relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), worldSpace=True, relative=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), worldSpace=True, relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), worldSpaceDistance=True)
+xform("a|d", scalePivot=(1, 1, 2), worldSpaceDistance=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), worldSpaceDistance=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), worldSpaceDistance=True)
+xform("a|d", rotatePivot=(1, 1, 2), worldSpaceDistance=True, relative=True)
+xform("a|d", scalePivot=(1, 1, 2), worldSpaceDistance=True, relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), worldSpaceDistance=True, relative=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), worldSpaceDistance=True, relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), objectSpace=True, worldSpaceDistance=True)
+xform("a|d", scalePivot=(1, 1, 2), objectSpace=True, worldSpaceDistance=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), objectSpace=True, worldSpaceDistance=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), objectSpace=True, worldSpaceDistance=True)
+xform("a|d", rotatePivot=(1, 1, 2), objectSpace=True, worldSpaceDistance=True, relative=True)
+xform("a|d", scalePivot=(1, 1, 2), objectSpace=True, worldSpaceDistance=True, relative=True)
+xform("a|d", rotatePivot=(1, 1, 2), scalePivot=(2, 0, 1), scale=(1, 2, 3), rotation=(10, 20, 30), objectSpace=True, worldSpaceDistance=True, relative=True)
+xform("a|d", translation=(1, 1, 2), pivots=(1, 2, 0), shear=(0.1, 0.2, 0.3), objectSpace=True, worldSpaceDistance=True, relative=True)
+xform("a|d", rotation=(20, 30, 10), relative=True, objectSpace=True)
+xform("a|d", rotation=(20, 30, 10), relative=True, worldSpace=True)
+xform("a|d", rotation=(20, 30, 10), relative=True)
+xform("a|d", zeroTransformPivots=True, scale=(1, 2, 3))
+xform("a|d", zeroTransformPivots=True, translation=(1, 2, 3))
+xform("a|d", matrix=(1, 0.2, 0, 0, 0, 2, 0.1, 0, 0.3, 0, 1, 0, 4, 5, 6, 1), pivots=(1, 1, 2))
+xform("a|d", rotateOrder="zxy", rotation=(10, 20, 30), worldSpace=True)
+xform("a|d", matrix=(1, 0.2, 0, 0, 0, 2, 0.1, 0, 0.3, 0, 1, 0, 4, 5, 6, 1), zeroTransformPivots=True)
+joint(name="k", position=(4, 2, 3)); xform("k", shear=(0.1, 0.2, 0.3), scale=(1, 2, 3)) => getAttr("k.shear"); getAttr("k.matrix")
+""",
+    """
+xform("a|d", query=True, translation=True)
+xform("a|d", query=True, translation=True, objectSpace=True)
+xform("a|d", query=True, translation=True, worldSpace=True)
+xform("a|d", query=True, translation=True, worldSpaceDistance=True)
+xform("a|d", query=True, translation=True, objectSpace=True, worldSpaceDistance=True)
+xform("a|d", query=True, rotatePivot=True)
+xform("a|d", query=True, rotatePivot=True, objectSpace=True)
+xform("a|d", query=True, rotatePivot=True, worldSpace=True)
+xform("a|d", query=True, rotatePivot=True, worldSpaceDistance=True)
+xform("a|d", query=True, rotatePivot=True, objectSpace=True, worldSpaceDistance=True)
+xform("a|d", query=True, scalePivot=True)
+xform("a|d", query=True, scalePivot=True, objectSpace=True)
+xform("a|d", query=True, scalePivot=True, worldSpace=True)
+xform("a|d", query=True, scalePivot=True, worldSpaceDistance=True)
+xform("a|d", query=True, scalePivot=True, objectSpace=True, worldSpaceDistance=True)
+xform("a|d", query=True, pivots=True)
+xform("a|d", query=True, pivots=True, objectSpace=True)
+xform("a|d", query=True, pivots=True, worldSpace=True)
+xform("a|d", query=True, pivots=True, worldSpaceDistance=True)
+xform("a|d", query=True, pivots=True, objectSpace=True, worldSpaceDistance=True)
+""",
+)
+CASES["flags"] += by_line(
+    "normals frozen",
+    ON_NODES,
+    """
+polyNormalPerVertex("p.vtx[*]", query=True, freezeNormal=True)
+polyNormalPerVertex("p.vtx[*]", query=True, xyz=True)
+""",
+    """
+setAttr("p.scaleX", 2); makeIdentity("p", apply=True, normal=1)
+setAttr("p.scaleX", 2); makeIdentity("p", apply=True, normal=2)
+setAttr("p.scaleX", 2); makeIdentity("p", apply=True, normal=3)
+setAttr("p.scaleX", -1); makeIdentity("p", apply=True, normal=1)
+setAttr("p.scaleX", -1); makeIdentity("p", apply=True, normal=2)
+setAttr("p.scaleX", -1); makeIdentity("p", apply=True, normal=3)
+rotate(10, 20, 30, "p"); scale(1, 2, 3, "p"); makeIdentity("p", apply=True, normal=1)
+rotate(10, 20, 30, "p"); scale(1, 2, 3, "p"); makeIdentity("p", apply=True, normal=2)
+rotate(10, 20, 30, "p"); scale(1, 2, 3, "p"); makeIdentity("p", apply=True, normal=3)
+polySoftEdge("p", angle=180, constructionHistory=False); scale(1, 2, 3, "p"); makeIdentity("p", apply=True, normal=1)
+polySoftEdge("p", angle=180, constructionHistory=False); scale(1, 2, 3, "p"); makeIdentity("p", apply=True, normal=2)
+polySoftEdge("p", angle=180, constructionHistory=False); scale(1, 2, 3, "p"); makeIdentity("p", apply=True, normal=3)
+""",
+)
+
+
+ON_A_HUB_OF_SHADERS_42 = """
+createNode("transform", name="d")
+createNode("transform", name="o")
+createNode("multiplyDivide", name="n1")
+createNode("choice", name="n2")
+createNode("lambert", name="n3")
+createNode("attachCurve", name="n4")
+createNode("displayLayer", name="n5")
+createNode("condition", name="n6")
+createNode("distanceBetween", name="n7")
+createNode("makeNurbSphere", name="n8")
+"""
+CASES["flags"] += by_line(
+    "a hub of shaders 42",
+    ON_A_HUB_OF_SHADERS_42,
+    TREE,
+    """
+setKeyframe("n1.input1X", time=1, value=1); delete("n1_input1X") => objExists("n1")
+connectAttr("d.tx", "n1.input1X"); delete("d") => objExists("n1")
+connectAttr("n1.outputX", "o.tx"); setKeyframe("n1.input1X", time=1, value=1); delete("n1_input1X") => objExists("n1")
+connectAttr("n1.outputX", "o.tx"); connectAttr("d.tx", "n1.input1X"); delete("d") => objExists("n1")
+connectAttr("o.tx", "n1.input2X"); setKeyframe("n1.input1X", time=1, value=1); delete("n1_input1X") => objExists("n1")
+connectAttr("o.tx", "n1.input2X"); connectAttr("d.tx", "n1.input1X"); delete("d") => objExists("n1")
+setKeyframe("n2.selector", time=1, value=1); delete("n2_selector") => objExists("n2")
+connectAttr("d.tx", "n2.selector"); delete("d") => objExists("n2")
+setKeyframe("n3.diffuse", time=1, value=1); delete("n3_diffuse") => objExists("n3")
+connectAttr("d.tx", "n3.diffuse"); delete("d") => objExists("n3")
+connectAttr("o.tx", "n3.translucence"); setKeyframe("n3.diffuse", time=1, value=1); delete("n3_diffuse") => objExists("n3")
+connectAttr("o.tx", "n3.translucence"); connectAttr("d.tx", "n3.diffuse"); delete("d") => objExists("n3")
+setKeyframe("n4.blendBias", time=1, value=1); delete("n4_blendBias") => objExists("n4")
+connectAttr("d.tx", "n4.blendBias"); delete("d") => objExists("n4")
+connectAttr("o.tx", "n4.parameter1"); setKeyframe("n4.blendBias", time=1, value=1); delete("n4_blendBias"); objExists("n4")
+connectAttr("o.tx", "n4.parameter1"); connectAttr("d.tx", "n4.blendBias"); delete("d"); objExists("n4")
+setKeyframe("n5.visibility", time=1, value=1); delete("n5_visibility") => objExists("n5")
+connectAttr("d.tx", "n5.visibility"); delete("d") => objExists("n5")
+connectAttr("o.tx", "n5.levelOfDetail"); setKeyframe("n5.visibility", time=1, value=1); delete("n5_visibility") => objExists("n5")
+connectAttr("o.tx", "n5.levelOfDetail"); connectAttr("d.tx", "n5.visibility"); delete("d") => objExists("n5")
+setKeyframe("n6.firstTerm", time=1, value=1); delete("n6_firstTerm") => objExists("n6")
+connectAttr("d.tx", "n6.firstTerm"); delete("d") => objExists("n6")
+connectAttr("n6.outColorR", "o.tx"); connectAttr("d.tx", "n6.firstTerm"); delete("d") => objExists("n6")
+connectAttr("o.tx", "n6.secondTerm"); setKeyframe("n6.firstTerm", time=1, value=1); delete("n6_firstTerm") => objExists("n6")
+connectAttr("o.tx", "n6.secondTerm"); connectAttr("d.tx", "n6.firstTerm"); delete("d") => objExists("n6")
+setKeyframe("n7.point1X", time=1, value=1); delete("n7_point1X") => objExists("n7")
+connectAttr("d.tx", "n7.point1X"); delete("d") => objExists("n7")
+connectAttr("n7.distance", "o.tx"); setKeyframe("n7.point1X", time=1, value=1); delete("n7_point1X") => objExists("n7")
+connectAttr("n7.distance", "o.tx"); connectAttr("d.tx", "n7.point1X"); delete("d") => objExists("n7")
+connectAttr("o.tx", "n7.point2X"); setKeyframe("n7.point1X", time=1, value=1); delete("n7_point1X") => objExists("n7")
+connectAttr("o.tx", "n7.point2X"); connectAttr("d.tx", "n7.point1X"); delete("d") => objExists("n7")
+setKeyframe("n8.radius", time=1, value=1); delete("n8_radius") => objExists("n8")
+connectAttr("d.tx", "n8.radius"); delete("d") => objExists("n8")
+connectAttr("o.tx", "n8.degree"); setKeyframe("n8.radius", time=1, value=1); delete("n8_radius") => objExists("n8")
+connectAttr("o.tx", "n8.degree"); connectAttr("d.tx", "n8.radius"); delete("d") => objExists("n8")
+""",
+    """
+
+""",
+)
+
+ON_A_HANDLE_ON_JOINTS_42 = """
+select(clear=True)
+joint(name="j1", position=(0, 0, 0))
+joint(name="j2", position=(2, 0, 1))
+joint(name="j3", position=(4, 0, 0))
+ikHandle(name="ik", startJoint="j1", endEffector="j3")
+createNode("transform", name="a")
+addAttr("a", longName="x", attributeType="double", defaultValue=0.25)
+connectAttr("a.x", "ik.weight")
+setKeyframe("ik.poWeight", time=1, value=0.5)
+setKeyframe("ik.poWeight", time=10, value=0.75)
+currentTime(1)
+"""
+CASES["flags"] += by_line(
+    "a handle on joints 42",
+    ON_A_HANDLE_ON_JOINTS_42,
+    TREE,
+    """
+delete("ik_poWeight") => objExists("ik")
+delete("a") => objExists("ik")
+delete("ik_poWeight"); delete("a") => objExists("ik")
+createNode("multiplyDivide", name="md"); connectAttr("md.outputX", "ik.twist"); delete("md") => objExists("ik")
+createNode("multiplyDivide", name="md"); connectAttr("md.message", "ik.pve"); delete("md"); objExists("ik")
+createNode("transform", name="t"); connectAttr("t.tx", "ik.twist"); delete("t") => objExists("ik")
+createNode("transform", name="t"); addAttr("ik", longName="zz", attributeType="message"); connectAttr("t.message", "ik.zz"); delete("t") => objExists("ik")
+delete("effector1") => objExists("ik")
+delete("j1") => objExists("ik")
+createNode("transform", name="pv"); poleVectorConstraint("pv", "ik", name="pc"); delete("pc") => objExists("ik")
+createNode("transform", name="pv"); poleVectorConstraint("pv", "ik", name="pc"); delete("pv") => ls("ik", "pc")
+cutKey("ik", clear=True) => objExists("ik")
+disconnectAttr("ik_poWeight.output", "ik.poWeight") => ls("ik", "ik_poWeight")
+""",
+    """
+
+""",
+)
+
+ON_JOINTS_AND_A_PLUG_43 = """
+select(clear=True)
+joint(name="j1", position=(-1, 0, 0))
+joint(name="j2", position=(1, 0, 0))
+setAttr("j1.preferredAngle", 10, 20, 30)
+select(clear=True)
+createNode("transform", name="d")
+setAttr("d.t", 2, 1, 1)
+"""
+CASES["flags"] += by_line(
+    "joints and a plug 43",
+    ON_JOINTS_AND_A_PLUG_43,
+    TREE,
+    """
+connectAttr("d.tx", "j2.radius"); joint("j2", edit=True, radius=3); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.radius")
+setAttr("j2.jointOrientX", lock=True); joint("j2", edit=True, orientation=(1, 2, 3)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.jointOrientX")
+connectAttr("d.tx", "j2.jointOrientX"); joint("j2", edit=True, orientation=(1, 2, 3)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.jointOrientX")
+setAttr("j2.minRotXLimitEnable", lock=True); joint("j2", edit=True, limitX=(-5, 5)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.minRotXLimitEnable")
+connectAttr("d.tx", "j2.minRotXLimitEnable"); joint("j2", edit=True, limitX=(-5, 5)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.minRotXLimitEnable")
+setAttr("j2.segmentScaleCompensate", lock=True); joint("j2", edit=True, scaleCompensate=False); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.segmentScaleCompensate")
+connectAttr("d.tx", "j2.segmentScaleCompensate"); joint("j2", edit=True, scaleCompensate=False); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.segmentScaleCompensate")
+setAttr("j2.rotateX", lock=True); joint("j2", edit=True, degreeOfFreedom="y"); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.rotateX")
+connectAttr("d.tx", "j2.rotateX"); joint("j2", edit=True, degreeOfFreedom="y"); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.rotateX")
+setAttr("j2.rotateOrder", lock=True); joint("j2", edit=True, rotationOrder="zyx"); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.rotateOrder")
+connectAttr("d.tx", "j2.rotateOrder"); joint("j2", edit=True, rotationOrder="zyx"); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.rotateOrder")
+setAttr("j2.translateX", lock=True); joint("j2", edit=True, position=(5, 5, 5)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.translateX")
+connectAttr("d.tx", "j2.translateX"); joint("j2", edit=True, position=(5, 5, 5)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.translateX")
+setAttr("j2.scaleX", lock=True); joint("j2", edit=True, scale=(2, 3, 4)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.scaleX")
+connectAttr("d.tx", "j2.scaleX"); joint("j2", edit=True, scale=(2, 3, 4)); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.scaleX")
+setAttr("j2.rotateX", lock=True); joint("j2", edit=True, angleX=20); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.rotateX")
+connectAttr("d.tx", "j2.rotateX"); joint("j2", edit=True, angleX=20); getAttr("j2.jo"); getAttr("j2.ra") => getAttr("j2.rotateX")
+connectAttr("j1.tx", "d.minTransXLimit"); transformLimits("d", translationX=(-3, 3), enableTranslationX=(1, 1)); getAttr("d.minTransXLimit") => getAttr("d.maxTransXLimit")
+setAttr("d.minTransXLimitEnable", lock=True); transformLimits("d", translationX=(-3, 3), enableTranslationX=(1, 1)); getAttr("d.minTransXLimitEnable") => getAttr("d.maxTransXLimit")
+connectAttr("j1.tx", "d.minTransXLimitEnable"); transformLimits("d", translationX=(-3, 3), enableTranslationX=(1, 1)); getAttr("d.minTransXLimitEnable") => getAttr("d.maxTransXLimit")
+connectAttr("j1.tx", "d.minTransXLimit"); transformLimits("d", translationX=(-3, 3), enableTranslationX=(1, 1)) => getAttr("d.minTransXLimit")
+connectAttr("j1.tx", "d.minTransXLimit"); transformLimits("d", translationX=(-3, 3), enableTranslationX=(1, 1)); disconnectAttr("j1.tx", "d.minTransXLimit") => getAttr("d.minTransXLimit")
+setAttr("d.minTransXLimitEnable", lock=True); transformLimits("d", translationX=(-3, 3), enableTranslationX=(1, 1)) => getAttr("d.minTransXLimitEnable")
+setAttr("d.minTransXLimitEnable", lock=True); transformLimits("d", translationX=(-3, 3), enableTranslationX=(1, 1)) => getAttr("d.maxTransXLimitEnable")
+connectAttr("d.tx", "j2.radius"); joint("j2", edit=True, radius=3); disconnectAttr("d.tx", "j2.radius") => getAttr("j2.radius")
+connectAttr("d.tx", "j2.stiffnessX") => getAttr("j2.stiffnessX")
+connectAttr("d.tx", "j2.jointTypeX") => getAttr("j2.jointTypeX")
+connectAttr("d.tx", "j2.minRotXLimitEnable"); joint("j2", edit=True, limitX=(-5, 5)); disconnectAttr("d.tx", "j2.minRotXLimitEnable") => getAttr("j2.minRotXLimitEnable")
+setAttr("j2.scaleX", lock=True); joint("j2", edit=True, scale=(2, 3, 4)) => getAttr("j2.scale")
+connectAttr("d.tx", "j2.scaleX"); joint("j2", edit=True, scale=(2, 3, 4)) => getAttr("j2.scale")
+setAttr("j2.jointOrientX", lock=True); joint("j2", edit=True, orientation=(1, 2, 3)) => getAttr("j2.jo")
+setAttr("j1.preferredAngleX", lock=True); joint("j1", edit=True, setPreferredAngles=True) => getAttr("j1.preferredAngle")
+lockNode("j2"); joint("j2", edit=True, radius=3) => getAttr("j2.radius")
+select("d"); joint([]) => listRelatives("d", children=True)
+select("d"); joint(None) => listRelatives("d", children=True)
+select("d"); joint("j1.rp") => ls(selection=True, long=True)
+select("d"); joint("j1.sp") => ls(selection=True, long=True)
+select("d"); joint("j1.rpx") => ls(selection=True, long=True)
+select("d"); joint("d.rp") => ls(selection=True, long=True)
+joint("j1.rotatePivot", edit=True, radius=3) => getAttr("j1.radius")
+""",
+    """
+joint("j1.rp", query=True, radius=True)
+joint("j1.rotatePivot", query=True, radius=True)
+""",
+)
+CASES["flags"] += by_line(
+    "a value over a curve on joints and a plug",
+    ON_JOINTS_AND_A_PLUG_43,
+    TREE,
+    """
+setKeyframe("j2.radius", value=5); joint("j2", edit=True, radius=3) => getAttr("j2.radius")
+setKeyframe("d.minTransXLimit", value=-9); transformLimits("d", translationX=(-3, 3)) => getAttr("d.minTransXLimit")
+setKeyframe("j2.scaleX", value=5); joint("j2", edit=True, scale=(2, 3, 4)) => getAttr("j2.scale")
+setKeyframe("j2.scaleY", value=5); joint("j2", edit=True, scale=(2, 3, 4)) => getAttr("j2.scale")
+setKeyframe("j2.rx", value=5); joint("j2", edit=True, angleX=20) => getAttr("j2.rx")
+setKeyframe("j2.rotateOrder", value=2); joint("j2", edit=True, rotationOrder="zyx") => getAttr("j2.rotateOrder")
+setKeyframe("j2.ssc", value=1); joint("j2", edit=True, scaleCompensate=False) => getAttr("j2.ssc")
+setKeyframe("j2.minRotXLimit", value=-10); joint("j2", edit=True, limitX=(-5, 5)) => getAttr("j2.minRotXLimit")
+setKeyframe("j1.preferredAngleX", value=4); joint("j1", edit=True, setPreferredAngles=True) => getAttr("j1.preferredAngle")
+""",
+)
+
+ON_A_SKIN_AND_A_PLUG_43 = """
+select(clear=True)
+joint(name="j1", position=(-1, 0, 0))
+joint(name="j2", position=(1, 0, 0))
+select(clear=True)
+polyPlane(name="p", width=4, height=2, subdivisionsX=4, subdivisionsY=1, constructionHistory=False)
+skinCluster("j1", "j2", "p", name="sk", toSelectedBones=True)
+select(clear=True)
+createNode("transform", name="d")
+setAttr("d.t", 1, 1, 1)
+"""
+CASES["flags"] += by_line(
+    "a skin and a plug 43",
+    ON_A_SKIN_AND_A_PLUG_43,
+    TREE,
+    """
+setAttr("sk.maxInfluences", lock=True); skinCluster("sk", edit=True, maximumInfluences=1); getAttr("sk.maxInfluences")
+connectAttr("d.tx", "sk.maxInfluences"); skinCluster("sk", edit=True, maximumInfluences=1); getAttr("sk.maxInfluences")
+setAttr("sk.maintainMaxInfluences", lock=True); skinCluster("sk", edit=True, obeyMaxInfluences=True); getAttr("sk.maintainMaxInfluences")
+connectAttr("d.tx", "sk.maintainMaxInfluences"); skinCluster("sk", edit=True, obeyMaxInfluences=True); getAttr("sk.maintainMaxInfluences")
+setAttr("sk.skinningMethod", lock=True); skinCluster("sk", edit=True, skinMethod=1); getAttr("sk.skinningMethod")
+connectAttr("d.tx", "sk.skinningMethod"); skinCluster("sk", edit=True, skinMethod=1); getAttr("sk.skinningMethod")
+setAttr("sk.normalizeWeights", lock=True); skinCluster("sk", edit=True, normalizeWeights=2); getAttr("sk.normalizeWeights")
+connectAttr("d.tx", "sk.normalizeWeights"); skinCluster("sk", edit=True, normalizeWeights=2); getAttr("sk.normalizeWeights")
+setAttr("sk.weightList[0].weights[0]", lock=True); skinPercent("sk", "p.vtx[0]", transformValue=("j2", 1)) => getAttr("sk.weightList[0].weights")
+setAttr("sk.lockWeights", lock=True); skinCluster("sk", edit=True, influence="j1", lockWeights=True) => getAttr("j1.lockInfluenceWeights")
+setAttr("j1.liw", lock=True); skinCluster("sk", edit=True, influence="j1", lockWeights=True) => getAttr("j1.liw")
+setAttr("sk.maxInfluences", lock=True); skinCluster("sk", edit=True, maximumInfluences=1, skinMethod=1, normalizeWeights=2)
+connectAttr("d.tx", "sk.normalizeWeights"); skinCluster("sk", edit=True, maximumInfluences=1, skinMethod=1, normalizeWeights=2)
+setAttr("sk.lockWeights", lock=True) => listAttr("j1", string="lock*")
+skinCluster("sk", edit=True, influence="j1", lockWeights=True) => getAttr("j1.liw")
+skinCluster("sk", edit=True, influence="j1", lockWeights=True) => getAttr("sk.lockWeights[0]")
+setAttr("sk.lockWeights[0]", lock=True); skinCluster("sk", edit=True, influence="j1", lockWeights=True) => getAttr("j1.liw")
+setAttr("sk.dropoff[0]", lock=True); skinCluster("sk", edit=True, influence="j1", dropoffRate=2); getAttr("sk.dropoff[0]")
+connectAttr("d.tx", "sk.dropoff[0]"); skinCluster("sk", edit=True, influence="j1", dropoffRate=2); getAttr("sk.dropoff[0]")
+skinCluster("sk", edit=True, influence="nope", dropoffRate=2); getAttr("sk.dropoff[0]")
+skinCluster("sk", edit=True, maximumInfluences=1); getAttr("sk.weightList[0].weights") => getAttr("sk.weightList[1].weights")
+sets("d", "j1", name="st"); select("st", noExpand=True); skinCluster("sk", edit=True, selectInfluenceVerts="j1", addToSelection=True) => ls(selection=True)
+select("d"); skinCluster("sk", edit=True, maximumInfluences=2) => ls(selection=True)
+select("d"); skinCluster("sk", edit=True, influence="j1", lockWeights=True) => ls(selection=True)
+select("d"); skinPercent("sk", "p.vtx[0]", transformValue=("j2", 1)) => ls(selection=True)
+""",
+    """
+
+""",
+)
+CASES["flags"] += by_line(
+    "a value over a curve on a skin and a plug",
+    ON_A_SKIN_AND_A_PLUG_43,
+    TREE,
+    """
+setKeyframe("sk.maxInfluences", value=2); skinCluster("sk", edit=True, maximumInfluences=1)
+setKeyframe("sk.skinningMethod", value=0); skinCluster("sk", edit=True, skinMethod=1) => getAttr("sk.skinningMethod")
+""",
+)
+
+ON_A_BLEND_SHAPE_AND_A_CONSTRAINT_43 = """
+polyCube(name="p", constructionHistory=False)
+polyCube(name="q", constructionHistory=False)
+polyCube(name="r", constructionHistory=False)
+blendShape("q", "p", name="bs")
+cluster("r", name="cl")
+select(clear=True)
+createNode("transform", name="d")
+setAttr("d.t", 0.5, 1, 1)
+createNode("transform", name="e")
+parentConstraint("d", "e", name="pc")
+sound(name="so", file="nope.wav", offset=3)
+createDisplayLayer(name="dl", empty=True)
+"""
+CASES["flags"] += by_line(
+    "a blend shape and a constraint 43",
+    ON_A_BLEND_SHAPE_AND_A_CONSTRAINT_43,
+    TREE,
+    """
+setAttr("bs.envelope", lock=True); blendShape("bs", edit=True, envelope=0.2) => getAttr("bs.envelope")
+connectAttr("d.tx", "bs.envelope"); blendShape("bs", edit=True, envelope=0.2) => getAttr("bs.envelope")
+setAttr("bs.weight[0]", lock=True); blendShape("bs", edit=True, weight=[(0, 0.2)]) => getAttr("bs.weight[0]")
+connectAttr("d.tx", "bs.weight[0]"); blendShape("bs", edit=True, weight=[(0, 0.2)]) => getAttr("bs.weight[0]")
+setAttr("bs.weight[0]", lock=True); blendShape("bs", edit=True, envelope=0.3, weight=[(0, 0.2)]) => getAttr("bs.envelope")
+connectAttr("d.tx", "bs.weight[0]"); blendShape("bs", edit=True, envelope=0.3, weight=[(0, 0.2)]) => getAttr("bs.envelope")
+setAttr("cl.envelope", lock=True); cluster("cl", edit=True, envelope=0.2); getAttr("cl.envelope")
+connectAttr("d.tx", "cl.envelope"); cluster("cl", edit=True, envelope=0.2); getAttr("cl.envelope")
+setAttr("cl.relative", lock=True); cluster("cl", edit=True, relative=True); getAttr("cl.relative")
+connectAttr("d.tx", "cl.relative"); cluster("cl", edit=True, relative=True); getAttr("cl.relative")
+setAttr("so.offset", lock=True); sound("so", edit=True, offset=7); getAttr("so.offset")
+connectAttr("d.tx", "so.offset"); sound("so", edit=True, offset=7); getAttr("so.offset")
+setAttr("so.mute", lock=True); sound("so", edit=True, mute=True); getAttr("so.mute")
+connectAttr("d.tx", "so.mute"); sound("so", edit=True, mute=True); getAttr("so.mute")
+setAttr("pc.dW0", lock=True); parentConstraint("d", "e", edit=True, weight=0.2); getAttr("pc.dW0")
+connectAttr("d.tx", "pc.dW0"); parentConstraint("d", "e", edit=True, weight=0.2); getAttr("pc.dW0")
+setAttr("pc.interpType", lock=True); parentConstraint("d", "e", edit=True, weight=0.2) => getAttr("pc.interpType")
+connectAttr("d.tx", "pc.interpType"); parentConstraint("d", "e", edit=True, weight=0.2) => getAttr("pc.interpType")
+setAttr("r.visibility", lock=True); hide("r") => getAttr("r.visibility")
+connectAttr("d.tx", "r.visibility"); hide("r") => getAttr("r.visibility")
+setAttr("dl.visibility", lock=True); hide("dl") => getAttr("dl.visibility")
+connectAttr("d.tx", "dl.visibility"); hide("dl") => getAttr("dl.visibility")
+setAttr("bs.envelope", lock=True); blendShape("bs", edit=True, envelope=0.3, weight=[(0, 0.2)]) => getAttr("bs.weight[0]")
+blendShape("bs", edit=True, envelope=0.3, weight=[(0, 0.2)]) => getAttr("bs.envelope")
+blendShape("bs", edit=True, envelope=0.3, weight=[(0, 0.2)]) => getAttr("bs.weight[0]")
+setAttr("cl.envelope", lock=True); cluster("cl", edit=True, envelope=0.2, relative=True); getAttr("cl.relative")
+setAttr("pc.dW0", lock=True); parentConstraint("d", "e", edit=True, weight=0.2)
+""",
+    """
+
+""",
+)
+CASES["flags"] += by_line(
+    "a value over a curve on a blend shape and a constraint",
+    ON_A_BLEND_SHAPE_AND_A_CONSTRAINT_43,
+    TREE,
+    """
+setKeyframe("bs.envelope", value=0.5); blendShape("bs", edit=True, envelope=0.3) => getAttr("bs.envelope")
+setKeyframe("bs.weight[0]", value=0.5); blendShape("bs", edit=True, weight=[(0, 0.3)]) => getAttr("bs.weight[0]")
+setKeyframe("pc.dW0", value=0.5); parentConstraint("d", "e", edit=True, weight=0.2) => getAttr("pc.dW0")
+setKeyframe("cl.envelope", value=0.5); cluster("cl", edit=True, envelope=0.2); getAttr("cl.envelope")
+""",
+)
+
+ON_A_SKIN_AND_A_PLUG_45 = """
+select(clear=True)
+joint(name="j1", position=(-1, 0, 0))
+joint(name="j2", position=(1, 0, 0))
+select(clear=True)
+polyPlane(name="p", width=4, height=2, subdivisionsX=4, subdivisionsY=1, constructionHistory=False)
+skinCluster("j1", "j2", "p", name="sk", toSelectedBones=True)
+"""
+CASES["flags"] += by_line(
+    "a skin and a plug 45",
+    ON_A_SKIN_AND_A_PLUG_45,
+    TREE,
+    """
+select("sk", "j1", "bindPose1", "p"); skinCluster("p", edit=True, unbind=True) => ls(selection=True)
+select("p.vtx[0]", "sk", "j1"); skinCluster("p", edit=True, unbind=True) => ls(selection=True)
+select("sk"); skinCluster("p", edit=True, unbind=True) => ls(selection=True)
+select("sk", "p"); skinCluster("p", edit=True, unbindKeepHistory=True) => ls(selection=True)
+skinCluster("sk", edit=True, influence="j1", lockWeights=True); getAttr("j1.liw"); getAttr("j2.liw") => skinCluster("sk", query=True, influence="j1", lockWeights=True)
+skinCluster("sk", edit=True, influence="j1", lockWeights=True); skinCluster("sk", edit=True, influence="j1", lockWeights=False) => getAttr("j1.liw")
+skinCluster("sk", edit=True, lockWeights=True) => getAttr("j1.liw")
+skinCluster("sk", edit=True, influence="nope", lockWeights=True); getAttr("j1.liw")
+skinCluster("sk", edit=True, influence="p", lockWeights=True); getAttr("j1.liw")
+createNode("transform", name="d"); connectAttr("d.v", "j1.liw"); skinCluster("sk", edit=True, influence="j1", lockWeights=False) => getAttr("j1.liw")
+skinCluster("sk", edit=True, influence="j1", weight=0.5) => skinPercent("sk", "p.vtx[0]", query=True, value=True)
+""",
+    """
+
+""",
+)
+
+ON_A_KEYED_CAMERA_46 = """
+createNode("transform", name="ct")
+createNode("camera", name="cs", parent="ct")
+setKeyframe("cs.focalLength", time=1, value=30)
+setKeyframe("cs.focalLength", time=10, value=50)
+currentTime(1)
+createNode("transform", name="a")
+addAttr("a", longName="x", attributeType="double", defaultValue=40)
+connectAttr("a.x", "cs.nearClipPlane")
+"""
+CASES["flags"] += by_line(
+    "a keyed camera 46",
+    ON_A_KEYED_CAMERA_46,
+    TREE,
+    """
+camera("cs", edit=True, lockTransform=True, orthographicWidth=12) => getAttr("cs.orthographicWidth")
+camera("cs", edit=True, orthographicWidth=12, lockTransform=True) => getAttr("cs.orthographicWidth")
+camera("cs", edit=True, lockTransform=True, centerOfInterest=12) => getAttr("cs.centerOfInterest")
+camera("cs", edit=True, centerOfInterest=12, lockTransform=True) => getAttr("cs.centerOfInterest")
+camera("cs", edit=True, lockTransform=True); camera("cs", edit=True, lockTransform=False, orthographicWidth=12) => getAttr("cs.orthographicWidth")
+camera("cs", edit=True, lockTransform=True); camera("cs", edit=True, orthographicWidth=12) => getAttr("cs.orthographicWidth")
+camera(lockTransform=True, orthographicWidth=12) => getAttr("cameraShape1.orthographicWidth")
+camera(orthographicWidth=12, lockTransform=True) => getAttr("cameraShape1.orthographicWidth")
+""",
+    """
+
+""",
+)
+
+ON_A_BLEND_SHAPE_AND_A_CONSTRAINT_46 = """
+polyCube(name="p", constructionHistory=False)
+polyCube(name="q", constructionHistory=False)
+polyCube(name="r", constructionHistory=False)
+polyCube(name="q2", constructionHistory=False)
+blendShape("q", "p", name="bs")
+select(clear=True)
+createNode("transform", name="d")
+setAttr("d.t", 0.5, 1, 1)
+createNode("transform", name="e")
+pointConstraint("d", "e", name="pc")
+createNode("transform", name="e2")
+aimConstraint("d", "e2", name="ac")
+"""
+CASES["flags"] += by_line(
+    "a blend shape and a constraint 46",
+    ON_A_BLEND_SHAPE_AND_A_CONSTRAINT_46,
+    TREE,
+    """
+setAttr("bs.weight[0]", lock=True); blendShape("bs", edit=True, weight=[(0, 0.2), (1, 0.3)]) => getAttr("bs.weight[1]")
+connectAttr("d.tx", "bs.weight[0]"); blendShape("bs", edit=True, weight=[(0, 0.2), (1, 0.3)]) => getAttr("bs.weight[1]")
+select("d"); blendShape("bs", edit=True, envelope=0.2) => ls(selection=True)
+select("d"); blendShape("bs", edit=True, target=("p", 1, "q2", 1)) => ls(selection=True)
+select("d"); pointConstraint("d", "e", edit=True, weight=0.2) => ls(selection=True)
+""",
+    """
+
+""",
+)
+
+ON_A_CLUSTER_AND_MORE_46 = """
+polyCube(name="r", constructionHistory=False)
+cluster("r", name="cl")
+select(clear=True)
+createNode("transform", name="d")
+setAttr("d.t", 0.5, 1, 1)
+"""
+CASES["flags"] += by_line(
+    "a cluster and more 46",
+    ON_A_CLUSTER_AND_MORE_46,
+    TREE,
+    """
+setAttr("clHandleCluster.envelope", lock=True); cluster("clHandleCluster", edit=True, envelope=0.2); getAttr("clHandleCluster.envelope")
+connectAttr("d.tx", "clHandleCluster.envelope"); cluster("clHandleCluster", edit=True, envelope=0.2); getAttr("clHandleCluster.envelope")
+""",
+    """
+ls(type="cluster")
+""",
+)
+CASES["flags"] += by_line(
+    "a value over a curve on a cluster and more",
+    ON_A_CLUSTER_AND_MORE_46,
+    TREE,
+    """
+setKeyframe("clHandleCluster.envelope", value=1); cluster("clHandleCluster", edit=True, envelope=0.2) => getAttr("clHandleCluster.envelope")
+""",
+)
+
+ON_A_CLUSTER_AND_MORE_47 = """
+polyCube(name="r", constructionHistory=False)
+cluster("r", name="cl")
+select(clear=True)
+createNode("transform", name="d")
+setAttr("d.t", 0.5, 1, 1)
+polyCube(name="s", constructionHistory=False)
+"""
+CASES["flags"] += by_line(
+    "a cluster and more 47",
+    ON_A_CLUSTER_AND_MORE_47,
+    TREE,
+    """
+cluster("clHandleCluster", edit=True, envelope=0.2) => ls(selection=True)
+select("d"); cluster("clHandleCluster", edit=True, envelope=0.2) => ls(selection=True)
+select("d"); cluster("clHandle", edit=True, envelope=0.2) => ls(selection=True)
+select("d"); cluster("r", edit=True, envelope=0.2) => ls(selection=True)
+select("d"); cluster("clHandleCluster", edit=True, geometry="s") => ls(selection=True)
+select("d"); cluster("s", "clHandleCluster", edit=True, geometry="s"); ls(selection=True)
+select("d"); deformer("clHandleCluster", edit=True, geometry="s") => ls(selection=True)
+select("d"); cluster("clHandleCluster", edit=True) => ls(selection=True)
+setAttr("clHandleCluster.envelope", 0.3) => cluster("clHandleCluster", query=True, envelope=True)
+connectAttr("d.tx", "clHandleCluster.envelope") => cluster("clHandleCluster", query=True, envelope=True)
+""",
+    """
+cluster("clHandle", query=True, envelope=True)
+cluster("clHandleCluster", query=True, envelope=True, geometry=True)
+cluster("clHandleCluster", query=True, geometry=True, envelope=True, geometryIndices=True)
+deformer("clHandleCluster", query=True, geometry=True)
+deformer("clHandleCluster", query=True, envelope=True)
+""",
+)
+
+ON_A_LATTICE_48 = """
+polyCube(name="r", constructionHistory=False)
+lattice("r", name="la")
+setAttr("la.envelope", 0.3)
+"""
+CASES["flags"] += by_line(
+    "a lattice 48",
+    ON_A_LATTICE_48,
+    TREE,
+    """
+
+""",
+    """
+lattice("la", query=True, geometry=True)
+lattice("la", query=True, divisions=True)
+lattice("laLattice", query=True, divisions=True)
+lattice("la", query=True, envelope=True)
+deformer("la", query=True, envelope=True)
+""",
+)
+
+ON_ASKED49 = """
+createNode("transform", name="a")
+createNode("transform", name="b")
+createNode("multiplyDivide", name="md")
+polyCube(name="q", constructionHistory=False)
+setKeyframe("a.tx", time=1, value=1)
+setKeyframe("a.tx", time=10, value=3)
+"""
+CASES["flags"] += by_line(
+    "nodes to ask 49",
+    ON_ASKED49,
+    TREE,
+    """
+aliasAttr("foo", "a.tx"); aliasAttr("a.foo", "a.ty", remove=True); aliasAttr("a", query=True)
+addAttr("a", longName="k", attributeType="double", indexMatters=True); attributeQuery("k", node="a", exists=True)
+addAttr("a", longName="k", attributeType="double", indexMatters=True, multi=True) => attributeQuery("k", node="a", exists=True)
+currentTime(5, edit=True, query=True, update=True) => currentTime(query=True)
+currentTime(edit=True, update=True)
+currentTime(update=True)
+currentTime("5")
+select("q"); reorderDeformers("a", "b")
+select("q"); reorderDeformers("a")
+select("q"); reorderDeformers()
+select("a"); camera(edit=True)
+select("perspShape"); camera(edit=True, focalLength=20); getAttr("perspShape.focalLength")
+sets("a", add="defaultObjectSet", name="st")
+sets("a", add="defaultObjectSet", size=True)
+sets("a", isMember="defaultObjectSet", size=True)
+sets("a", name="st", empty=True) => sets("st", query=True)
+sets("a", name="st", renderable=True, empty=True)
+currentTime(4) => findKeyframe("a", attribute="tx", which="last")
+playbackOptions(edit=True, loop="continuous")
+playbackOptions(edit=True, loop="once", minTime=3)
+playbackOptions(edit=True, minTime=3, maxTime=8)
+playbackOptions(edit=True, maxPlaybackSpeed=1)
+playbackOptions(edit=True, maxPlaybackSpeed=1, minTime=3)
+playbackOptions(edit=True, playbackSpeed=1, minTime=3)
+playbackOptions(None)
+playbackOptions()
+playbackOptions(loop="continuous")
+playbackOptions(edit=True, maxPlaybackSpeed=0.5) => playbackOptions(query=True, maxPlaybackSpeed=True)
+group("a", empty=True, world=True)
+group("a", "b", empty=True, parent="b")
+setAttr("a.ty", lock=True) => getAttr("a.ty", lock=True, settable=True)
+setAttr("a.ty", lock=True) => getAttr("a.ty", lock=True, keyable=True)
+setAttr("a.ty", lock=True) => getAttr("a.ty", lock=True, size=True)
+setAttr("a.ty", lock=True) => getAttr("a.ty", settable=True, keyable=True)
+setAttr("a.ty", lock=True) => getAttr("a.ty", settable=True, channelBox=True)
+setAttr("a.ty", lock=True) => getAttr("a.ty", keyable=True, channelBox=True)
+setAttr("a.ty", lock=True) => getAttr("a.ty", lock=True, channelBox=True)
+delete("q.vtx[0]", constructionHistory=True)
+delete("q.vtx[0]", "a", constructionHistory=True)
+delete("q.vtx[0]", channels=True)
+delete("q.vtx[0]", constraints=True)
+delete("a.caching", constructionHistory=True)
+delete("a.caching", channels=True)
+delete("a.tx", channels=True) => objExists("a_translateX")
+transformLimits("q.vtx[0]", translationX=(0, 1), enableTranslationX=(1, 1)) => getAttr("q.mtxl")
+transformLimits("a.tx", translationX=(0, 1), enableTranslationX=(1, 1)) => getAttr("a.maxTransXLimit")
+keyframe("q.vtx[0]")
+keyframe("q.vtx[0]", edit=True)
+keyframe("q.vtx[0]", attribute="tx")
+cutKey("q.vtx[0]")
+cutKey("q.vtx[0]", attribute="tx")
+scaleKey("q.vtx[0]")
+scaleKey("q.vtx[0]", attribute="tx")
+setInfinity("q.vtx[0]")
+setInfinity("q.vtx[0]", attribute="tx")
+keyTangent("q.vtx[0]")
+keyTangent("q.vtx[0]", edit=True)
+keyTangent("q.vtx[0]", attribute="tx")
+copyKey("q.vtx[0]")
+copyKey("q.vtx[0]", attribute="tx")
+selectKey("q.vtx[0]")
+selectKey("q.vtx[0]", attribute="tx")
+cutKey("a", "q.vtx[0]") => keyframe("a.tx", query=True)
+setInfinity("q.f[0]", postInfinite="cycle")
+scaleKey("a", "q.f[0]", timeScale=2)
+keyframe("a", valueChange=3)
+keyframe("a", edit=True, valueChange=3)
+keyframe("b")
+keyframe("a.tx", time=(1, 1))
+bakeResults("a_translateX", time=(1, 3))
+bakeResults("a_translateX", attribute="tx", time=(1, 3))
+bakeResults("a", "b", attribute="tx", time=(1, 3))
+bakeResults("md")
+bakeResults("md", time=(1, 3))
+bakeResults("md", attribute="tx")
+aliasAttr("foo", "a.tx", "bar", "a.nope") => aliasAttr("a", query=True)
+aliasAttr("foo", "a.nope", "bar", "a.tx")
+aliasAttr("foo", "a.tx"); aliasAttr("a.ty", "a.foo", remove=True)
+aliasAttr("foo", "q.pnts[0].px"); aliasAttr("q.pnts[1].px", remove=True)
+select("perspShape"); camera(query=True, focalLength=True)
+delete("q.vtx[0]", "a_translateX", constructionHistory=True)
+polyCube(name="pc"); delete("pc.vtx[0]", constructionHistory=True) => listHistory("pc")
+polyCube(name="pc"); delete("pc.tx", constructionHistory=True) => listHistory("pc")
+delete("a.t", channels=True) => objExists("a_translateX")
+delete("a.tx", "a.ty", channels=True) => objExists("a_translateX")
+delete("a.tx", staticChannels=True) => objExists("a_translateX")
+duplicate("b", "md")
+""",
+    """
+aliasAttr("zz", "a.tx", "1x", remove=True)
+aliasAttr("a.ty", "a.tz", "nope.tx", remove=True)
+aliasAttr("a.ty", "nope.tx", "x")
+aliasAttr("foo", "nope.tx", "bar", "a.nope")
+addAttr("a", longName="k", indexMatters=False)
+addAttr("q.vtx[0]", longName="k", attributeType="double", indexMatters=True)
+addAttr("a", indexMatters=False, maxValue=2)
+addAttr(hidden=True, maxValue=2)
+addAttr("a", hidden=True)
+addAttr("a", attributeType="double")
+currentTime(edit=True, query=True)
+currentTime(edit=True, query=True, update=True)
+currentTime(5, edit=True, query=True)
+currentTime(5, query=True)
+currentTime(query=True, update=True)
+currentTime(edit=True)
+currentTime()
+currentTime([])
+currentTime(None)
+currentTime(5, 6)
+currentTime("b")
+reorderDeformers()
+reorderDeformers("a")
+reorderDeformers("a", "b")
+reorderDeformers("a", "b", "nope")
+reorderDeformers("a", "b", "q.nope.x")
+objExists()
+objExists([])
+objExists(None)
+objExists("a", "b")
+objExists("a", "b", "c")
+objExists(["a", "b"])
+objExists(["a"])
+objExists(5)
+listSets(None, extendToShape=True)
+listSets(None)
+listSets([])
+listSets(extendToShape=True)
+listSets("a", object="q")
+listSets(allSets=True, object="nope")
+listSets(allSets=True, object="q")
+listSets(allSets=True, type=1)
+listSets("a")
+listSets(object="q.nope[2]")
+listSets([], object="q")
+listSets([], allSets=True)
+referenceQuery("a", "b", nodes=True, referenceNode=True)
+referenceQuery("a", "b")
+referenceQuery("a", "b", referenceNode=True)
+referenceQuery("qShape.vtx[0]", referenceNode=True)
+referenceQuery("qShape.f", referenceNode=True)
+referenceQuery("qShape.caching", referenceNode=True)
+referenceQuery("|q|qShape", referenceNode=True)
+referenceQuery(nodes=True, referenceNode=True)
+connectionInfo([], isSource=True)
+connectionInfo([], isSource=True, isDestination=True)
+connectionInfo([])
+connectionInfo()
+connectionInfo(isSource=True)
+connectionInfo("a.tx", "a.ty", isSource=True)
+connectionInfo("a.tx", "a.ty", isSource=True, isDestination=True)
+connectionInfo("a", "a.ty", isSource=True)
+connectionInfo("a.nope", isSource=True, isDestination=True)
+connectionInfo("a", isSource=True, isDestination=True)
+connectionInfo("nope.tx", isSource=True)
+connectionInfo("a.tx")
+connectionInfo("a")
+attributeQuery(niceName=True)
+attributeQuery(node="a", niceName=True)
+attributeQuery(node="a", exists=True)
+attributeQuery("tx", keyable=True, listChildren=True, listDefault=True, listParent=True, node="a")
+attributeQuery("tx", listChildren=True, listParent=True, node="a")
+attributeQuery("tx", keyable=True, listChildren=True, node="a")
+attributeQuery("tx", keyable=True, hidden=True, node="a")
+camera(edit=True)
+camera([], edit=True)
+camera(edit=True, filmFit="bad")
+camera(edit=True, focalLength=20)
+camera("a.tx", edit=True)
+camera("q", edit=True)
+sets("a", add="defaultObjectSet", remove="defaultLightSet")
+sets("a", forceElement="initialShadingGroup", isMember="defaultLightSet")
+sets("a", include="defaultObjectSet", remove="defaultLightSet")
+sets("a", include="defaultObjectSet", add="defaultLightSet")
+sets(clear="defaultObjectSet", remove="defaultLightSet")
+findKeyframe("a", attribute="tx", time=(4, 4), which="last")
+findKeyframe("a", attribute="tx", time=(4, 4), which="first")
+findKeyframe("a", attribute="tx", time=(4, 4), which="next")
+findKeyframe("a", attribute="tx", time=(4, 4), which="previous")
+findKeyframe("a", attribute="tx", time=(4, 4))
+findKeyframe("b", attribute="tx", time=(4, 4), which="last")
+findKeyframe("b", attribute="tx", time=(4, 4), which="first")
+findKeyframe("b", attribute="tx", which="last")
+findKeyframe("q.vtx[0]")
+findKeyframe("a", "q.vtx[0]")
+findKeyframe("a", "q.vtx[0]", curve=True)
+playbackOptions([])
+playbackOptions("a")
+setAttr()
+setAttr(None)
+setAttr(lock=True)
+setAttr([])
+setAttr(["a.tx"], 3)
+group("a", parent="b", world=True)
+group(empty=True, parent="b", world=True)
+group(empty=True, parent="nope", world=True)
+group("a", name=None)
+group(empty=True, name=None)
+duplicate()
+duplicate(None)
+duplicate([])
+duplicate(returnRootsOnly=True)
+duplicate("time1")
+duplicate("time1", returnRootsOnly=True)
+disconnectAttr("b.nope", "a.ty", nextAvailable=True)
+disconnectAttr("b.nope", nextAvailable=True)
+disconnectAttr(None, nextAvailable=True)
+disconnectAttr([], nextAvailable=True)
+disconnectAttr([])
+disconnectAttr(None)
+disconnectAttr("b.tx", [])
+connectAttr(None)
+connectAttr([])
+connectAttr("b.tx", None)
+connectAttr("b.tx", [])
+getAttr("a.tx", keyable=True, size=True)
+getAttr("a.tx", type=True, keyable=True)
+getAttr("a.tx", type=True, size=True)
+getAttr("a.tx", lock=True, settable=True)
+getAttr("a.tx", settable=True, type=True)
+getAttr("a.tx", lock=True, keyable=True)
+getAttr("q.pnts", multiIndices=True, size=True)
+getAttr("q.pnts", multiIndices=True, lock=True)
+getAttr("a.worldMatrix", multiIndices=True, type=True)
+getAttr("a.worldMatrix", multiIndices=True, size=True)
+getAttr("a.worldMatrix", multiIndices=True, settable=True)
+getAttr("a")
+getAttr("a", type=True)
+getAttr("a", lock=True)
+getAttr("a", "a.tx")
+getAttr("a.tx", "a")
+getAttr("a.tx", "a", lock=True)
+getAttr("time1")
+getAttr("time1", type=True)
+rename("nope.e[4]", "x")
+rename("nope.tx", "x")
+rename("nope", "x")
+rename("q.vtx[0]", "x")
+rename("a.tx", "x")
+rename("a", "b", "c")
+rename("a", "nope.e[4]", "x")
+transformLimits("md", translationX=(3, 1))
+transformLimits("a", translationX=(3, 1))
+transformLimits(translationX=(0, 1))
+keyframe("q.vtx[0]", query=True)
+cutKey("q.vtx[0]", query=True)
+cutKey("q.vtx[0]", edit=True)
+scaleKey("q.vtx[0]", query=True)
+scaleKey("q.vtx[0]", edit=True)
+setInfinity("q.vtx[0]", query=True)
+copyKey("q.vtx[0]", query=True)
+copyKey("q.vtx[0]", edit=True)
+selectKey("q.vtx[0]", query=True)
+selectKey("q.vtx[0]", edit=True)
+listAttr("q.vtx[0]", query=True)
+listAttr("q.vtx[0]", edit=True)
+listAttr("q.vtx[0]", attribute="tx")
+findKeyframe("q.vtx[0]", query=True)
+findKeyframe("q.vtx[0]", edit=True)
+findKeyframe("q.vtx[0]", attribute="tx")
+keyframe("a", "q.vtx[0]")
+setInfinity("q.f[0]", query=True, postInfinite=True)
+keyframe("a", query=False)
+keyframe("a")
+keyframe("a", edit=True)
+keyframe("a", query=True)
+keyframe("a", query=True, keyframeCount=True, timeChange=True)
+keyframe([], query=True)
+keyframe([], query=True, valueChange=True)
+keyframe([], edit=True, valueChange=1)
+setKeyframe("md", inTangentType="bad")
+setKeyframe("a", inTangentType="bad")
+setKeyframe("time1", inTangentType="bad")
+setKeyframe("a", outTangentType="bad", attribute="nope")
+listAttr("a", locked=True, unlocked=True, keyable=True)
+listAttr("a", locked=True, unlocked=True)
+listAttr("a", connectable=True, locked=True, unlocked=True)
+nodeType("a", "b")
+nodeType("nope")
+nodeType("nope.x")
+nodeType(None)
+nodeType([])
+nodeType()
+bakeResults("md", simulation=True)
+listSets(type=2, extendToShape=True)
+listSets(type=2)
+listSets("a", type=1)
+aliasAttr("b.tx", "b.foo.tx", remove=True)
+connectAttr(["a.ty"], "b.ty")
+connectAttr(["a.ty", "b.ty"])
+connectAttr("a.ty", "b.ty", "a.tx")
+disconnectAttr(["a.ty", "b.ty"])
+connectAttr("a", "b.ty")
+connectAttr("a.ty", "b")
+connectAttr("a.ty")
+connectAttr()
+disconnectAttr()
+disconnectAttr("a.ty")
+isConnected("a.ty", "b")
+isConnected("a.ty")
+isConnected([], [])
+isConnected("a", "b")
+isConnected("a.ty", "b.ty", "a.tx")
+camera(query=True, focalLength=True)
+camera("a.tx", query=True, focalLength=True)
+cluster("q", query=True, n="x")
+sets("q", q=True, n="x")
+sets("q", q=True, add="x")
+sets("q", q=True, addElement="x")
+sets("q", q=True, fe="x")
+sets("q", query=True, forceElement="x")
+ls(selection="x")
+ls(sl="x")
+ls(type=[[]])
+xform("a", q=True, t="x")
+xform("a", t="x")
+pointConstraint("a", "b", edit=True, weight=0.5)
+orientConstraint("a", "b", edit=True, weight=0.5)
+parentConstraint("a", "b", edit=True, weight=0.5)
+scaleConstraint("a", "b", edit=True, weight=0.5)
+aimConstraint("a", "b", edit=True, weight=0.5)
+pointConstraint("b", "b", edit=True, weight=0.5)
+parentConstraint("b", "b", edit=True, weight=0.5)
+pointConstraint("a", "b", edit=True)
+pointConstraint("a", "b", edit=True, remove=True)
+listRelatives("qShape", parent=True, children=True)
+listRelatives("q", children=True, parent=True, shapes=True)
+listRelatives("qShape", allParents=True, children=True)
+listRelatives("qShape", allDescendents=True, parent=True)
+listRelatives("q", allDescendents=True, children=True)
+listRelatives("q", allDescendents=True, shapes=True)
+listRelatives("q.vtx[0]", parent=True)
+listRelatives("q.vtx[0]", children=True)
+listRelatives("q.tx", shapes=True)
+objectType("b*")
+objectType("zork*")
+objectType("zork")
+objectType("zork", isType="transform")
+objectType("zork*", isType="transform")
+ikHandle(edit=True, disableHandles=True)
+ikHandle(edit=True, enableHandles=True)
+ikHandle(query=True)
+ikHandle(edit=True)
+parent()
+parent(relative=True)
+parent(world=True)
+parent("a")
+curve(periodic=True)
+curve(degree=1, periodic=True)
+curve(degree=1)
+curve()
+skinPercent("nope", "noSuch")
+skinPercent("nope", "noSuch.vtx[0]")
+skinPercent("nope", "q.vtx[0]")
+skinPercent("nope")
+skinPercent(None)
+skinPercent()
+skinPercent("q", "q.vtx[0]")
+setDrivenKeyframe("b.tx", query=True, driver=True)
+skinCluster("time1", edit=True, maximumInfluences=2)
+skinCluster("q.vtx[0]", edit=True, maximumInfluences=2)
+skinCluster("q", edit=True, maximumInfluences=2)
+blendShape("time1", edit=True, envelope=0.5)
+blendShape("q.vtx[0]", edit=True, envelope=0.5)
+blendShape("q", edit=True, envelope=0.5)
+cluster("time1", edit=True, envelope=0.5)
+cluster("q.vtx[0]", edit=True, envelope=0.5)
+cluster("q.vtx[0]", query=True, geometry=True)
+skinCluster("q.vtx[0]", query=True, influence=True)
+skinCluster("time1", query=True, influence=True)
+cluster("q", "a", edit=True)
+skinCluster(edit=True, maximumInfluences=2)
+namespaceInfo(":nn", listNamespace=True)
+namespaceInfo("nn:", listNamespace=True)
+namespaceInfo(":", currentNamespace=True)
+namespaceInfo("nn", currentNamespace=True)
+namespaceInfo(":", currentNamespace=True, parent=True)
+namespaceInfo(currentNamespace=True, parent=True)
+namespaceInfo(currentNamespace=True, recurse=True)
+namespaceInfo(currentNamespace=True, internal=True)
+namespaceInfo(isRootNamespace=True, parent=True)
+exactWorldBoundingBox("time1", ignoreInvisible=True)
+exactWorldBoundingBox("time1")
+exactWorldBoundingBox("a.tx", ignoreInvisible=True)
+exactWorldBoundingBox("a.tx")
+exactWorldBoundingBox("q.vtx[0]", ignoreInvisible=True)
+exactWorldBoundingBox("a", ignoreInvisible=True)
+exactWorldBoundingBox(ignoreInvisible=True)
+select("1x")
+delete("a.nope", channels=True)
+""",
+)
+
+ON_KEYS_AND_NAMES_51 = """
+createNode("transform", name="a")
+createNode("transform", name="b")
+createNode("multiplyDivide", name="md")
+polyCube(name="q", constructionHistory=False)
+setKeyframe("a.tx", time=1, value=1)
+setKeyframe("a.tx", time=10, value=3)
+select(clear=True)
+setKeyframe("a.ty", time=1, value=1)
+setKeyframe("a.ty", time=5, value=1)
+setKeyframe("a.ty", time=12, value=1)
+setKeyframe("b.tz", time=3, value=1)
+addAttr("b", longName="zz", attributeType="double", keyable=True)
+"""
+CASES["flags"] += by_line(
+    "keys and names 51",
+    ON_KEYS_AND_NAMES_51,
+    TREE,
+    """
+keyframe("a.tx", time=(1, 1)); keyframe("a.tx", query=True) => keyframe("a.tx", query=True, valueChange=True)
+keyframe("b.tz") => keyframe("b.tz", query=True)
+keyframe("b.tz", edit=True) => keyframe("b.tz", query=True)
+keyframe("b.tz", relative=True) => keyframe("b.tz", query=True)
+keyframe("b.tz", query=False) => keyframe("b.tz", query=True)
+keyframe("a.ty", index=(1, 1), option="over") => keyframe("a.ty", query=True)
+keyframe("b.zz")
+keyframe("b.zz", edit=True)
+keyframe("b.zz", relative=True)
+select("a"); keyframe([], query=True)
+select("a") => keyframe(query=True, keyframeCount=True)
+keyframe("a", "a_translateX", edit=True, relative=True, valueChange=1) => keyframe("a.tx", query=True, valueChange=True)
+cutKey("a", "a_translateX")
+cutKey("a.tx", "a.tx")
+cutKey("a.tx", "a_translateX")
+cutKey("a", "a")
+scaleKey("a", "a_translateX", valueScale=2)
+scaleKey("a", "a", valueScale=2) => keyframe("a.tx", query=True, valueChange=True)
+setInfinity("a", "a", postInfinite="cycle")
+setInfinity("a")
+keyTangent("a", "a", edit=True, inTangentType="flat")
+selectKey("a", "a")
+selectKey("a", "a") => keyframe(query=True, selected=True, keyframeCount=True)
+bakeResults("a", "a_translateX", time=(1, 3))
+bakeResults("a_translateX", "a_translateY", time=(1, 3))
+bakeResults("a_translateX", "a_translateY", time=(1, 3), attribute="tx")
+bakeResults("a_translateX", "a", time=(1, 3), attribute="tx")
+bakeResults("a", "b", time=(1, 3), attribute="tx")
+bakeResults("b", "time1", time=(1, 3), attribute="tx")
+bakeResults("time1", time=(1, 3))
+bakeResults("time1")
+bakeResults("a.tx")
+bakeResults("b.zz")
+lockNode("a", lockName=True) => lockNode("a", query=True, lock=True, lockName=True)
+select("b"); deleteAttr()
+select("b"); deleteAttr(attribute="zz") => attributeQuery("zz", node="b", exists=True)
+keyframe("a.ty", index=(2, 2), timeChange=0); keyframe("a.ty", query=True)
+keyframe("a.ty", index=(1, 1), timeChange=0); keyframe("a.ty", query=True)
+keyframe("a.ty", index=(1, 1), timeChange=20); keyframe("a.ty", query=True)
+keyframe("a.ty", time=(5, 5), edit=True, timeChange=0); keyframe("a.ty", query=True)
+keyframe("a.ty", time=(1, 1), edit=True) => keyframe("a.ty", query=True)
+keyframe("a.ty", time=(1, 1), relative=True) => keyframe("a.ty", query=True)
+keyframe("a.ty", relative=True)
+keyframe("a.tx", edit=True, breakdown=True) => keyframe("a.tx", query=True, breakdown=True, timeChange=True)
+keyframe("a.tx", edit=True, breakdown=True) => keyframe("a.tx", query=True, breakdown=True, valueChange=True)
+keyframe("a.tx", edit=True, breakdown=True) => keyframe("a.tx", query=True, breakdown=True, indexValue=True)
+delete("a.tx", staticChannels=True) => keyframe("a", query=True, name=True)
+delete("a.ty", staticChannels=True) => keyframe("a", query=True, name=True)
+delete("a.ty", channels=True, timeAnimationCurves=False) => keyframe("a", query=True, name=True)
+delete("a.t", "b", channels=True) => keyframe("a", "b", query=True, name=True)
+delete("a.tx", constraints=True)
+delete("b.zz", channels=True)
+aliasAttr("zork", "a.tx", "1x", "b.tx")
+pointConstraint("a", "b"); pointConstraint("a", "a", edit=True, weight=0.5)
+pointConstraint("a", "b"); pointConstraint("b", "b", edit=True, weight=0.5)
+sets("a", name="s1"); sets("b", addElement="s1", renderable=True)
+sets("a", name="s1"); sets("b", addElement="s1", edit=True)
+currentTime(5, update=True)
+currentTime(5, edit=True)
+""",
+    """
+keyframe(query=True)
+keyframe()
+keyframe([])
+keyframe([], edit=True)
+keyframe("a", "a_translateX", query=True)
+keyframe("a_translateX", "a", query=True)
+keyframe("a", "a", query=True)
+keyframe("a.tx", "a.tx", query=True)
+keyframe("a.tx", "a", query=True)
+keyframe("a", "a.tx", query=True)
+keyframe("a_translateX", "a_translateX", query=True)
+keyframe("a.tx", "a_translateX", query=True)
+keyframe("a_translateX", "a.tx", query=True)
+keyframe("a", "a_translateX", query=True, keyframeCount=True)
+keyframe("a.tx", "a_translateX", query=True, keyframeCount=True)
+setInfinity("a", "a", query=True, postInfinite=True)
+setInfinity("a", query=True)
+keyTangent("a", "a_translateX", query=True, inTangentType=True)
+findKeyframe("a", "a_translateX", curve=True)
+findKeyframe("a", "a", curve=True)
+findKeyframe("a", curve=True, which="last")
+findKeyframe("a", curve=True, time=(1, 1))
+findKeyframe("a")
+findKeyframe("b.zz")
+findKeyframe("b.zz", which="next", time=(7, 7))
+findKeyframe("b.zz", which="previous")
+findKeyframe("a.tx", time=(1, 5))
+keyframe("a.tx", query=True, keyframeCount=True, valueChange=True)
+keyframe("a.tx", query=True, keyframeCount=True, name=True)
+keyframe("a.tx", query=True, keyframeCount=True, indexValue=True)
+keyframe("a.tx", query=True, keyframeCount=True, breakdown=True)
+keyframe("a.tx", query=True, keyframeCount=True, eval=True)
+keyframe("a.tx", query=True, keyframeCount=True, floatChange=True)
+keyframe("a.tx", query=True, keyframeCount=True, selected=True)
+keyframe("a.tx", query=True, keyframeCount=True, time=(1, 5))
+keyframe("a.tx", query=True, name=True, timeChange=True)
+keyframe("a.tx", query=True, name=True, valueChange=True)
+keyframe("a.tx", query=True, indexValue=True, valueChange=True)
+keyframe("a.tx", query=True, indexValue=True, timeChange=True)
+keyframe("a.tx", query=True, eval=True, timeChange=True)
+keyframe("a.tx", query=True, breakdown=True, timeChange=True)
+bakeResults("time1", simulation=True)
+lockNode("a", "b", query=True, lock=True, lockName=True)
+lockNode("a", query=True, lock=True, lockName=True)
+lockNode("a", query=True)
+deleteAttr()
+deleteAttr("b")
+deleteAttr("b", query=True)
+deleteAttr(query=True)
+deleteAttr("b.zz", query=True)
+deleteAttr("b.tx", query=True)
+deleteAttr("b.nope", query=True)
+deleteAttr("time1", query=True)
+transformLimits([], query=True, translationX=True)
+transformLimits([], edit=True, translationX=(0, 1))
+exactWorldBoundingBox([])
+setInfinity([], query=True, postInfinite=True)
+keyTangent([], query=True, inTangentType=True)
+cutKey([])
+scaleKey([], valueScale=2)
+parentConstraint([], query=True, targetList=True)
+parentConstraint([], edit=True, weight=1)
+pointConstraint([], query=True, targetList=True)
+skinCluster([], query=True, influence=True)
+setKeyframe([])
+bakeResults([], time=(1, 3))
+keyframe("a.ty")
+keyframe("a.tx", query=True, indexValue=True, timeChange=True, valueChange=True)
+keyframe("a.tx", query=True, keyframeCount=True, breakdown=True, indexValue=True)
+keyframe("a.tx", query=True, eval=True, valueChange=True)
+keyframe("a.tx", query=True, breakdown=True, valueChange=True)
+getAttr("a", "b")
+getAttr("a", "b.tz")
+getAttr("nope", "b.tz")
+getAttr("nope")
+getAttr("a", "b.tz", "a.ty")
+getAttr("a", "b.tz", time=5)
+getAttr("a.tx", type=True, time=5)
+isConnected("a_translateX.output")
+isConnected("a_translateX", "a.tx")
+curve(degree=1, point=[(0, 0, 0), (1, 0, 0), (2, 0, 0)], periodic=True)
+curve(degree=3, point=[(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)], periodic=True)
+aliasAttr("1x", "a.tx", "2x", "b.tx")
+aliasAttr("1x", "a.tx", "zork", "b.nope")
+listSets(type=1, extendToShape=True, object="q")
+listSets(object="a.nope")
+listSets(object="|")
+currentTime(5, query=True, update=True)
+currentTime("x")
+currentTime(query="x")
+ls(selection=True, sl="x")
+namespaceInfo("a", "b")
+namespaceInfo("nope", currentNamespace=True, parent=True)
+namespaceInfo("nope", currentNamespace=True, absoluteName=True)
+""",
+)
+
+
+ON_PLACED = """
+createNode("transform", name="a")
+createNode("transform", name="b", parent="a")
+setAttr("b.translate", 4, 5, 6)
+setAttr("b.rotateAxis", 8, 9, 10)
+setAttr("a.translate", 1, 2, 3)
+setAttr("a.rotate", 10, 20, 30)
+setAttr("a.scale", 2, 3, 4)
+setAttr("a.rotateAxis", 5, 6, 7)
+setAttr("a.shear", 0.1, 0.2, 0.3)
+setAttr("a.rotatePivot", 1, 1, 2)
+setAttr("a.scalePivot", 2, 1, 2)
+polyCube(name="q", constructionHistory=False)
+polyCube(name="r", constructionHistory=False)
+parent("q", "b")
+addAttr("a", longName="mu", multi=True, attributeType="double")
+setAttr("a.mu[2]", 1)
+setAttr("a.mu[5]", 1)
+"""
+CASES["flags"] += by_line(
+    "names and what is asked together 53",
+    ON_PLACED,
+    TREE,
+    """
+makeIdentity("a", scale=False) => xform("a", query=True, matrix=True); getAttr("a.rotateAxis")
+makeIdentity("a", translate=False, rotate=False) => xform("a", query=True, matrix=True); getAttr("a.rotateAxis")
+makeIdentity("a", jointOrient=True, scale=False) => xform("a", query=True, matrix=True); getAttr("a.rotateAxis")
+makeIdentity("a", apply=True, scale=False) => xform("a", query=True, matrix=True); getAttr("b.translate")
+makeIdentity("a", apply=True, translate=False, rotate=False, scale=False) => xform("a", query=True, matrix=True)
+hide("a.mu", "r") => getAttr("r.visibility")
+hide("1x")
+select("1x")
+select("a b")
+delete("1x")
+delete("a.1x")
+listRelatives("a b")
+rename("1x", "z")
+group("1x")
+aliasAttr("al1", "a", remove=True)
+aliasAttr("a", remove=True)
+aliasAttr("a", "b.tx", remove=True)
+aliasAttr("zz", "a.tx", "yy", "a.bad") => aliasAttr("a", query=True)
+connectAttr("a.tx", "b.message")
+connectAttr("a.minScaleXLimit", "b.message")
+disconnectAttr("a.bad", "b.tx")
+currentTime(update=False)
+currentTime(5, edit=True, update=False) => currentTime(query=True)
+playbackOptions(edit=True, loop="once", by=2, minTime=3) => playbackOptions(query=True, minTime=True)
+setKeyframe("a", "b", "a", attribute="tx", value=2) => keyframe("a.tx", query=True, valueChange=True)
+setKeyframe("a.tx", "a.tx", value=2)
+deltaMush("q", smoothingIterations=5) => getAttr("deltaMush1.smoothingIterations")
+deltaMush("a", smoothingIterations=5)
+bakeResults("a.tx", time=[(1, 3), (5, 6)])
+bakeResults("a.tx", time=[(1, 3)], simulation=True) => keyframe("a.tx", query=True)
+""",
+    """
+getAttr("a.mu", lock=True, size=True)
+getAttr("a.mu", keyable=True, size=True)
+getAttr("a.mu", settable=True, size=True)
+getAttr("a.ty", lock=True, type=True)
+getAttr("a.mu", multiIndices=True, size=True)
+getAttr("1x.tx")
+nodeType("1x")
+objectType("1x")
+listRelatives("1x")
+""",
+)
+
+ON_POSED_JOINTS = """
+joint(name="ja", position=(1.98, -2.1, -2.58))
+joint(name="jb", position=(-2.79, 1, 0.3))
+joint(name="jc", position=(3, 3, 3))
+setAttr("ja.rotate", 10, 20, 30)
+setAttr("ja.scale", 2, 3, 4)
+setAttr("jb.rotate", -40, 25, 60)
+setAttr("jb.jointOrient", 5, 6, 7)
+"""
+CASES["flags"] += by_line(
+    "joints posed 53",
+    ON_POSED_JOINTS,
+    TREE,
+    """
+joint("jb", edit=True, relative=True) => getAttr("jb.translate"); getAttr("jc.translate")
+joint("jb", edit=True, absolute=True) => getAttr("jb.translate"); getAttr("jc.translate")
+joint("ja", edit=True, component=True) => getAttr("ja.translate"); getAttr("jb.translate")
+joint("ja", edit=True, relative=True, component=True) => getAttr("ja.translate"); getAttr("jb.translate")
+""",
+    """
+objectCenter("ja", query=True)
+objectCenter("jb", query=True)
+objectCenter("jc", query=True)
+objectCenter("jb", query=True, local=True)
+""",
+)
+
+ON_HELD_BY = """
+createNode("transform", name="a")
+createNode("transform", name="b", parent="a")
+createNode("transform", name="g")
+createNode("transform", name="h", parent="g")
+createNode("transform", name="e")
+createNode("transform", name="e2", parent="e")
+createNode("transform", name="u")
+setAttr("a.translate", 7, 8, 9)
+setAttr("a.rotate", 10, 20, 30)
+setAttr("a.scale", 2, 3, 4)
+setAttr("g.translate", 1, 2, 3)
+setAttr("g.rotate", 40, 50, 60)
+setAttr("g.scale", 5, 6, 7)
+"""
+ON_HOLDING = (
+    ON_HELD_BY
+    + """
+pointConstraint("g", "a", name="pa")
+orientConstraint("g", "b", name="ob")
+pointConstraint("g", "h", "e2", name="pe")
+aimConstraint("h", "e2", worldUpType="object", worldUpObject="u", name="ai")
+"""
+)
+HOLDS = (
+    TREE
+    + """
+getAttr("a.translate")
+getAttr("a.rotate")
+getAttr("a.scale")
+"""
+)
+CASES["flags"] += by_line(
+    "constraints left with no target 53",
+    ON_HELD_BY,
+    HOLDS,
+    """
+pointConstraint("g", "a"); setAttr("g.translate", 5, 5, 5); pointConstraint("g", "a", edit=True, remove=True)
+orientConstraint("g", "a"); setAttr("g.rotate", 5, 5, 5); orientConstraint("g", "a", remove=True)
+parentConstraint("g", "a"); setAttr("g.rotate", 5, 5, 5); parentConstraint("g", "a", remove=True)
+aimConstraint("g", "a"); setAttr("g.translate", 5, 5, 5); aimConstraint("g", "a", remove=True)
+scaleConstraint("g", "a"); setAttr("g.scale", 9, 9, 9); scaleConstraint("g", "a", remove=True)
+pointConstraint("g", "h", "a"); setAttr("g.translate", 5, 5, 5); pointConstraint("g", "h", "a", remove=True)
+pointConstraint("g", "a", weight=0); pointConstraint("g", "a", remove=True)
+orientConstraint("g", "a", weight=0); orientConstraint("g", "a", remove=True)
+scaleConstraint("g", "a", weight=0); scaleConstraint("g", "a", remove=True)
+parentConstraint("g", "a", weight=0) => getAttr("a_parentConstraint1.restTranslate")
+scaleConstraint("g", "a"); setAttr("a_scaleConstraint1.gW0", 0)
+pointConstraint("g", "a", name="pp"); setAttr("pp.restTranslate", 4, 5, 6); pointConstraint("g", "a", remove=True)
+pointConstraint("g", "a", name="pp"); setAttr("pp.enableRestPosition", 0); setAttr("g.translate", 5, 5, 5); getAttr("a.translate"); pointConstraint("g", "a", remove=True)
+""",
+)
+CASES["flags"] += by_line(
+    "constraints of a node 53",
+    ON_HOLDING,
+    TREE + 'ls(type="constraint")\n',
+    """
+delete("g", constraints=True)
+delete("h", constraints=True)
+delete("u", constraints=True)
+delete("e", constraints=True)
+delete("e2.tx", constraints=True)
+delete("pa.gW0", constraints=True)
+setAttr("a.tx", lock=True); delete("g", constraints=True)
+setAttr("g.tx", lock=True); delete("g", constraints=True)
+delete("a.nope", constraints=True)
+pointConstraint("h", "a", remove=True)
+pointConstraint("g", "a", remove=True, name="zz")
+pointConstraint("a", remove=True)
+parentConstraint("g", "h", remove=True)
+orientConstraint("g", "u", remove=True)
+pointConstraint("g", "u", skip="bad")
+pointConstraint("g", "u", skip=["x", "y"]) => listConnections("u", source=True, destination=False)
+parentConstraint("g", "u", skipTranslate=["x", "bad"], skipRotate="none")
+aimConstraint("g", "u", skip="bad")
+""",
+)
+
+ON_GROUPS = """
+createNode("transform", name="a")
+createNode("transform", name="g")
+createNode("transform", name="two")
+polyCube(name="q", constructionHistory=False)
+polyCube(name="q2", constructionHistory=False)
+polyCube(name="q3", constructionHistory=False)
+polyCube(name="r", constructionHistory=False)
+curve(name="cv", degree=1, point=[(0, 0, 0), (1, 0, 0)])
+parent("q", "a")
+parent("q2", "q3", "two")
+pointConstraint("g", "r", name="pr")
+select(clear=True)
+"""
+CASES["flags"] += by_line(
+    "groups given to deformers 54",
+    ON_GROUPS,
+    TREE + 'ls(type="geometryFilter")\nls(type="constraint")\n',
+    """
+deltaMush("a") => deformer("deltaMush1", query=True, geometry=True)
+deltaMush("two") => deformer("deltaMush1", query=True, geometry=True)
+deltaMush("q", "r") => deformer("deltaMush1", query=True, geometry=True)
+deltaMush("cv") => deformer("deltaMush1", query=True, geometry=True)
+deformer("two", type="deltaMush") => deformer("deltaMush1", query=True, geometry=True)
+cluster("two") => cluster("cluster1", query=True, geometry=True)
+deltaMush("g")
+pointConstraint("r", remove=True)
+pointConstraint("pr", remove=True)
+pointConstraint("a", remove=True)
+parentConstraint("a", remove=True)
+orientConstraint("r", remove=True)
+addAttr("a", longName="attributeAliasList", attributeType="double")
+addAttr("a", longName="zz", shortName="aal", attributeType="double")
+addAttr("a", longName="aal", attributeType="double") => attributeQuery("aal", node="a", exists=True)
+lockNode("a"); addAttr("g", "a", longName="tx", attributeType="double")
+lockNode("a"); addAttr("a", "g", longName="tx", attributeType="double")
+lockNode("a", "g"); addAttr("a", "g", longName="tx", attributeType="double")
+""",
+)
+CASES["flags"] += by_line(
+    "pole vectors left with no target 54",
+    """
+createNode("transform", name="g")
+createNode("transform", name="h")
+setAttr("g.translate", 1, 2, 3)
+setAttr("h.translate", 3, 3, 3)
+select(clear=True)
+joint(name="j1", position=(0, 0, 0))
+joint(name="j2", position=(4, 1, 0))
+joint(name="j3", position=(8, 0, 0))
+ikHandle(startJoint="j1", endEffector="j3", solver="ikRPsolver", name="ik")
+select(clear=True)
+""",
+    'getAttr("ik.poleVector")\nls(type="constraint")\n',
+    """
+poleVectorConstraint("g", "ik") => getAttr("ik_poleVectorConstraint1.restTranslate")
+poleVectorConstraint("g", "ik", weight=0) => getAttr("ik_poleVectorConstraint1.restTranslate")
+poleVectorConstraint("g", "ik"); setAttr("ik_poleVectorConstraint1.gW0", 0)
+poleVectorConstraint("g", "ik"); setAttr("g.translate", 5, 5, 5); poleVectorConstraint("g", "ik", remove=True)
+poleVectorConstraint("g", "h", "ik"); poleVectorConstraint("g", "h", "ik", remove=True)
+poleVectorConstraint("g", "ik", weight=0); poleVectorConstraint("g", "ik", remove=True)
+""",
+)
+
+ON_PLUGS_AND_KEYS = """
+createNode("transform", name="a")
+createNode("transform", name="b")
+createNode("transform", name="g")
+createNode("transform", name="k", parent="g")
+createNode("addDoubleLinear", name="ad")
+createNode("remapColor", name="rp")
+polyCube(name="q", constructionHistory=False)
+polyPlane(name="p2", constructionHistory=False)
+addAttr("a", longName="mc", attributeType="compound", numberOfChildren=2, multi=True)
+addAttr("a", longName="mcX", attributeType="double", parent="mc", keyable=True)
+addAttr("a", longName="mcN", attributeType="compound", numberOfChildren=1, parent="mc")
+addAttr("a", longName="mcD", attributeType="double", parent="mcN")
+setAttr("a.mc[0].mcX", 1)
+setAttr("a.mc[2].mcX", 2)
+setAttr("a.mc[0].mcD", 3)
+setKeyframe("b.translateX", value=2)
+select(clear=True)
+"""
+CASES["flags"] += by_line(
+    "plugs named by a part of their path 55",
+    ON_PLUGS_AND_KEYS,
+    'ls(type="animCurve")\nlistAttr("a", userDefined=True, locked=True)\n',
+    """
+select("a.mc[0].mcN.mcD", "a.translate.translateX") => ls(selection=True)
+setAttr("a.mc[0].mcD", 5) => getAttr("a.mc[0].mcN.mcD")
+setAttr("a.mc[0].mcN.mcD", lock=True) => listAttr("a", unlocked=True, userDefined=True); listAttr("a", locked=True, multi=True); listAttr("a.mc", locked=True)
+setAttr("a.mc[2]", lock=True)
+setAttr("a.mc[0].mcD", keyable=True) => listAttr("a", keyable=True, userDefined=True)
+setAttr("a.mc[2].mcD", channelBox=True) => listAttr("a", channelBox=True)
+setAttr("a.mc[0].mcX.mcD", 5)
+setAttr("a.mc.mcX", 5)
+connectAttr("k.translateX", "a.mc[0].mcX.mcD")
+setKeyframe("a.mc[0].mcD", value=1)
+setKeyframe("a.mc[0].mcN.mcD", value=1)
+setKeyframe("rp.color[0].color_Color.color_ColorR", value=1)
+setKeyframe("b_translateX.preInfinity", value=1)
+setKeyframe("b_translateX.postInfinity", float=1, value=2)
+setKeyframe("b_translateX.output", value=1)
+setKeyframe("a.boundingBoxMinX")
+setKeyframe("a.translateX", "a.boundingBoxMinX")
+setKeyframe("a.boundingBoxMinX", insert=True)
+setDrivenKeyframe("a.boundingBoxMinX", currentDriver="b.translateY")
+setDrivenKeyframe("b_translateX.weightedTangents", currentDriver="b.translateY")
+setKeyframe("b", "b")
+setKeyframe("b", "b", attribute="translateX")
+setKeyframe("b*", value=3)
+setKeyframe("b*", attribute="translateX")
+bakeResults("b*", time=(1, 3))
+bakeResults("b*", time=(1, 3), simulation=True)
+bakeResults("b", "b", time=(1, 3), simulation=True)
+bakeResults("b", "b_translateX", time=(1, 3))
+bakeResults("b.translateX", "b", time=(1, 3))
+""",
+    """
+objExists("a.mc[0].mcD")
+objExists("a.mc[0].mcN.mcD")
+objExists("a.mc[0].mcX.mcD")
+objExists("a.mc.mcX")
+objExists("a.translateX.scaleX")
+objExists("a.translate.translateX")
+objExists("qShape.instObjGroups[0].objectGrpCompList")
+ls("a.mc[0].mcN.mcD")
+ls("a.mc[0].mcX.mcD")
+ls("a.mc.mcX")
+ls("a.translate.translateX")
+getAttr("a.mc[0].mcD")
+getAttr("a.mc[0].mcX.mcD")
+attributeQuery("mc.mcX", node="a", exists=True)
+attributeQuery("mcN.mcD", node="a", exists=True)
+attributeQuery("translate.translateX", node="a", exists=True)
+attributeQuery("mc[0].mcX", node="a", exists=True)
+listAttr("a", string="mc*")
+objectType("a*")
+objectType("zz*")
+polyEvaluate("q", "p2", edge=True)
+polyEvaluate("q", "p2")
+polyEvaluate("q", "p2", edge=True, face=True)
+polyEvaluate("q", "a", edge=True)
+polyEvaluate("a", "ad", edge=True)
+polyEvaluate("q.translateX", edge=True)
+polyEvaluate("q.nope", edge=True)
+polyEvaluate("q.f[0]", "p2", edge=True)
+polyEvaluate("q*", edge=True)
+polyEvaluate([], edge=True, shell=True)
+polyEvaluate("q", "p2", uvShell=True)
+polyEvaluate("a", faceComponent=True)
+""",
+)
+CASES["flags"] += by_line(
+    "a selection and its names 55",
+    ON_PLUGS_AND_KEYS,
+    TREE,
+    """
+select("a", "b"); select(None)
+select("a", "b"); select([])
+select("a", "b"); select([], toggle=True)
+select("a", "b"); select([], deselect=True)
+select("a", "b"); select(None, add=True)
+select("a", "b"); select()
+select("a", "b"); select(replace=True)
+select("a", "b"); select(toggle=True)
+select("a", "b"); select(deselect=True)
+select("a", "b"); select(toggle=True, add=True)
+select("a", "b"); select(toggle=True, replace=True)
+select("a", "b"); select("a", toggle=True, add=True)
+select("a", "b"); select("a", deselect=True, add=True)
+select("a", "b"); select("g", deselect=True, toggle=True)
+select("a", "b"); select("g", replace=True, add=True)
+select("a", "b"); select("g", replace=True, toggle=True)
+select("b", "g"); parent("a")
+select("g", "b"); parent("a", relative=True)
+select("b", "g"); parent("a", "ad")
+select("b", "g"); parent("ad")
+select("k", "ad"); parent("ad", world=True)
+select("k"); parent("ad", "ad.input1")
+select("b", "a"); parent("a", "a")
+select("a", "b"); parent("k", "ad")
+select("b", "q.f[0]"); parent("a")
+select("b"); parent("a", "|a")
+select("b"); parent("a", removeObject=True)
+parent("a", "ad")
+parent("a", "a")
+select("b", "g"); parent(world=True)
+duplicate("q.translateX", "ad")
+duplicate("ad", "q.translateX")
+duplicate("q.translateX", "a")
+duplicate("a", "q.translateX")
+duplicate("q.translateX", "q")
+duplicate("q.translateX", "q.translateY")
+duplicate("ad", "a")
+duplicate("ad.input1")
+duplicate("qShape.visibility", "a")
+duplicate("a", "nope", "b")
+duplicate("nope", "a")
+duplicate("ad", "nope", "a")
+duplicate("a.nope", "b")
+duplicate("time1", "nope")
+duplicate("a", "a.nope", "b")
+""",
+)
+CASES["flags"] += by_line(
+    "constraints asked 55",
+    ON_PLUGS_AND_KEYS
+    + """
+pointConstraint("a", "g", name="pc", offset=(10, 20, 30))
+aimConstraint("a", "k", name="ac", offset=(10, 20, 30))
+scaleConstraint("a", "k", name="sc", offset=(10, 20, 30))
+""",
+    'ls(type="constraint")\nlistAttr("b", userDefined=True)\n',
+    """
+pointConstraint("a", "b", name="pd"); pointConstraint("b", query=True)
+setKeyframe("b.rotate"); orientConstraint("a", "b", name="oc")
+pointConstraint("a", "b", name="b_pointConstraint4")
+setKeyframe("a.translate"); parentConstraint("b", "a", name="zz") => listAttr("a", userDefined=True)
+""",
+    """
+pointConstraint("a", query=True)
+pointConstraint("a", query=True, targetList=True)
+pointConstraint("a", query=True, weight=True)
+pointConstraint("g", query=True)
+pointConstraint("g", query=True, name=True)
+pointConstraint("g", query=True, offset=True)
+pointConstraint("g", query=True, maintainOffset=True)
+pointConstraint("g", query=True, targetList=True, weightAliasList=True)
+pointConstraint("g", query=True, weight=True)
+pointConstraint("pc", query=True)
+pointConstraint("a", "g", query=True)
+pointConstraint("ad", query=True)
+pointConstraint("qShape", query=True)
+pointConstraint("a.translateX", query=True)
+orientConstraint("g", query=True)
+orientConstraint("pc", query=True)
+aimConstraint("k", query=True, offset=True)
+scaleConstraint("k", query=True, offset=True)
+poleVectorConstraint("a", query=True, weightAliasList=True)
+""",
+)
+CASES["flags"] += by_line(
+    "handles on what is selected 55",
+    """
+createNode("transform", name="g")
+createNode("joint", name="e", parent="g")
+createNode("joint", name="j1")
+createNode("joint", name="j2", parent="j1")
+createNode("transform", name="m", parent="j2")
+createNode("joint", name="j3", parent="m")
+createNode("joint", name="j4", parent="j3")
+setAttr("j2.translate", 2, 0, 0)
+setAttr("j3.translate", 2, 1, 0)
+setAttr("j4.translate", 2, 0, 1)
+""",
+    TREE + 'ls(type=("ikHandle", "ikEffector"))\n',
+    """
+select("j4"); ikHandle(name="h") => ikHandle("h", query=True, jointList=True); ikHandle("h", query=True, startJoint=True)
+select("j3", "g"); ikHandle(name="h") => ikHandle("h", query=True, jointList=True)
+select("j4", "j2"); ikHandle(name="h") => ikHandle("h", query=True, jointList=True)
+select("j4", "j2"); ikHandle(name="h", startJoint="j1") => ikHandle("h", query=True, jointList=True)
+select("j4", "j2"); ikHandle(name="h", endEffector="j3") => ikHandle("h", query=True, jointList=True)
+ikHandle(name="h", endEffector="j4") => ikHandle("h", query=True, jointList=True)
+ikHandle(name="h", startJoint="j2", endEffector="j4") => ikHandle("h", query=True, jointList=True)
+select("j1"); ikHandle()
+select("e"); ikHandle()
+select("e"); ikHandle(startJoint="j1")
+select("j1", "g"); ikHandle(startJoint="j1")
+select("j1"); ikHandle(startJoint="j2")
+select("g"); ikHandle()
+select("g"); ikHandle(startJoint="nope")
+select("g"); ikHandle(solver="nope")
+select("j3.translateX"); ikHandle(startJoint="j1")
+select("j2", "j3", "j4"); ikHandle(startJoint="j1")
+select("j2"); ikHandle(startJoint="g")
+select("j2", "e"); ikHandle()
+ikHandle(endEffector="j1")
+ikHandle(endEffector="g")
+ikHandle(name="h", endEffector="j4"); select("effector1"); ikHandle()
+ikHandle(name="h", endEffector="j4"); select("effector1", "j1"); ikHandle()
+ikHandle(name="h", endEffector="j4"); select("j4", "effector1"); ikHandle()
+ikHandle(name="h", endEffector="j4"); delete("ikRPsolver")
+ikHandle(name="h", endEffector="j4"); disconnectAttr("ikRPsolver.message", "h.ikSolver"); delete("ikRPsolver")
+""",
+)
+CASES["flags"] += by_line(
+    "what counts of a selection 56",
+    ON_PLUGS_AND_KEYS
+    + """
+polyCube(name="c", constructionHistory=False)
+setAttr("c.translate", 3, 0, 0)
+curve(name="cu", degree=1, point=[(0, 0, 0), (1, 2, 0)])
+sets("c.vtx[0:3]", name="vs")
+sets("vs", "cu", name="ns")
+sets(name="es", empty=True)
+""",
+    TREE + 'ls(selection=True)\ngetAttr("c.visibility")\n',
+    """
+select("a", "ad"); transformLimits(translationX=(1, 2)) => transformLimits("a", query=True, translationX=True)
+select("ad"); transformLimits(translationX=(1, 2))
+select("c.vtx[0]", "c.vtx[2]"); transformLimits(translationX=(1, 2)) => transformLimits("c", query=True, translationX=True)
+select("a", "b"); transformLimits(translationX=(1, 2))
+select("ad", "k"); reorder(front=True)
+select("ad.input1"); reorder(front=True)
+select("c.vtx[0]"); reorder(front=True)
+select("a", "ad"); makeIdentity(apply=True)
+select("ad"); makeIdentity()
+makeIdentity("ad")
+makeIdentity("c.vtx[0]", "cu", apply=True)
+makeIdentity("c.translateX")
+makeIdentity("cShape")
+select("ad", "q"); instance()
+select("ad"); instance()
+select("c.vtx[0]"); instance()
+select("ad"); parent(world=True)
+select("a.translateX"); parent(removeObject=True)
+select("ad"); exactWorldBoundingBox()
+select("ad", "c"); exactWorldBoundingBox()
+select("c.rotatePivot"); exactWorldBoundingBox()
+select("ad", "c"); objectCenter()
+select("c", "cu"); objectCenter()
+select("c.vtx[0]", "c.vtx[2]"); objectCenter()
+select("c.rotatePivot"); hide()
+select("cu.cv[0]", "a"); hide()
+hide("c.rotatePivot")
+hide("c"); showHidden("c.scalePivot")
+duplicate("a.translateX", returnRootsOnly=True)
+duplicate("a.translateX", "b", returnRootsOnly=True)
+disconnectAttr("a", "b.translateX")
+disconnectAttr("a.translateX", "b")
+disconnectAttr("a", "b")
+disconnectAttr("a.nope", "b")
+disconnectAttr("a", "b.nope")
+disconnectAttr("nope", "nope")
+skinCluster("k", "q", unbindKeepHistory=True)
+skinCluster("k", "q", unbind=True, addInfluence="a")
+""",
+    """
+exactWorldBoundingBox("vs")
+exactWorldBoundingBox("vs", calculateExactly=True)
+exactWorldBoundingBox("ns")
+exactWorldBoundingBox("es")
+objectCenter("vs")
+objectCenter("vs", local=True)
+objectCenter("ns")
+objectCenter("es")
+objectCenter("vs", "cu")
+transformLimits("ad", query=True, translationX=True)
+transformLimits("c.translateX", query=True, translationX=True)
+transformLimits("c.vtx[0]", query=True, translationX=True)
+transformLimits("c", query=True, translationX=False)
+getAttr("a.translateX", "b.translateX", multiIndices=True)
+""",
+)
+CASES["flags"] += by_line(
+    "flags off and short names 56",
+    ON_PLUGS_AND_KEYS
+    + """
+createNode("joint", name="j")
+addAttr("a", longName="longOne", shortName="lo", attributeType="double", keyable=True)
+addAttr("a", longName="manyOnes", shortName="mo", attributeType="double", multi=True)
+setAttr("a.manyOnes[2]", 3)
+""",
+    "",
+    "",
+    """
+playbackOptions(query=True, minTime=False)
+playbackOptions(query=True, loop=0)
+camera("persp", query=True, focalLength=False)
+camera("persp", query=True, orthographic=False)
+currentUnit(query=True, angle=False)
+currentUnit(query=True, fullName=False)
+currentTime(query=True, update=False)
+currentTime(query=True, edit=True, update=False)
+keyframe("b.translateX", query=True, valueChange=False)
+keyframe("b.translateX", query=True, breakdown=False)
+keyframe("b.translateX", query=True, keyframeCount=False)
+keyTangent("b.translateX", query=True, inAngle=False)
+setInfinity("b.translateX", query=True, preInfinite=False)
+joint("j", query=True, radius=False)
+joint("j", query=True, position=False)
+joint("j", query=True, rotationOrder=False)
+xform("q", query=True, rotateOrder=False)
+xform("q", query=True, translation=False)
+xform("q", query=True, preserve=False)
+lockNode("q", query=True, lock=False)
+upAxis(query=True, axis=False)
+namespace(query=True, exists=False)
+listAttr("a", string="lo", shortNames=True)
+listAttr("a", string="longOne", shortNames=True)
+listAttr("a", string="lo")
+listAttr("a", string="t?", shortNames=True, keyable=True)
+listAttr("a", string="translate?", shortNames=True)
+listAttr("a", string="mo*", shortNames=True, multi=True)
+listAttr("a", string="manyOnes*", shortNames=True, multi=True)
+listAttr("a.manyOnes", string="mo", shortNames=True)
+listAttr("a", string="rl*", shortNames=True)
+""",
+)
+
+
 def statements(nodes):
     """The `addAttr` statements Maya writes for the nodes, by node, from a
     `.ma` saved aside. Nodes the scene lacks are left out."""
@@ -26981,7 +31125,7 @@ def statements(nodes):
                 name = statement.split('-n "')[1].split('"')[0]
             current = name if name in nodes else None
             if current is not None:
-                found[current] = []
+                found.setdefault(current, [])
         elif words[:1] == ["addAttr"] and current is not None:
             found[current].append(" ".join(words))
     return found

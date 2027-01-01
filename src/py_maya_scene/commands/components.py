@@ -3,6 +3,7 @@ and where their points are. Measured in Maya 2022 and 2025."""
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import (
     TYPE_CHECKING,
@@ -25,7 +26,7 @@ from .component_names import (
     places_of,
     total_of,
 )
-from .flags import check_flags, single, strings
+from .flags import check_flags, one_string, strings
 from .geometry import (
     POINTS,
     _placed,
@@ -61,6 +62,8 @@ if TYPE_CHECKING:
     from ..storage.base import Geometry
     from .connections import Wiring
     from .names import Names
+
+log = logging.getLogger(__name__)
 
 # Kinds given back as named, what they pick is not worked out
 _AS_NAMED = ("u", "v", "uv", "sf")
@@ -452,7 +455,10 @@ def point_position(
     own space with `local`. A pivot named counts as a point, and so does a
     parameter of a curve or two of a surface."""
     check_flags("pointPosition", flags, ("world", "local"))
-    text = single("pointPosition", args)
+    text = one_string(args)
+    unfit = "Current selection doesn't match required selection type."
+    if "." not in text:
+        raise RuntimeError(unfit)
     linear = wiring.names.scene.units.size("linear")
     pivot = pivot_named(wiring.names, text)
     if pivot is not None:
@@ -461,7 +467,9 @@ def point_position(
     node, path, kind, brackets = component_of(wiring.names, text)
     surface = _shape_type(node) == "nurbsSurface"
     if kind in ("e", "f", "vtxFace") or (surface and kind in ("u", "v")):
-        raise RuntimeError("Current selection doesn't match required selection type.")
+        raise RuntimeError(unfit)
+    if any(":" in bracket or bracket == "*" for bracket in brackets):
+        log.warning("Only one item can be selected.  Using the first selection.")
     if kind not in ("u", "uv") and not (surface and kind == "ep"):
         found = positions(wiring, text, not flags.get("local"))
         return [number / linear for number in found[:3]]

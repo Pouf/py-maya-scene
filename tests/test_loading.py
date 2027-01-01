@@ -317,6 +317,18 @@ def test_instances_under_referenced_nodes(extension: str, tmp_path: Path) -> Non
     assert cmds.ls("locShape", allPaths=True, long=True) == paths
 
 
+@pytest.mark.parametrize("extension", FORMATS)
+def test_no_reference_node_stays_after_the_last_reference(
+    extension: str, tmp_path: Path
+) -> None:
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / f"stage.{extension}")
+    for node in ("aRN", "bRN"):
+        scene.cmds.file(removeReference=True, referenceNode=node)
+    scene.save_as(tmp_path / f"saved.{extension}")
+    saved = py_maya_scene.parse(tmp_path / f"saved.{extension}")
+    assert [node.name for node in saved.nodes if node.type == "reference"] == []
+
+
 def test_a_reference_with_no_node_stays_unloaded(tmp_path: Path) -> None:
     _write(tmp_path, "leaf", 'createNode transform -n "leaf";')
     lines = (_listed(1, "a", "leaf.ma"), _made("a", "leaf.ma"))

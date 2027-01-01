@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from ..attribute_paths import parse_path, root_name
 from ..dag_paths import below, last_name, parent_path
@@ -13,13 +13,14 @@ from ..resolvers.attribute_names import long_attribute_name
 from ..resolvers.default_nodes import default_node_names
 from ..resolvers.file_attributes import maya_year, type_chain
 from ..resolvers.type_details import attribute_details, plugin_attributes
-from .flags import check_flags, strings
+from .flags import check_flags, no_more, strings
 from .names import parses
 
 if TYPE_CHECKING:
     from typing import Callable
 
     from ..models.node import Node
+    from ..resolvers.attribute_specs import AttributeSpec
     from .connections import Plug, Wiring
     from .names import Named, Names
 
@@ -307,7 +308,18 @@ def _with_uuid(names: Names, uuid: str) -> list[Named]:
 
 def object_type(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     check_flags("objectType", flags, ("isType", "isAType"))
-    node = _typed(names, args)
+    words = strings(args)
+    if not words:
+        raise RuntimeError("No object name specified.")
+    if len(words) > 1:
+        raise TypeError("Too many objects or values.")
+    try:
+        node = _typed(names, args)
+    except RuntimeError:
+        told = f"Object '{words[0]}' not found."
+        if not is_pattern(words[0]) or not names.find(words[0]):
+            told = f"No object matches name: {words[0]}\n{told}"
+        raise RuntimeError(told) from None
     if "isType" in flags:
         return node.type == flags["isType"]
     if "isAType" in flags:
@@ -348,8 +360,20 @@ def absent_attributes(node: Node) -> set[str]:
     return absent
 
 
+def _leads(specs: Mapping[str, AttributeSpec], above: str, name: str) -> bool:
+    """Whether an attribute is under another with no multi between the two,
+    which a plug has to name."""
+    parent = specs[name].parent
+    while parent is not None and parent != above:
+        if specs[parent].multi:
+            return False
+        parent = specs[parent].parent
+    return parent is not None
+
+
 def has_attribute(node: Node, attribute: str) -> bool:
-    """Whether the node has the attribute, named by short or long names."""
+    """Whether the node has the attribute, named by short or long names, each
+    under the one before it."""
     specs = node._specs()
     short = node._short_name(attribute)
     try:
@@ -357,11 +381,15 @@ def has_attribute(node: Node, attribute: str) -> bool:
     except ValueError:
         return False
     absent = absent_attributes(node)
+    above = None
     for name, index in path:
         if name not in specs or name in absent:
             return False
         if index is not None and not specs[name].multi:
             return False
+        if above is not None and not _leads(specs, above, name):
+            return False
+        above = name
     return True
 
 
@@ -398,8 +426,14 @@ def indexed(node: Node, attribute: str) -> bool:
     index. Maya finds no plug through a multi with none, but one that
     takes the index of the instance."""
     specs = node._specs()
-    short = node._short_name(attribute)
-    for name, index in parse_path(short)[:-1]:
+    path = parse_path(node._short_name(attribute))
+    spec = specs.get(path[0][0])
+    above = spec.parent if spec is not None else None
+    while above is not None:
+        # A name alone says no index of what is above it
+        path.insert(0, (above, None))
+        above = specs[above].parent
+    for name, index in path[:-1]:
         if specs[name].multi and index is None and not per_instance(node, name):
             return False
     return True
@@ -449,9 +483,11 @@ def spread(names: Names, args: tuple[Any, ...]) -> tuple[Any, ...]:
                 word = f"{names.name(node, path)}.{rest}"
                 if _finds(names, word):
                     picked.append(word)
-            elif has_attribute(node, unaliased(node, rest)):
-                full = long_name(node, unaliased(node, rest))
-                picked.append(f"{names.name(node, path)}.{full}")
+            else:
+                plug = unaliased(node, rest)
+                if _has_plug(node, plug):
+                    full = long_name(node, plug)
+                    picked.append(f"{names.name(node, path)}.{full}")
         if dot:
             picked.reverse()
         found += picked or [arg]
@@ -469,9 +505,10 @@ def first_of(names: Names, args: tuple[Any, ...]) -> tuple[Any, ...]:
 
 def owner(names: Names, node_name: str, attribute: str) -> Named:
     """The node a plug names. Of the nodes that share the name, Maya takes
-    the one that has the attribute."""
+    the one that has the attribute, and the shape of a transform for an
+    attribute the transform does not have."""
     try:
-        return names.one(node_name)
+        return _holder(names.one(node_name), attribute)
     except ValueError:
         found = having(names, node_name, attribute)
         if len(found) == 1:
@@ -482,19 +519,39 @@ def owner(names: Names, node_name: str, attribute: str) -> Named:
         raise
 
 
+def _holder(named: Named, attribute: str) -> Named:
+    """The one shape of a transform that has the attribute when the
+    transform does not."""
+    node, path = named
+    if not (attribute and node.is_transform):
+        return named
+    if has_attribute(node, unaliased(node, attribute)):
+        return named
+    shapes = [c for c in node.children if c._is_shape and has_attribute(c, attribute)]
+    if len(shapes) > 1:
+        shapes = [c for c in shapes if not _intermediate(c)]
+    if len(shapes) != 1:
+        return named
+    return shapes[0], f"{path}|{shapes[0].name}"
+
+
 def long_name(node: Node, attribute: str) -> str:
     """`attribute` of the node by long names."""
-    added = {short: long for long, short in node._added_names.items()}
+    added = node._added_long_names
     return long_attribute_name(node.type, attribute, added, node.scene.version)
 
 
 def plug_name(node: Node, attribute: str) -> str:
-    """A plug as `ls` and the selection give it, by long names, a multi with
-    an element per instance without its index."""
-    short = node._short_name(attribute)
+    """A plug as `ls` and the selection give it, by long names, the multis
+    that lead to it then its own, a multi with an element per instance
+    without its index."""
+    specs = node._specs()
+    path = parse_path(node._short_name(attribute))
     found = []
-    steps = zip(long_name(node, attribute).split("."), parse_path(short))
-    for step, (name, index) in steps:
+    steps = zip(long_name(node, attribute).split("."), path)
+    for place, (step, (name, index)) in enumerate(steps):
+        if place < len(path) - 1 and not specs[name].multi:
+            continue
         found.append(
             step.partition("[")[0]
             if index == (0, 0) and per_instance(node, name)
@@ -504,7 +561,15 @@ def plug_name(node: Node, attribute: str) -> str:
 
 
 def obj_exists(names: Names, args: tuple[Any, ...]) -> bool:
-    (name,) = strings(args)
+    given = [arg for arg in args if arg is not None]
+    if not given:
+        raise RuntimeError("Too few arguments given.")
+    if isinstance(given[0], (list, tuple)):
+        raise TypeError(
+            f"Invalid argument 1, '{given[0]}'. Expected arguments of type string"
+        )
+    no_more(given, 1)
+    name = str(given[0])
     if "." not in name:
         return bool(names.find(name))
     try:
@@ -569,6 +634,16 @@ def _unread(names: Names, name: str, rest: str) -> bool:
     return False
 
 
+def check_there(names: Names, word: str) -> None:
+    """Raise Maya's error for a word that names nothing."""
+    if not obj_exists(names, (word,)):
+        raise ValueError(f"No object matches name: {word}")
+
+
+def _has_plug(node: Node, attribute: str) -> bool:
+    return has_attribute(node, attribute) and indexed(node, attribute)
+
+
 def plug_owners(names: Names, word: str) -> tuple[list[Named], bool]:
     """The nodes the plug or the components `word` names are of, and whether
     it names components. The name of a transform stands for its shapes."""
@@ -579,14 +654,16 @@ def plug_owners(names: Names, word: str) -> tuple[list[Named], bool]:
     plugs: list[Named] = []
     for node, path in names.find(name):
         found = [(node, path)]
-        if node.is_transform and not (rest and has_attribute(node, rest)):
+        if node.is_transform and not (
+            rest and has_attribute(node, unaliased(node, rest))
+        ):
             found += [n for n in _children(node, path) if n[0]._is_shape]
         for one, place in found:
             if _is_part(one, rest):
                 # A transform does not stand for its intermediate shapes
                 if one is node or not _intermediate(one):
                     parts.append((one, place))
-            elif not rest or has_attribute(one, rest):
+            elif not rest or _has_plug(one, unaliased(one, rest)):
                 plugs.append((one, place))
                 break
     if not parts and not plugs:
@@ -604,7 +681,9 @@ def _typed(names: Names, args: tuple[Any, ...]) -> Node:
         if "." not in name:
             return names.one(name)[0]
         found, _ = plug_owners(names, name)
-    except (ValueError, TypeError) as error:
+    except TypeError:
+        raise RuntimeError(f"No object matches name: {name}") from None
+    except ValueError as error:
         # Maya raises RuntimeError here, where most commands raise ValueError
         raise RuntimeError(str(error)) from None
     if len(found) > 1:
@@ -614,13 +693,37 @@ def _typed(names: Names, args: tuple[Any, ...]) -> Node:
 
 def node_type(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     check_flags("nodeType", flags, ("inherited",))
-    if len(strings(args)) > 1:
-        # Maya answers nothing for several nodes
+    if len(strings(args)) != 1:
+        # Maya answers nothing for several nodes or none
         return None
-    node = _typed(names, args)
+    try:
+        node = _typed(names, args)
+    except RuntimeError:
+        if maya_year(names.scene.version) < 2023:
+            raise
+        raise RuntimeError(
+            f"nodeType: No object or UFE path string matches name '{args[0]}'."
+        ) from None
     if flags.get("inherited"):
         return list(reversed(type_chain(node.type, node.scene.version)))
     return node.type
+
+
+def lockable(names: Names, args: tuple[Any, ...]) -> list[Node]:
+    """The nodes `lockNode` is given, a plug standing for its node."""
+    words = strings(args)
+    if not words:
+        raise RuntimeError(
+            "You must either select the affected nodes or specify them on the"
+            " command line."
+        )
+    found = []
+    for word in words:
+        name, dot, _ = word.partition(".")
+        if dot and "[" in word and plug_owners(names, word)[1]:
+            raise RuntimeError("You cannot lock components.")
+        found += [node for node, _ in names.pick(name)]
+    return found
 
 
 def lock_node(
@@ -632,15 +735,14 @@ def lock_node(
     """Whether nodes are locked, or with `lockName` whether their names are."""
     check_flags("lockNode", flags, ("lock", "lockName", "lockUnpublished"))
     found = []
-    for name in strings(args):
-        for node, _ in names.pick(name):
-            if flags.get("lockUnpublished"):
-                # A lock of containers, which no command here sets
-                found.append(False)
-            elif flags.get("lockName"):
-                found.append(any(node is locked for locked in name_locked))
-            else:
-                found.append(node.locked)
+    for node in lockable(names, args):
+        if flags.get("lockUnpublished"):
+            # A lock of containers, which no command here sets
+            found.append(False)
+        elif flags.get("lockName"):
+            found.append(any(node is locked for locked in name_locked))
+        else:
+            found.append(node.locked)
     return found
 
 

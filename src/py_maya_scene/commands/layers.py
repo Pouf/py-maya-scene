@@ -130,6 +130,8 @@ def one_layer(wiring: Wiring, args: tuple[Any, ...]) -> Node:
 def anim_layer(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     check_flags("animLayer", flags, _HANDLED)
     names = wiring.names
+    if list(flags) == ["query"]:
+        raise RuntimeError("No valid query flags were specified.")
     if flags.get("root"):
         root = root_layer(wiring)
         return None if root is None else names.name(root)

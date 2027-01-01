@@ -4,16 +4,19 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..attribute_paths import path_name
 from ..binary.scene_chunks import float32
+from ..resolvers.attribute_specs import NUMBER_KINDS
 from ..resolvers.file_attributes import maya_year
 from ..units import TICKS_PER_SECOND, round_half_away
 from . import tangents
-from .attributes import _listed, get_attr, locked, resolved
+from .attributes import _details, _listed, get_attr, locked, resolved
 from .blend_edits import add_up, blend_keys, open_side, side_value, takes_keys
 from .components import is_component
 from .connections import adder, before_conversion, instanced, key_plug
@@ -30,7 +33,7 @@ from .curves import (
 )
 from .edits import _unwire as unwire
 from .edits import connect_attr, next_name, redrive, rename, set_attr
-from .flags import check_flags, strings
+from .flags import check_flags, several, strings
 from .keys import (
     _CODES,
     _CURVE_TYPES,
@@ -48,7 +51,7 @@ from .node_edits import (
     create_node,
 )
 from .node_removal import delete
-from .nodes import is_a, long_name
+from .nodes import has_attribute, is_a, long_name, unaliased
 
 if TYPE_CHECKING:
     from ..models.attribute import Attribute
@@ -56,6 +59,8 @@ if TYPE_CHECKING:
     from ..models.scene import Scene
     from .connections import Wiring
     from .names import Names
+
+log = logging.getLogger(__name__)
 
 # What `cutKey -option` takes
 _CUT_OPTIONS = ("keys", "curve", "curveCollapse", "curveConnect", "areaCollapse")
@@ -69,20 +74,44 @@ def _asked(
     """The plugs a command that makes keys names, and apart those of the
     nodes named alone with no `attribute`, which stand for their keyable
     plugs and those of the shapes under them."""
-    if flags.get("attribute") is not None:
-        return plugs_of(names, words, flags, twice), []
-    named: list[Attribute] = []
-    whole: list[Attribute] = []
     for word in words:
         if is_component(names, _COORDINATE.sub("", word)):
             raise NotImplementedError(f"keys of the points {word}")
+    if flags.get("attribute") is not None:
+        # A node named twice counts once, but not a plug
+        words = [w for i, w in enumerate(words) if "." in w or w not in words[:i]]
+        return plugs_of(names, words, flags, twice), []
+    named: list[Attribute] = []
+    whole: list[Attribute] = []
+    shapes = bool(flags.get("shape", True))
+    for word in words:
         if "." in word:
             named += plugs_of(names, [word], flags)
             continue
         for node in nodes_named(names, word):
-            for holder in _with_shapes(node):
+            if node._is_shape and not shapes:
+                continue
+            for holder in _with_shapes(node, shapes):
                 whole += _keyable(holder, word)
     return named, whole
+
+
+def _curves_apart(names: Names, args: tuple[Any, ...]) -> tuple[list[str], list[Node]]:
+    """The plugs and nodes a command that makes keys is given, a node once,
+    and apart the curves it is given."""
+    words: list[str] = []
+    curves = []
+    for word in strings(args):
+        if "." in word:
+            words.append(word)
+            continue
+        for node in nodes_named(names, word):
+            name = names.name(node)
+            if is_a(node, "animCurve"):
+                curves.append(node)
+            elif name not in words:
+                words.append(name)
+    return words, curves
 
 
 def _keyable(node: Node, word: str) -> list[Attribute]:
@@ -96,7 +125,11 @@ def _keyable(node: Node, word: str) -> list[Attribute]:
         if attribute.spec is not None and attribute.spec.children:
             # Its children hold the keys
             continue
-        for part in path.split("."):
+        parts = path.split(".")
+        if specs[parts[0]].short_name in ("cp", "pt"):
+            # The points of a shape, which `controlPoints` asks for
+            continue
+        for part in parts:
             if specs[part].multi:
                 # Maya keys the elements its session holds
                 raise NotImplementedError(
@@ -140,7 +173,7 @@ def _curve_of(wiring: Wiring, plug: Attribute, driver: Attribute) -> Node | None
 
 
 def _curve_name(plug: Attribute) -> str:
-    leaf = long_name(plug.node, plug.name)
+    leaf = long_name(plug.node, path_name(plug._path))
     # The node's own name, with no namespace and nothing of the shape
     # it is under
     owner = plug.node.name.rpartition("->")[2].rpartition(":")[2]
@@ -231,6 +264,15 @@ class NewTangents:
         return given
 
 
+def _check_tangents(flags: dict[str, Any]) -> None:
+    for flag, known in (
+        ("inTangentType", "fast, flat, linear, plateau, slow, spline, or stepnext"),
+        ("outTangentType", "flat, linear, spline, or step"),
+    ):
+        if flags.get(flag) is not None and flags[flag] not in _CODES:
+            raise RuntimeError(f"Unrecognized tangent type.  Use clamped, {known}.")
+
+
 def _codes(
     plug: Attribute,
     flags: dict[str, Any],
@@ -239,12 +281,7 @@ def _codes(
 ) -> tuple[int, int]:
     """The tangent types of a new key. `choice` off is for the driven keys
     and the bakes, which Maya does not step on a plug that holds a choice."""
-    for flag, known in (
-        ("inTangentType", "fast, flat, linear, plateau, slow, spline, or stepnext"),
-        ("outTangentType", "flat, linear, spline, or step"),
-    ):
-        if flags.get(flag) is not None and flags[flag] not in _CODES:
-            raise RuntimeError(f"Unrecognized tangent type.  Use clamped, {known}.")
+    _check_tangents(flags)
     for flag, side, more in (
         ("inTangentType", "in", ""),
         ("outTangentType", "out", " step,"),
@@ -277,6 +314,10 @@ _SET_FLAGS = (
     "outTangentType",
     "insert",
     "breakdown",
+    "shape",
+    "controlPoints",
+    "edit",
+    "query",
 )
 
 
@@ -286,13 +327,17 @@ def _keyed(wiring: Wiring, plug: Attribute, keys: Keys) -> None:
     wiring.held.changed(plug.node, plug._path[-1][0])
 
 
-def _numbers(given: Any) -> list[float]:
-    """The inputs of keys, one or several, a key at each."""
-    if isinstance(given, (int, float)):
-        return [float(given)]
-    if isinstance(given, str):
-        raise NotImplementedError(f"setKeyframe at {given!r}")
-    return [float(number) for number in given]
+def _values_at(given: Any, size: int) -> list[float]:
+    """The value of the key at each of `size` times, one given for all or one
+    for each."""
+    values = [float(value) for value in several(given)]
+    if len(values) == 1:
+        return values * size
+    if len(values) != size:
+        raise RuntimeError(
+            "Number of values provided doesn't match the number of times."
+        )
+    return values
 
 
 def _key_curve(
@@ -326,20 +371,22 @@ def set_keyframe(
     one they have then by default. A plug no curve drives gets one, blended
     with what drives it. Locked plugs are left alone."""
     check_flags("setKeyframe", flags, _SET_FLAGS)
+    _check_tangents(flags)
+    if flags.get("controlPoints"):
+        raise NotImplementedError("setKeyframe with controlPoints")
     if flags.get("time") is None:
         times = [stored_time(names)]
     else:
-        times = _numbers(flags["time"])
-    drivers = [] if flags.get("float") is None else _numbers(flags["float"])
-    words = []
-    curves: list[Node] = []
-    for word in strings(args):
-        found = [] if "." in word else nodes_named(names, word)
-        if len(found) == 1 and is_a(found[0], "animCurve"):
-            if not found[0].is_referenced:
-                curves += found
-        else:
-            words.append(word)
+        times = [float(time) for time in several(flags["time"])]
+    drivers = [float(number) for number in several(flags.get("float"))]
+    asked: list[float] = []
+    if flags.get("value") is not None:
+        asked = _values_at(flags["value"], len(times))
+        if len(set(asked)) > 1 and drivers:
+            raise NotImplementedError("setKeyframe of several values with float")
+        flags = dict(flags, value=asked[0])
+    words, curves = _curves_apart(names, args)
+    curves = [curve for curve in curves if not curve.is_referenced]
     if flags.get("attribute") is not None:
         # A curve has no such plug
         curves = []
@@ -359,6 +406,8 @@ def set_keyframe(
                 driven.append((plug, driving))
             continue
         if drivers and flags.get("time") is None:
+            if not takes_keys(wiring(), plug, False):
+                continue
             if adder(wiring(), plug) is not None:
                 # Maya keys none of the curves a sum adds up
                 continue
@@ -380,13 +429,14 @@ def set_keyframe(
             if driving is not None:
                 for time in times:
                     _insert(Keys(driving), time)
-        elif flags.get("value") is not None:
-            value = float(flags["value"])
+        elif asked:
+            values.append(asked)
+            continue
         elif keyed is not plug:
             value = side_value(wiring(), plug, keyed)
         else:
             value = _value(names, wiring, plug)
-        values.append(value)
+        values.append([value] * len(times))
     driven_values = []
     for plug, _ in driven:
         given = flags.get("value")
@@ -401,8 +451,8 @@ def set_keyframe(
         if driving is None:
             driving = _new_curve(names, wiring, plug, False)
         count += _key_curve(wiring(), driving, drivers, given, new)
-    for plug, value in zip(plugs, values):
-        for time in times:
+    for plug, at_times in zip(plugs, values):
+        for time, value in zip(times, at_times):
             keyed = key_plug(wiring(), plug)
             curve = _curve_driving(wiring(), keyed)
             if curve is None and flags.get("insert"):
@@ -427,8 +477,13 @@ def set_keyframe(
             _keyed(wiring(), keyed, keys)
             count += 1
     for node in curves:
-        inputs = times if Curve(node).timed else drivers
-        count += _key_curve(wiring(), node, inputs, flags, new)
+        if not Curve(node).timed or not asked:
+            inputs = times if Curve(node).timed else drivers
+            count += _key_curve(wiring(), node, inputs, flags, new)
+            continue
+        for time, value in zip(times, asked):
+            own = dict(flags, value=value)
+            count += _key_curve(wiring(), node, [time], own, new)
     return count
 
 
@@ -452,12 +507,20 @@ def _cut_span(keys: Keys, flags: dict[str, Any]) -> tuple[float, float] | None:
 
 
 def _own_curves(
-    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+    command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[Curve]:
     """The curves a command changes, without those of referenced files,
     which Maya leaves as they are."""
     curves = curves_named(wiring, args, flags, True)
-    return [curve for curve in curves if not curve.node.is_referenced]
+    own = [curve for curve in curves if not curve.node.is_referenced]
+    if len(own) < len(curves):
+        start = "" if command == "setInfinity" else f"{command}: "
+        log.warning(
+            "%sOne or more attributes have referenced, procedural or assembly-based "
+            "animation, and were not modified.",
+            start,
+        )
+    return own
 
 
 def _cut_curves(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> int:
@@ -465,7 +528,7 @@ def _cut_curves(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
     keeps the curve around it, and the keys between the two go. The first
     and the last key of a curve stay."""
     count = 0
-    curves = _own_curves(wiring, args, flags)
+    curves = _own_curves("cutKey", wiring, args, flags)
     for curve in curves:
         # Refused before a curve changes
         for time in _cut_span(Keys(curve.node), flags) or ():
@@ -497,7 +560,7 @@ def _cut_curves(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
 
 
 def _cut_flags(flags: dict[str, Any]) -> None:
-    handled = ("time", "float", "index", "clear", "attribute", "option")
+    handled = ("time", "float", "index", "clear", "attribute", "option", "shape")
     check_flags("cutKey", flags, (*handled, "animation", "selected"))
     option = flags.get("option")
     if option is not None and option not in _CUT_OPTIONS:
@@ -505,12 +568,6 @@ def _cut_flags(flags: dict[str, Any]) -> None:
     if option not in (None, "keys", "curve"):
         # The keys after the range then move
         raise NotImplementedError(f"cutKey -option {option}")
-
-
-def _named(args: tuple[Any, ...]) -> None:
-    """Refuse a key command given no node with nothing selected, as Maya."""
-    if not strings(args):
-        raise TypeError("Error retrieving default arguments")
 
 
 def cut_key(
@@ -523,7 +580,6 @@ def cut_key(
     `clear` Maya keeps the keys in its clipboard, which is not kept here,
     and returns how many curves lost keys."""
     _cut_flags(flags)
-    _named(args)
     if _keys_only("cutKey", flags):
         return 0
     if flags.get("option") == "curve":
@@ -531,7 +587,7 @@ def cut_key(
     names = wiring().names
     emptied = []
     cutting = []
-    for curve in _own_curves(wiring(), args, flags):
+    for curve in _own_curves("cutKey", wiring(), args, flags):
         keys = Keys(curve.node)
         picked = keys.picked(flags)
         if not picked:
@@ -579,6 +635,8 @@ _KEYFRAME_EDITS = (
     "animation",
     "option",
     "selected",
+    "shape",
+    "tickDrawSpecial",
 )
 # What `-animation` takes the keys of
 _ANIMATION = (None, "objects", "keysOrObjects", "keys")
@@ -597,8 +655,16 @@ def keyframe_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) 
     with `relative`, to a time or a value otherwise. With `option` `over`
     a key may pass others."""
     check_flags("keyframe", flags, _KEYFRAME_EDITS)
-    _named(args)
+    if flags.get("tickDrawSpecial"):
+        # How the time slider draws a key, which no file keeps
+        return 0
     only = _keys_only("keyframe", flags)
+    to_start = not {"timeChange", "valueChange", "breakdown"} & set(flags)
+    if to_start and not only:
+        # Maya moves the keys to the time 0
+        flags = dict(flags, timeChange=0.0)
+    if not strings(args):
+        return 0
     if flags.get("option") not in (None, "over"):
         raise NotImplementedError(f"keyframe -option {flags['option']}")
     if only:
@@ -611,7 +677,7 @@ def keyframe_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) 
     ):
         return 0
     changed = []
-    for curve in _own_curves(wiring, args, flags):
+    for curve in _own_curves("keyframe", wiring, args, flags):
         keys = Keys(curve.node)
         picked = keys.picked(flags)
         if not picked:
@@ -629,12 +695,16 @@ def keyframe_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) 
                 change = float(flags["valueChange"])
                 keys.values[index] = keys.values[index] + change if relative else change
         if flags.get("option") != "over" and _passed_back(keys, picked, before):
+            if to_start:
+                raise NotImplementedError("keyframe with no change, of later keys")
             raise RuntimeError("Cannot move keys")
         keys.follow(picked, before)
         if flags.get("option") == "over":
             keys.sort()
         if not keys.in_order():
-            raise NotImplementedError("keyframe moving keys past others")
+            if flags.get("option") == "over":
+                raise NotImplementedError("keyframe moving keys past others")
+            raise RuntimeError("Cannot move keys")
         changed.append(keys)
     # Every curve is worked out before one changes
     for keys in changed:
@@ -672,6 +742,7 @@ _SCALE_FLAGS = (
     "floatPivot",
     "includeUpperBound",
     "selected",
+    "shape",
 )
 
 
@@ -750,14 +821,13 @@ def scale_key(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> i
     and `newEndTime`. Driven keys take `floatScale`, `floatPivot` and the
     `float` flags instead. Returns how many curves changed."""
     check_flags("scaleKey", flags, _SCALE_FLAGS)
-    _named(args)
     if _keys_only("scaleKey", flags):
         return 0
     # Maya holds the scale in 32 bits
     scale = float32(flags.get("valueScale", 1.0))
     middle = float(flags.get("valuePivot", 0.0))
     scaled = []
-    for curve in _own_curves(wiring, args, flags):
+    for curve in _own_curves("scaleKey", wiring, args, flags):
         keys = Keys(curve.node)
         picked = keys.picked(flags)
         if flags.get("includeUpperBound") is False:
@@ -819,6 +889,7 @@ _TANGENT_EDITS = (
     "animation",
     "stepAttributes",
     "selected",
+    "shape",
 )
 
 
@@ -855,7 +926,7 @@ def key_tangent_edit(
     weight_lock = flags.get("weightLock")
     weighted = []
     changed: list[Callable[[], None]] = []
-    for curve in _own_curves(wiring, args, flags):
+    for curve in _own_curves("keyTangent", wiring, args, flags):
         node = curve.node
         if flags.get("stepAttributes") is False and _steps(wiring, node):
             continue
@@ -1052,6 +1123,26 @@ def driven_keyframe_query(
     return ["No drivers."]
 
 
+def _driver_named(names: Names, text: str) -> Attribute:
+    """The plug `currentDriver` names, the first one of a pattern."""
+    node_name, dot, attribute = text.partition(".")
+    found = names.pick(node_name) if node_name and names.find(node_name) else []
+    if found and not dot:
+        raise RuntimeError("")
+    for node, _ in found:
+        asked = unaliased(node, attribute)
+        if not has_attribute(node, asked):
+            continue
+        driver = node.attr(asked)
+        kind = driver.spec.kind if driver.spec is not None else ""
+        if kind == "message":
+            raise NotImplementedError(f"setDrivenKeyframe driven by {text}")
+        if kind not in NUMBER_KINDS:
+            raise RuntimeError(f"Attribute is not numeric: {text}")
+        return driver
+    raise RuntimeError(f"No match found to driver: {text}")
+
+
 def set_driven_keyframe(
     names: Names,
     wiring: Callable[[], Wiring],
@@ -1078,14 +1169,16 @@ def set_driven_keyframe(
     driver_name = flags.get("currentDriver")
     if driver_name is None:
         raise NotImplementedError("setDrivenKeyframe with no currentDriver")
-    driver_node, _ = names.one(str(driver_name).partition(".")[0])
-    driver = driver_node.attr(str(driver_name).partition(".")[2])
+    driver = _driver_named(names, str(driver_name))
     count = 0
     named, whole = _asked(names, strings(args), flags)
-    for plug in whole:
-        if not locked(wiring(), plug):
-            named.append(plug)
-    plugs = [plug for plug in named if takes_keys(wiring(), plug, False)]
+    plugs = []
+    for plug in [*named, *whole]:
+        if not _details(plug).writable:
+            # Maya computes it
+            continue
+        if not locked(wiring(), plug) and takes_keys(wiring(), plug, False):
+            plugs.append(plug)
     if flags.get("value") is None:
         for plug in plugs:
             # Refused before a key is set
@@ -1142,9 +1235,8 @@ def set_driven_keyframe(
 
 def set_infinity(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """The infinity types of curves, or with `query` the first one's."""
-    check_flags(
-        "setInfinity", flags, ("query", "preInfinite", "postInfinite", "attribute")
-    )
+    handled = ("query", "preInfinite", "postInfinite", "attribute", "shape")
+    check_flags("setInfinity", flags, handled)
     words = []
     for word in strings(args):
         named = nodes_named(wiring.names, word)
@@ -1154,10 +1246,12 @@ def set_infinity(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     args = tuple(words)
     if flags.get("query"):
         found = []
+        if not (flags.get("preInfinite") or flags.get("postInfinite")):
+            return None
         for curve in curves_named(wiring, args, flags):
             found.append(curve.pre if flags.get("preInfinite") else curve.post)
         return found or None
-    for curve in _own_curves(wiring, args, flags):
+    for curve in _own_curves("setInfinity", wiring, args, flags):
         for flag, attribute in (
             ("preInfinite", "preInfinity"),
             ("postInfinite", "postInfinity"),
@@ -1165,12 +1259,14 @@ def set_infinity(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
             if flags.get(flag) is None:
                 continue
             if flags[flag] not in _INFINITY_CODES:
-                raise NotImplementedError(f"{flags[flag]} infinity")
+                # Maya takes no notice of a word it does not know
+                continue
             plug = f"{wiring.names.name(curve.node)}.{attribute}"
             set_attr(wiring, (plug, _INFINITY_CODES[str(flags[flag])]), {})
     return ""
 
 
+_NO_RANGE = "Both start time AND end time need to be specified"
 _BAKE_FLAGS = (
     "attribute",
     "time",
@@ -1186,6 +1282,8 @@ _BAKE_FLAGS = (
     "bakeOnOverrideLayer",
     "controlPoints",
     "smart",
+    "animation",
+    "oversamplingRate",
 )
 
 
@@ -1204,30 +1302,52 @@ def bake_results(
         if flags.get(flag):
             raise NotImplementedError(f"bakeResults with {flag}")
     given = flags.get("time")
-    if given is None:
-        raise NotImplementedError("bakeResults with no time range")
-    if isinstance(given, str):
-        raise TypeError(
-            "Invalid arguments for flag 'time'.  Expected (time, [time]), got str"
-        )
-    times = [given] if isinstance(given, (int, float)) else list(given)
-    start, end = sorted((float(times[0]), float(times[-1])))
+    if flags.get("animation") not in (None, "objects", "keysOrObjects"):
+        if flags["animation"] != "keys":
+            raise RuntimeError("bakeResults: Invalid argument for flag '-animation'")
+        if given is not None:
+            raise RuntimeError(
+                "bakeResults: Cannot use -time, -index, or -float flags with "
+                "'-animation keys'"
+            )
+        raise NotImplementedError("bakeResults of the keys selected")
     step = float(flags.get("sampleBy", 1.0))
     if step <= 0:
-        raise ValueError("bakeResults samples by a step above zero")
-    samples = []
-    time = start
-    while time <= end + 1e-9:
-        samples.append(time)
-        time += step
-    named, whole = _asked(names, strings(args), flags)
-    plugs = named + whole
+        raise RuntimeError("Invalid sampleBy value entered")
+    step /= max(int(flags.get("oversamplingRate", 1)), 1)
+    ranges = several(given) or [(None,)]
+    if len(ranges) > 1:
+        raise RuntimeError(
+            "bakeResults: Cannot specify more than one range with flag '-time'"
+        )
+    times = list(ranges[0])
+    simulated = bool(flags.get("simulation"))
+    if simulated and None in times:
+        raise RuntimeError(_NO_RANGE)
+    words, curves = _curves_apart(names, args)
+    if flags.get("attribute") is not None:
+        # A curve has no plug of that name
+        curves = []
+    named, whole = _asked(names, words, flags)
     baked = []
-    for plug in plugs:
+    for curve in curves:
+        if curve.is_referenced or not Curve(curve).timed:
+            raise NotImplementedError(f"bakeResults of the curve {curve.name}")
+        samples, end = _sampled(times, step, curve)
+        output = curve.attr("o")
+        values = [_value(names, wiring, output, sample) for sample in samples]
+        baked.append((output, samples, end, values, None))
+    for plug in named + whole:
         driver = wiring().into(plug)
-        if driver is None or locked(wiring(), plug):
-            # Maya bakes only the plugs something drives, and passes over a
-            # locked plug and one driven through its compound
+        if locked(wiring(), plug):
+            continue
+        if driver is None:
+            # Maya bakes only the plugs something drives without `simulation`,
+            # and passes over a plug driven through its compound
+            if simulated and takes_keys(wiring(), plug, True):
+                samples, end = _sampled(times, step, None)
+                value = _value(names, wiring, plug)
+                baked.append((plug, samples, end, [value] * len(samples), None))
             continue
         read = plug
         curve = _curve_driving(wiring(), plug)
@@ -1237,6 +1357,11 @@ def bake_results(
             if kinds[0] == kinds[-1] or kinds[-1] not in ("linear", "angle", "time"):
                 # What the curve gives, which the plug may round or bound
                 read = output
+        if None in times and (curve is None or not Curve(curve).timed):
+            raise RuntimeError(
+                "Can only bake animation curves when no time range is specified"
+            )
+        samples, end = _sampled(times, step, curve)
         values = [_value(names, wiring, read, sample) for sample in samples]
         if flags.get("sparseAnimCurveBake") and is_a(driver[1].node, "animCurve"):
             raise NotImplementedError(f"sparse bakeResults of {plug}, on a curve")
@@ -1273,21 +1398,46 @@ def bake_results(
             raise NotImplementedError(
                 f"bakeResults of {plug}, turning past a half turn"
             )
-        baked.append((plug, values, driver[0]))
-    for plug, values, position in baked:
+        baked.append((plug, samples, end, values, driver[0]))
+    for plug, samples, end, values, position in baked:
         curve = _curve_driving(wiring(), plug)
-        if curve is None or curve.is_referenced or not Curve(curve).timed:
+        if is_a(plug.node, "animCurve"):
+            curve = plug.node
+        elif position is None:
+            curve = _new_curve(names, wiring, plug, True)
+        elif curve is None or curve.is_referenced or not Curve(curve).timed:
             curve = _replaced(names, wiring, plug, position)
         keys = Keys(curve)
         gone = []
         for index, time in enumerate(keys.inputs):
-            if start <= time <= end or not flags.get("preserveOutsideKeys"):
+            inside = samples[0] <= time <= end
+            if inside or not flags.get("preserveOutsideKeys"):
                 gone.append(index)
         keys.remove(gone)
         for sample, value in zip(samples, values):
             keys.set(sample, value, new)
         keys.write(wiring())
     return len(baked)
+
+
+def _sampled(
+    times: list[Any], step: float, curve: Node | None
+) -> tuple[list[float], float]:
+    """The times `bakeResults` takes a value at, and the end of the range,
+    which may be past the last. An end left out is the first or the last key
+    of the curve."""
+    ends = [times[0], times[-1]]
+    if None in ends:
+        if curve is None:
+            raise RuntimeError(_NO_RANGE)
+        inputs = Keys(curve).inputs
+        ends = [inputs[0] if ends[0] is None else ends[0], ends[1]]
+        ends = [ends[0], inputs[-1] if ends[1] is None else ends[1]]
+    start, end = sorted(float(number) for number in ends)
+    samples = []
+    while start + len(samples) * step <= end + 1e-9:
+        samples.append(start + len(samples) * step)
+    return samples, end
 
 
 def _replaced(

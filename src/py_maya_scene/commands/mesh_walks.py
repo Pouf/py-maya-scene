@@ -12,9 +12,9 @@ from ..resolvers.file_attributes import maya_year
 from . import polygons
 from .component_names import ranges
 from .components import component_of, components, holder_name, is_component
-from .flags import check_flags, pairs, strings
+from .flags import check_flags, several, strings
 from .geometry import shaped, topology
-from .mesh_queries import meshes_of
+from .mesh_queries import Roots, meshes_of
 from .transforms import parent_matrix, point
 
 if TYPE_CHECKING:
@@ -369,7 +369,7 @@ CHANGES = ("add", "deselect", "replace", "toggle")
 def _numbers(flag: str, value: Any) -> list[int]:
     """The components a flag is given, one or a list of them."""
     found = []
-    for number in value if isinstance(value, (list, tuple)) else [value]:
+    for number in value if isinstance(value, tuple) else several(value):
         if int(number) < 0:
             raise TypeError(f"Invalid arguments for flag '{flag}'")
         found.append(int(number))
@@ -397,6 +397,66 @@ def _net(wiring: Wiring, node: Node, placed: bool = False) -> Net:
     mesh = shaped(wiring, node)
     assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
     return wiring.once(node, "net placed", lambda: Net(mesh))
+
+
+# The flags of `polyInfo` that list components, in the order Maya does
+BROKEN = ("nonManifoldEdges", "nonManifoldVertices", "laminaFaces")
+
+
+def _broken(mesh: geo.Mesh) -> tuple[list[int], list[int], list[int]]:
+    """The edges of a mesh of more than two faces or of two that walk them
+    the same way, the vertices they end at with those whose faces do not all
+    follow each other, and the faces with the edges of a lower one."""
+    draft = polygons.Draft(mesh)
+    users = draft.users()
+    edges = []
+    vertices = set()
+    around: list[list[int]] = [[] for _ in draft.points]
+    for number, edge in enumerate(draft.edges):
+        faces = users[number]
+        backs = [corner.back for _, corner in faces]
+        if len(faces) > 2 or (len(faces) == 2 and backs[0] == backs[1]):
+            edges.append(number)
+            vertices.update((edge.start, edge.end))
+        around[edge.start].append(number)
+        around[edge.end].append(number)
+    for vertex, held in enumerate(around):
+        places: dict[int, int] = {}
+        for number in held:
+            for face, _ in users[number]:
+                places.setdefault(face, len(places))
+        joined = Roots(len(places))
+        apart = len(places)
+        for number in held:
+            faces = users[number]
+            for face, _ in faces[1:]:
+                apart -= joined.join(places[faces[0][0]], places[face])
+        if apart > 1:
+            vertices.add(vertex)
+    lamina = []
+    seen = set()
+    for number, face in enumerate(draft.faces):
+        key = frozenset(corner.edge for loop in face.loops for corner in loop)
+        if key in seen:
+            lamina.append(number)
+        seen.add(key)
+    return edges, sorted(vertices), lamina
+
+
+def broken_parts(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> list[str] | None:
+    """The components of meshes `polyInfo` finds wrong, mesh by mesh, None
+    with none. Components named stand for their mesh."""
+    check_flags("polyInfo", flags, (*BROKEN, "invalidEdges", "invalidVertices"))
+    told = []
+    for node, path in _mesh_words(wiring, strings(args)):
+        name = holder_name(wiring.names, node, path)
+        broken = _broken(topology(wiring, node))
+        for flag, kind, found in zip(BROKEN, ("e", "vtx", "f"), broken):
+            if flags.get(flag):
+                told += [f"{name}.{text}" for text in ranges(kind, found)]
+    return told or None
 
 
 def walk(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Walked:
@@ -436,7 +496,7 @@ def walk(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Walked
                 if face < len(net.faces):
                     faces += net.shell(face)
         elif flag == "shortestEdgePath":
-            for pair in pairs(value):
+            for pair in several(value):
                 start, end = _numbers(flag, pair)
                 if max(start, end) < len(net.points):
                     edges += net.path(start, end)
@@ -446,7 +506,7 @@ def walk(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Walked
                     edges += alone_walks[flag](edge)
         else:
             follow = alone_walks[flag[: -len("Path")]]
-            for pair in pairs(value):
+            for pair in several(value):
                 start, end = _numbers(flag, pair)
                 if max(start, end) < len(net.ends):
                     edges += _between(start, end, follow(start))

@@ -12,7 +12,7 @@ from ..binary import geometry as geo
 from .components import components, holder_name, is_component
 from .curve_edits import _flat, _one_shape, _rows, check_bare
 from .edits import set_attr
-from .flags import FAILED, check_flags, check_no_history, strings
+from .flags import FAILED, check_flags, check_no_history, one_string, strings
 from .geometry import _controls, points_of, stored
 from .nurbs import basis, blended, homogeneous, projected, slope_basis
 from .shape_edits import _transform_and_shape, shade
@@ -128,17 +128,6 @@ def _shape(wiring: Wiring, command: str, word: str, kind: str) -> _Shape:
         raise NotImplementedError(f"{command} of {node.name}, which is trimmed")
     points = homogeneous(_controls(node, found))
     return _Shape(node, path, found, points, parent_matrix(wiring, path))
-
-
-def _words(command: str, args: tuple[Any, ...], fewest: int) -> list[str]:
-    words = strings(args)
-    if len(words) < fewest:
-        raise TypeError(
-            f"Not enough objects for this command (expected at least {fewest})."
-        )
-    if fewest == 1 and len(words) > 1 and command != "rebuildCurve":
-        raise TypeError("Too many objects or values.")
-    return words
 
 
 def _replaces(command: str, flags: dict[str, Any], history: bool) -> bool:
@@ -328,7 +317,9 @@ def attach_curve(
     replaces = _replaces("attachCurve", flags, False)
     if flags.get("method") or not flags.get("keepMultipleKnots", True):
         raise NotImplementedError("attachCurve that blends or drops knots")
-    words = _words("attachCurve", args, 2)
+    words = strings(args)
+    if len(words) < 2:
+        raise TypeError("Not enough objects for this command (expected at least 2).")
     given = [_shape(wiring, "attachCurve", word, "nurbsCurve") for word in words]
     # A curve named twice counts once
     shapes = list({shape.path: shape for shape in given}.values())
@@ -477,7 +468,9 @@ def rebuild_curve(
     handled = (*_REBUILD_FLAGS, "degree", "spans", "keepEndPoints")
     check_flags("rebuildCurve", flags, handled)
     replaces = _rebuild_replaces("rebuildCurve", flags)
-    words = _words("rebuildCurve", args, 1)
+    words = strings(args)
+    if not words:
+        raise TypeError("Not enough objects for this command (expected at least 1).")
     if not replaces and len(words) > 1:
         raise NotImplementedError("rebuildCurve of several curves into others")
     shapes = [_shape(wiring, "rebuildCurve", word, "nurbsCurve") for word in words]
@@ -569,7 +562,7 @@ def rebuild_surface(
     )
     check_flags("rebuildSurface", flags, handled)
     replaces = _rebuild_replaces("rebuildSurface", flags)
-    (word,) = _words("rebuildSurface", args, 1)
+    word = one_string(args)
     shape = _shape(wiring, "rebuildSurface", word, "nurbsSurface")
     # A new surface keeps them, a new curve does not
     _check_no_tags("rebuildSurface", shape)
@@ -593,7 +586,7 @@ def fit_bspline(
     check_no_history("fitBspline", flags, handled)
     if flags.get("replaceOriginal"):
         raise NotImplementedError("fitBspline in place of a curve")
-    (word,) = _words("fitBspline", args, 1)
+    word = one_string(args)
     shape = _shape(wiring, "fitBspline", word, "nurbsCurve")
     points = [list(place) for place in projected(shape.placed(shape.matrix))]
     own = shape.spline()
@@ -778,25 +771,17 @@ def poly_to_curve(
 # Points and curves on a surface
 
 
-def _check_there(wiring: Wiring, word: str) -> None:
-    """Refuse a component of a node that is not there, by its whole word."""
-    owner, _, component = word.partition(".")
-    if component and not wiring.names.find(owner):
-        raise ValueError(f"No object matches name: {word}")
-
-
 def duplicate_curve(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> list[str]:
     """The name of a new curve along an isoparm of a surface, `srf.u[0.5]`,
     in the world, or of a copy of a curve, in its own space."""
     check_no_history("duplicateCurve", flags, ("name", "object", "range", "local"))
-    if flags.get("local"):
-        raise NotImplementedError("duplicateCurve under the surface")
-    (word,) = _words("duplicateCurve", args, 1)
+    word = one_string(args)
     owner, _, component = word.partition(".")
-    _check_there(wiring, word)
     if not component:
+        if flags.get("local"):
+            raise NotImplementedError("duplicateCurve -local of a curve")
         shape = _shape(wiring, "duplicateCurve", word, "nurbsCurve")
         points = _numbers(shape.points, shape.curve().rational)
         curve = shape.curve()._replace(points=points, sections=b"")
@@ -842,8 +827,7 @@ def point_on_surface(
     asked = [name for name in _QUANTITIES if flags.get(name)] or ["position"]
     if len(asked) > 1:
         raise NotImplementedError("pointOnSurface of several values")
-    (word,) = _words("pointOnSurface", args, 1)
-    _check_there(wiring, word)
+    word = one_string(args)
     if is_component(wiring.names, word):
         raise NotImplementedError(f"pointOnSurface of {word}")
     shape = _shape(wiring, "pointOnSurface", word, "nurbsSurface")
