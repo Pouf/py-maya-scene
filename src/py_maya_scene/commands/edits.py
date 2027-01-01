@@ -1664,7 +1664,9 @@ def remove_multi_instance(
             if first <= index <= last:
                 there.append(index)
         if not there:
-            return
+            if low and high:
+                return
+            raise RuntimeError("The attribute cannot be found.")
         name = f"{multi}[{there[0]}]"
     element = node.attr(name)
     path = element._path

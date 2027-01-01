@@ -5,7 +5,6 @@ makes. Measured in Maya 2022 and 2025 on `rig` and `points`."""
 from __future__ import annotations
 
 import logging
-import math
 import re
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -1208,7 +1207,8 @@ def lattice(
                 "lattice around an object with a scale or rotation"
             )
         scale = [float(v) for v in flags.get("scale", (1, 1, 1))]
-        turn = [math.radians(float(v)) for v in flags.get("rotation", (0, 0, 0))]
+        unit = names.scene.units.size("angle")
+        turn = [float(v) * unit for v in flags.get("rotation", (0, 0, 0))]
         shaping = product(scaling(*scale), rotation(turn))
     scene = names.scene
     name = _deformer_name(names, flags, "ffd")

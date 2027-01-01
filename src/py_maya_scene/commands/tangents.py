@@ -72,7 +72,8 @@ def given(curve: Curve, now: Tangent, asked: Asked) -> Tangent:
         return now
     else:
         weight = 1.0
-    x = math.cos(angle) * weight * 3.0 / across
+    # A tangent never goes back in time, it is cut upright
+    x = max(math.cos(angle), 0.0) * weight * 3.0 / across
     y = math.sin(angle) * weight * 3.0 / up
     return _set(curve, x, y)
 

@@ -135,6 +135,10 @@ everything Maya knows is in a file:
   makes raise `NotImplementedError`. `keyframe` and `keyTangent` take a
   curve, a plug or a node one curve drives, `keyframe -eval` one time, not of
   a driven key.
+- After `setKeyframe`, Maya goes on giving the value the plug had until
+  something else makes it compute the plug again, as `currentTime` or the
+  matrix of the node. A key set meanwhile with no value takes it too.
+  py_maya_scene gives the value of the curve at once.
 - `setKeyframe` refuses a translate or a rotate next to one an animation
   layer or a `blendWeighted` drives, and a node named alone with a keyable
   multi, whose elements Maya's session holds. `cutKey` refuses the

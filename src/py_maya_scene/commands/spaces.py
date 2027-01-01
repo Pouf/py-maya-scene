@@ -46,6 +46,8 @@ _NO_FLAG = (
     "syntax."
 )
 
+_RECURSE = "The -recurse/-r flag can only be used with -exists/-ex."
+
 
 def _absolute(names: Names, text: str) -> str:
     """A namespace as its full name with no colon at its ends, empty for
@@ -146,11 +148,12 @@ def _asked(text: str) -> str:
 
 def _parent(names: Names, flags: dict[str, Any]) -> str | None:
     """The namespace the `parent` flag names, None when it is not given."""
-    if not flags.get("parent"):
+    if flags.get("parent") is None:
         return None
-    above = _absolute(names, str(flags["parent"]))
-    if above and not names.scene._names().is_space(above):
-        raise RuntimeError(f"Parent namespace '{flags['parent']}' does not exist.")
+    text = str(flags["parent"])
+    above = _absolute(names, text)
+    if not text or above and not names.scene._names().is_space(above):
+        raise RuntimeError(f"Parent namespace '{text}' does not exist.")
     return above
 
 
@@ -160,6 +163,16 @@ def _known(names: Names, text: str) -> str:
     if text.strip(":") and names.scene._names().is_space(found):
         return found
     raise RuntimeError(f"No namespace matches name: '{text}'.")
+
+
+def _untaken(names: Names, text: str, made: str) -> str | None:
+    """The namespace made of the one asked, with the next number when it is
+    taken and Maya changed a character. None when it is taken as asked."""
+    index = names.scene._names()
+    if not index.is_space(made):
+        return made
+    last = text.rstrip(":").rpartition(":")[2]
+    return None if _legal(last) == last else index.numbered(made)
 
 
 def _add(names: Names, flags: dict[str, Any]) -> str:
@@ -174,10 +187,9 @@ def _add(names: Names, flags: dict[str, Any]) -> str:
         above = ""
     elif above is None:
         above = names.namespace
-    full = joined(above, _asked(text))
-    if names.scene._names().is_space(full):
-        name = text if text.startswith(":") else full.rpartition(":")[2]
-        raise RuntimeError(f"A namespace of the given name '{name}' already exists.")
+    full = _untaken(names, text, joined(above, _asked(text)))
+    if full is None:
+        raise RuntimeError(f"A namespace of the given name '{text}' already exists.")
     # A nested name makes each namespace on the way
     return names.settle(f"{full}:").rstrip(":")
 
@@ -189,12 +201,12 @@ def _set(names: Names, text: str) -> str:
 
 def _exists(names: Names, flags: dict[str, Any]) -> bool:
     text = str(flags["exists"])
-    if text == ":":
-        return True
     above = _parent(names, flags)
+    if text in ("", ":"):
+        return text == ":"
     full = _absolute(names, text) if above is None else joined(above, text)
     known = names.scene._names().spaces()
-    if full in known or not text or not flags.get("recurse"):
+    if full in known or not flags.get("recurse"):
         return full in known
     under = f"{names.namespace if above is None else above}:".lstrip(":")
     for space in known:
@@ -219,9 +231,9 @@ def _rename(scene: Scene, names: Names, flags: dict[str, Any]) -> str:
     elif f"{above}:".startswith(f"{old}:"):
         # Maya 2025 crashes
         raise NotImplementedError(f"namespace rename of {old} under itself")
-    new = joined(above, _asked(new))
     index = names.scene._names()
-    if index.is_space(new):
+    made = _untaken(names, new, joined(above, _asked(new)))
+    if made is None:
         raise RuntimeError(
             "Cannot rename: the destination namespace name already exists."
         )
@@ -233,10 +245,10 @@ def _rename(scene: Scene, names: Names, flags: dict[str, Any]) -> str:
     members = _members(names, old)
     brought = _brought(names, members)
     if brought and _space_of(names, old, nested=False):
-        if index.used(new) or new.rpartition(":")[0] != old.rpartition(":")[0]:
+        if index.used(made) or made.rpartition(":")[0] != old.rpartition(":")[0]:
             # Maya then saves the reference under another namespace
-            raise NotImplementedError(f"{old} as {new}")
-    new = index.free(new)
+            raise NotImplementedError(f"{old} as {made}")
+    new = index.free(made)
     if brought:
         _check_whole(names, old)
         rename_space(names, old, new)
@@ -315,8 +327,10 @@ def _remove(scene: Scene, names: Names, delete: Any, flags: dict[str, Any]) -> N
                 _known(names, other)
         into = ""
     members = _members(names, target)
-    if members and not modes:
-        raise RuntimeError(f"The namespace '{target}' is not empty.")
+    if not modes:
+        nested = any(name.startswith(f"{target}:") for name in scene._names().spaces())
+        if members or nested:
+            raise RuntimeError(f"The namespace '{target}' is not empty.")
     if members and _brought(names, members):
         for nested in (False, True):
             if _space_of(names, target, nested):
@@ -348,6 +362,8 @@ def _remove(scene: Scene, names: Names, delete: Any, flags: dict[str, Any]) -> N
 
 
 def _collapse(names: Names, text: str) -> str:
+    if text and not text.strip(":"):
+        return ""
     target = _known(names, text)
     for above in spaces_of(target):
         held = False
@@ -357,6 +373,18 @@ def _collapse(names: Names, text: str) -> str:
             # Maya takes the empty namespaces above out
             raise NotImplementedError(f"namespace -collapseAncestors, {above} is empty")
     return target
+
+
+def _valid(names: Names, text: str) -> str:
+    """A name without the characters Maya refuses, and without its
+    namespace when the scene lacks it."""
+    above, _, name = text.rpartition(":")
+    name = _legal(name)
+    root = ":" if text.startswith(":") else ""
+    space = joined(*above.split(":"))
+    if space and not names.scene._names().is_space(_absolute(names, root + space)):
+        return name
+    return root + joined(space, name) if name else ""
 
 
 def _too_many(command: str) -> str:
@@ -369,13 +397,15 @@ def _query(flags: dict[str, Any]) -> bool:
     asked = [flag for flag in flags if flag != "query"]
     if not asked:
         raise RuntimeError(_NO_FLAG)
+    if flags.get("isRootNamespace") is not None and flags.get("recurse"):
+        raise RuntimeError(_RECURSE)
     for flag in asked:
         if flag not in ("exists", "isRootNamespace", "relativeNames"):
             short = short_flag("namespace", flag)
             raise RuntimeError(
                 f"The namespace command does not support querying this flag: '-{short}'."
             )
-    return False
+    return flags.get("isRootNamespace") == ":"
 
 
 def namespace(
@@ -409,13 +439,14 @@ def namespace(
         )
     asked = [flag for flag in _ACTIONS if flags.get(flag) is not None]
     if flags.get("recurse") and "exists" not in asked:
-        raise RuntimeError("The -recurse/-r flag can only be used with -exists/-ex.")
+        raise RuntimeError(_RECURSE)
     if len(asked) > 1:
         raise RuntimeError(_too_many("namespace"))
     if not asked:
         raise RuntimeError(_NO_FLAG)
     (action,) = asked
-    if flags.get("parent") and action not in (
+    above = _parent(names, flags)
+    if above is not None and action not in (
         "addNamespace",
         "rename",
         "removeNamespace",
@@ -424,28 +455,28 @@ def namespace(
             "The -p/-parent flag is only used with -add/-addNamespace or "
             "-ren/-renameNamespace."
         )
-    if action == "addNamespace":
-        return _add(names, flags)
-    if action == "setNamespace":
-        return _set(names, str(flags[action]))
     if action == "exists":
         return _exists(names, flags)
-    if action == "rename":
-        return _rename(scene, names, flags)
-    if action == "moveNamespace":
-        return _move(scene, names, flags)
     if action == "removeNamespace":
         return _remove(scene, names, delete, flags)
-    if action == "collapseAncestors":
-        return _collapse(names, str(flags[action]))
     if action == "validateName":
-        text = str(flags[action])
-        name = _legal(text.rpartition(":")[2])
-        return f":{name}" if name and text.startswith(":") else name
-    # Names stay absolute, relative ones change what every command gives
-    if flags["relativeNames"]:
-        raise NotImplementedError("namespace -relativeNames")
-    return None
+        return _valid(names, str(flags[action]))
+    if action == "relativeNames":
+        # Names stay absolute, relative ones change what every command gives
+        if flags[action]:
+            raise NotImplementedError("namespace -relativeNames")
+        return None
+    if action == "addNamespace":
+        space = _add(names, flags)
+    elif action == "setNamespace":
+        space = _set(names, str(flags[action]))
+    elif action == "rename":
+        space = _rename(scene, names, flags)
+    elif action == "moveNamespace":
+        space = _move(scene, names, flags)
+    else:
+        space = _collapse(names, str(flags[action]))
+    return f":{space}" if flags.get("absoluteName") else space
 
 
 def _forget(names: Names, old: str, new: str | None) -> None:

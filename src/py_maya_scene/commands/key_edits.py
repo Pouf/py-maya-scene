@@ -1007,13 +1007,14 @@ def _angle_weight(keys: Keys, index: int, flags: dict[str, Any]) -> None:
     """Fix the tangents of a key given an angle or a weight. With one side
     given, the other one of a locked key turns and grows as much."""
     curve = keys.curve
+    unit = keys.node.scene.units.size("angle")
     sides = {}
     for position, prefix in enumerate(("in", "out")):
         angle, weight = flags.get(prefix + "Angle"), flags.get(prefix + "Weight")
         if angle is None and weight is None:
             continue
         sides[position] = tangents.Asked(
-            None if angle is None else math.radians(float(angle)),
+            None if angle is None else float(angle) * unit,
             None if weight is None else float(weight),
         )
     fixed, codes = keys.fixed[index], keys.codes[index]

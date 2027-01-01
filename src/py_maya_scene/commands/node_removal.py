@@ -250,14 +250,16 @@ def _delete_history(scene: Scene, wiring: Wiring, args: tuple[Any, ...]) -> None
         assert into is not None  # its history was found through it
         _unwire(scene, wiring, into[0], given.plug, keep=False)
         keep_made(shape, given.created, given.rest)
-        if any(maker.type == "skinCluster" for maker in given.makers):
+        skinned = any(maker.type == "skinCluster" for maker in given.makers)
+        if skinned and shape.type == "mesh":
             _unlock(shape.parent)
     if gone:
         delete(scene, wiring, tuple(names.name(node) for node in gone), {})
 
 
 def _unlock(holder: Node | None) -> None:
-    """Unlock what binding a skin locks of the transform of a shape."""
+    """Unlock what binding a skin locks of the transform of a mesh. Maya
+    leaves that of a curve or surface locked."""
     if holder is None:
         return
     for name in ("t", "r", "s"):
@@ -408,6 +410,8 @@ class _Removal:
                     continue
                 if not self._goes(node, lost_input, lost_output):
                     continue
+                if lost_output and self._bypassed(node):
+                    continue
                 for below in self.scene._subtree(node):
                     if id(below) not in self.doomed:
                         self.doomed[id(below)] = below
@@ -550,8 +554,6 @@ class _Removal:
         made = creation(node.type, scene.version)
         if made is None or node.locked or _protected(scene, node):
             return False
-        if lost_output and self._bypassed(node):
-            return False
         if node.type == "ikHandle" and self.wiring.driver(node, "hsj", "hee"):
             # It goes with its start joint, its effector or its solver
             return self._cuts(node, ("hsj", "hee", "hsv"), True)
@@ -588,8 +590,11 @@ class _Removal:
         if node.type == "dagPose":
             # A bind pose stays while it holds a joint
             return not joints
-        if node.type == "skinCluster" and lost_input and not joints:
-            return True
+        if node.type == "skinCluster" and lost_input:
+            if not joints:
+                return True
+            # It stays while it holds a joint, with no geometry too
+            lost_input = False
         if node.type in _HANDLED and lost_input:
             # A cluster goes with its handle, a lattice deformer with its lattice
             if self._cuts(node, _HANDLED[node.type], True):

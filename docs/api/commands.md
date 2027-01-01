@@ -112,7 +112,7 @@ scene.save_as("edited.ma")
 | `copyKey` | `time`, `float`, `index`, `attribute`, `animation`, `selected`, `option` `keys` or `curve`, `controlPoints`, `shape`, `hierarchy` none |
 | `pasteKey` | `time`, `attribute`, `option` `insert`, `replace`, `replaceCompletely` or `merge`, `timeOffset`, `valueOffset`, `copies`, `connect` |
 | `filterCurve` | `filter` euler, `startTime`, `endTime` |
-| `keyTangent` | `edit` with `time`, `float`, `index`, `inTangentType`, `outTangentType`, `inAngle`, `outAngle`, `inWeight`, `outWeight`, `ix`, `iy`, `ox`, `oy`, `absolute`, `relative`, `lock`, `weightLock`, `weightedTangents`, `attribute`, `animation`, `selected`, `stepAttributes`, and `global` with `inTangentType` and `outTangentType`, `shape` |
+| `keyTangent` | `edit` with `time`, `float`, `index`, `inTangentType`, `outTangentType`, `inAngle`, `outAngle`, `inWeight`, `outWeight`, `absolute`, `lock`, `weightLock`, `weightedTangents`, `attribute`, `animation`, `selected`, `stepAttributes`, and `global` with `inTangentType` and `outTangentType`, `shape` |
 | `setDrivenKeyframe` | `currentDriver` or `driver`, `driverValue`, `value`, `inTangentType`, `outTangentType`, `attribute` |
 | `setInfinity` | `preInfinite`, `postInfinite`, `query`, `attribute`, `shape` |
 | `currentTime` | a time, `edit`, `update` |

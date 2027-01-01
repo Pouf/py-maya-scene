@@ -835,9 +835,8 @@ def _tangent_answer(curve: Curve, index: int, flag: str) -> Any:
     frames = x * curve.fps
     value = y / curve.size
     if flag in ("inAngle", "outAngle"):
-        if frames == 0.0:
-            return 0.0 if value == 0.0 else math.copysign(90.0, value)
-        return math.degrees(math.atan(value / frames))
+        angle = math.atan2(value, frames)
+        return angle / curve.node.scene.units.size("angle")
     if not curve.weighted:
         # One for a tangent, zero for none
         return math.sqrt(x * x + y * y)

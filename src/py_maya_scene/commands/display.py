@@ -575,7 +575,7 @@ def edit_display_layer_members(
     layer, _ = names.one(words[0])
     if layer.type != "displayLayer":
         told = words[0]
-        if is_a(layer, "objectSet"):
+        if is_a(layer, "objectSet") and layer.type != "animLayer":
             # A set stands for its members
             given, partly = dag_members(wiring, layer)
             given += partly + names.picked(words[1]) if words[1:] else partly

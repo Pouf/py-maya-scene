@@ -1123,7 +1123,8 @@ def camera(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     # Apertures are in inches, the focal length in millimetres, which Maya
     # takes as 0.03937 inches
     aperture = width if flag == "horizontalFieldOfView" else height
-    return math.degrees(2.0 * math.atan(aperture / (2.0 * focal * 0.03937)))
+    angle = 2.0 * math.atan(aperture / (2.0 * focal * 0.03937))
+    return angle / node.scene.units.size("angle")
 
 
 def blend_shape(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:

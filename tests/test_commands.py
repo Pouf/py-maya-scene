@@ -1260,6 +1260,25 @@ def test_numbers_come_as_centimetres(tmp_path: Path) -> None:
     )
 
 
+def test_angles_in_radians() -> None:
+    """As Maya answers in a scene whose angles are in radians."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2022" / "transforms.ma").cmds
+    cmds.createNode("transform", name="n")
+    for time, value in ((1, 1), (10, 2), (20, -1)):
+        cmds.setKeyframe("n.rx", time=time, value=value)
+    cmds.keyTangent("n.rx", edit=True, index=(1, 1), inAngle=0.5)
+    shown = cmds.keyTangent("n.rx", query=True, inAngle=True)
+    assert shown == pytest.approx([0.0, 0.5, 0.0])
+    shown = cmds.keyTangent("n.rx", query=True, ix=True)
+    assert shown == pytest.approx([1.0, 0.076049, 1.0], abs=1e-6)
+    camera, _ = cmds.camera()
+    wide = cmds.camera(camera, query=True, horizontalFieldOfView=True)
+    assert wide == pytest.approx(0.95002, abs=1e-5)
+    (box,) = cmds.polyCube(constructionHistory=False)
+    _, lattice, _ = cmds.lattice(box, rotation=(0.5, 0.2, 0.1))
+    assert cmds.getAttr(f"{lattice}.rotate") == [pytest.approx((0.5, 0.2, 0.1))]
+
+
 def test_a_scale_of_two_targets_is_their_mean() -> None:
     cmds = _keyed().cmds
     for name, size in (("one", 2), ("two", 4), ("held", 1)):
@@ -1610,6 +1629,86 @@ def test_plugs_with_a_state_come_first() -> None:
     found = cmds.listConnections("from_", connections=True, plugs=True)
     listed = [str(plug).partition(".")[2] for plug in found[::2]]
     assert listed == ["rotateY", "scaleX", "visibility", "translateX"]
+
+
+def test_names_namespace_gives() -> None:
+    """Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    assert cmds.namespace(addNamespace="held", absoluteName=True) == ":held"
+    assert cmds.namespace(validateName="held:a b") == "held:a_b"
+    assert cmds.namespace(validateName="lost:a b") == "a_b"
+    assert cmds.namespace(addNamespace="he ld") == "he_ld"
+    assert cmds.namespace(addNamespace="he ld") == "he_ld1"
+    with pytest.raises(RuntimeError, match="'he_ld' already exists"):
+        cmds.namespace(addNamespace="he_ld")
+    assert cmds.namespace(exists="", parent="held") is False
+    cmds.namespace(addNamespace="held:under")
+    with pytest.raises(RuntimeError, match="'held' is not empty"):
+        cmds.namespace(removeNamespace="held")
+    cmds.namespace(removeNamespace="held:under")
+    assert cmds.namespace(rename=("held", "he ld")) == "held"
+    assert cmds.namespace(exists="he_ld2")
+    assert cmds.namespace(query=True, isRootNamespace=":") is True
+    with pytest.raises(RuntimeError, match="Parent namespace '' does not exist"):
+        cmds.namespace(addNamespace="other", parent="")
+
+
+def test_tangents_never_go_back_in_time() -> None:
+    """Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    for given, cut in ((135, 90), (180, 90), (-100, -90), (270, -90), (400, 40)):
+        node = cmds.createNode("transform")
+        for time, value in ((1, 0), (5, 3), (9, 4)):
+            cmds.setKeyframe(f"{node}.tx", time=time, value=value)
+        cmds.keyTangent(f"{node}.tx", edit=True, index=(1, 1), outAngle=given)
+        angles = cmds.keyTangent(f"{node}.tx", query=True, outAngle=True)
+        assert angles[1] == pytest.approx(cut)
+
+
+def test_history_through_a_compound() -> None:
+    """What drives a compound is no history of what its child drives.
+    Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    for name in "abc":
+        cmds.createNode("transform", name=f"{name}_")
+    cmds.connectAttr("a_.rotate", "b_.rotate")
+    cmds.connectAttr("b_.rotateZ", "c_.rotateZ")
+    assert cmds.listHistory("c_") == ["c_", "b_"]
+    assert cmds.listHistory("a_", future=True) == ["a_", "b_"]
+    cmds.disconnectAttr("a_.rotate", "b_.rotate")
+    cmds.disconnectAttr("b_.rotateZ", "c_.rotateZ")
+    cmds.connectAttr("a_.rotateZ", "b_.rotateZ")
+    cmds.connectAttr("b_.rotate", "c_.rotate")
+    assert cmds.listHistory("c_") == ["c_", "b_", "a_"]
+
+
+def test_skin_with_no_geometry_stays_with_a_joint() -> None:
+    """Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    cmds.select(clear=True)
+    joints = [cmds.createNode("joint", name=f"bone{i}_") for i in (1, 2)]
+    box = cmds.polyCube(constructionHistory=False, name="box_")[0]
+    (skin,) = cmds.skinCluster(*joints, box, toSelectedBones=True)
+    cmds.deformer(skin, edit=True, geometry=box, remove=True)
+    cmds.delete(joints[1])
+    assert cmds.objExists(skin)
+    cmds.delete(joints[0])
+    assert not cmds.objExists(skin)
+
+
+def test_deleting_a_skin_unlocks_meshes_only() -> None:
+    """A curve keeps the locks the bind gave its transform. Measured in Maya
+    2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    cmds.select(clear=True)
+    joint = cmds.joint(name="bone")
+    box = cmds.polyCube(constructionHistory=False, name="box_")[0]
+    line = cmds.curve(degree=1, point=[(0, 0, 0), (1, 0, 0)], name="line_")
+    for shape in (box, line):
+        cmds.skinCluster(joint, shape, toSelectedBones=True)
+        cmds.delete(shape, constructionHistory=True)
+    assert cmds.getAttr(f"{box}.translateX", lock=True) is False
+    assert cmds.getAttr(f"{line}.translateX", lock=True) is True
 
 
 def test_shape_in_a_namespace_keeps_its_name() -> None:

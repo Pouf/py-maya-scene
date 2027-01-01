@@ -1666,7 +1666,8 @@ Measured in Maya 2022 and 2025 (`scripts/mayapy/dump_edits.py`).
   its last input or output, a `choice` and a `groupId` once nothing is
   connected to them. A set goes with its last member, a constraint with
   its last target, a bind pose with its last joint and not with its last
-  skin cluster, a skin cluster with its last joint. A transform left with
+  skin cluster, a skin cluster with its last joint, not before when it has
+  no geometry left. A transform left with
   nothing under it by a constraint
   that goes this way, or by `delete -constraints`, goes too, and so do
   those above it left with nothing. A joint, a locked node and a transform
@@ -2316,9 +2317,11 @@ last bit when it gets Maya's tangents.
   side.
 - A span is linear when the out tangent of its first key and the in
   tangent of its last key are both linear.
-- `keyTangent -inAngle` is in degrees of the scene's units along frames,
-  also on a driven key curve, whose tangents take the frames of a second
-  as those of a curve of time do.
+- `keyTangent -inAngle` is the angle of a tangent drawn with frames along
+  and the scene's units up, in the scene's unit of angle, also on a driven
+  key curve, whose tangents take the frames of a second as those of a curve
+  of time do. The fields of view of `camera` and the rotation given to
+  `lattice` are in that unit too, the angle of `polyEditUV` in degrees.
   `-inWeight` is one for an unweighted tangent and zero for none, for a
   weighted one a third of its length in frames and the scene's units.
 - Maya takes the input of a curve of no time as a 32 bit float, and gives
@@ -2463,6 +2466,14 @@ last bit when it gets Maya's tangents.
 - A namespace stays for the session once its nodes are renamed out of it
   or deleted, until `namespace -removeNamespace` takes it away. No file
   keeps a namespace no node is in.
+- `namespace -addNamespace` and `-rename` of a name with characters Maya
+  changes take the next number when the name they make is taken, `ns c`
+  becomes `ns_c1` next to `ns_c`, where `ns_c` fails.
+- `namespace -absoluteName` gives the namespace made, set, renamed, moved
+  or collapsed with its leading colon. `-validateName` keeps the namespace
+  of the name when the scene has it and drops it otherwise. `-parent`
+  fails for every action when the scene lacks the namespace, an empty name
+  too. `-query -isRootNamespace` tells for `:` only.
 - `listAttr` names an attribute that has an alias by the alias, in every
   list and with `-shortNames` too. `-string` still matches the name of
   the attribute. `aliasAttr -query` lists the aliases by the name of the
@@ -2540,7 +2551,9 @@ last bit when it gets Maya's tangents.
   tangent steps into a key.
 - `keyTangent` given an angle makes the tangent fixed, and the other one of
   a locked key too, turned by as much, both held just under upright, at
-  89.9999956742889 degrees, where the other one stays. The weight of a tangent
+  89.9999956742889 degrees, where the other one stays. An angle that points
+  back in time is cut to 90 or -90 degrees, 135 to 90 and 270 to -90, and
+  its weight to the height it had. The weight of a tangent
   is its length over three, in frames and units. A side named alone changes
   that side. Weights change nothing on a curve that has none but make the
   tangents fixed. `-weightLock` changes the weighted curves alone, and raises
@@ -2682,6 +2695,9 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
   with what it drives, with `-allConnections` every node counts. These two
   look at the node past the last level, then drop what still waits from that
   node.
+- A connection into a compound does not go on through one out of its
+  children in `listHistory`, the other way it does. With `a.rotate` into
+  `b.rotate` and `b.rotateZ` into `c.rotateZ` the history of `c` is `b`.
 - `listHistory -groupLevels` leaves out the nodes whose
   `isHistoricallyInteresting` is under 1, whatever `-interestLevel` says, and
   with `-future` lists what `-allFuture` does. `-future` without these two
@@ -3432,6 +3448,8 @@ Measured in Maya 2022 and 2025 on `rig`.
   nodes above it. It holds itself the matrix of a node that has no `bindPose`,
   or whose own is that of another pose. `-addInfluence` connects the `bindPose`
   of such a joint too.
+- `delete -constructionHistory` of a skinned mesh unlocks the transform its
+  bind locked. That of a skinned curve or surface stays locked.
 - `skinCluster -unbind` takes the cluster and its bind pose away, puts the
   points of the mesh back at rest, keeps the `Orig` shape and unlocks what the
   bind locked.

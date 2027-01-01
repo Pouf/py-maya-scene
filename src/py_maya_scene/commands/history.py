@@ -64,8 +64,8 @@ def _affects(node: Node, given: str, other: str) -> bool:
     other, _, wanted = other.partition("[")
     if element and wanted and element != wanted or {given, other} == {"iog", "og"}:
         return False
-    if given == other or _within(node, given, other) or _within(node, other, given):
-        # A plug passes on its own value
+    if given == other or _within(node, given, other):
+        # A plug passes on its own value, to the compound that holds it too
         return True
     table = affected_by(node.type, node.scene.version)
     if table is not None:
