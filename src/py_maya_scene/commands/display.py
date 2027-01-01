@@ -20,6 +20,7 @@ from .edits import (
     disconnect_attr,
     named,
     set_attr,
+    set_plug,
 )
 from .flags import COMMAND_ERROR, CONFLICTING, NOT_ENOUGH, check_flags, strings
 from .names import in_namespace
@@ -321,6 +322,116 @@ def _reordered(
                     f"reorder past {node.name}, above an instance"
                 )
     return parent, siblings, order
+
+
+# What `toggle` shows or hides, on the curves and surfaces of a transform or
+# on the transform itself
+_SHOWN_OF_SHAPES = {
+    "controlVertex": "dispCV",
+    "editPoint": "dispEP",
+    "hull": "dispHull",
+}
+_SHOWN_OF_NODES = {"localAxis": "displayLocalAxis", "template": "template"}
+
+
+def _showing(node: Node, flag: str) -> list[Node]:
+    """The nodes that hold what a flag of `toggle` shows."""
+    if flag not in _SHOWN_OF_SHAPES:
+        return [node]
+    shapes = (node, *node.children)
+    return [it for it in shapes if it.type in ("nurbsCurve", "nurbsSurface")]
+
+
+def toggle(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> bool | None:
+    """Turns what nodes show on or off, to what it was not or to `state`, or
+    with `query` tells whether one shows it. Maya passes over what it does
+    not find."""
+    shown = {**_SHOWN_OF_SHAPES, **_SHOWN_OF_NODES}
+    check_flags("toggle", flags, ("query", "state", *shown))
+    names = wiring.names
+    words = strings(args)
+    asked = [flag for flag in flags if flag in shown]
+    if flags.get("query"):
+        if len(words) > 1:
+            raise RuntimeError("Can not query on more than one object.")
+        if not words or not asked:
+            raise RuntimeError("No flag specified with toggle query command.")
+        if len(asked) > 1:
+            raise NotImplementedError(f"toggle -query of {sorted(asked)}")
+    plugs = []
+    for word in words:
+        for node, _ in names.find(word)[:1]:
+            for flag in asked:
+                plugs += [it.attr(shown[flag]) for it in _showing(node, flag)]
+    if flags.get("query"):
+        return bool(plugs) and bool(resolved(wiring, plugs[0]))
+    for plug in plugs:
+        state = flags.get("state", not resolved(wiring, plug))
+        set_plug(wiring, plug.node, plug.name, state)
+    return None
+
+
+# The words of `polyOptions` and what a mesh holds for them
+_CHANNELS = {
+    "none": "None",
+    "ambient": "Ambient",
+    "ambientDiffuse": "Ambient+Diffuse",
+    "diffuse": "Diffuse",
+    "specular": "Specular",
+    "emission": "Emission",
+}
+_BLENDS = {
+    "overwrite": 0,
+    "add": 1,
+    "subtract": 2,
+    "multiply": 3,
+    "divide": 4,
+    "modulate2x": 6,
+}
+
+
+def poly_options(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> list[Any] | None:
+    """Sets how meshes show their colours, or with `query` tells it, one
+    answer for each mesh. Maya passes over a word it does not know."""
+    handled = ("query", "colorShadedDisplay", "colorMaterialChannel", "materialBlend")
+    check_flags("polyOptions", flags, handled)
+    names = wiring.names
+    meshes = []
+    for word in strings(args):
+        node, _ = names.one(word.partition(".")[0])
+        for shape in (node, *node.children):
+            if shape.type == "mesh" and not _intermediate(shape):
+                meshes.append(shape)
+    if flags.get("query"):
+        asked = [flag for flag in flags if flag != "query"]
+        if len(asked) != 1:
+            raise NotImplementedError(f"polyOptions -query of {sorted(asked)}")
+        answers: list[Any] = []
+        for mesh in meshes:
+            if asked == ["colorShadedDisplay"]:
+                answers.append(bool(mesh.attr("displayColors").value))
+            elif asked == ["materialBlend"]:
+                value = mesh.attr("materialBlend").value
+                answers += [word for word, held in _BLENDS.items() if held == value]
+            else:
+                channel = mesh.attr("displayColorChannel").value
+                answers += [word for word, held in _CHANNELS.items() if held == channel]
+        return answers or None
+    for mesh in meshes:
+        name = names.name(mesh)
+        if "colorShadedDisplay" in flags:
+            shown = flags["colorShadedDisplay"]
+            set_attr(wiring, (f"{name}.displayColors", shown), {})
+        blend = _BLENDS.get(flags.get("materialBlend", ""))
+        if blend is not None:
+            set_attr(wiring, (f"{name}.materialBlend", blend), {})
+        held = _CHANNELS.get(flags.get("colorMaterialChannel", ""))
+        if held is not None:
+            plug = f"{name}.displayColorChannel"
+            set_attr(wiring, (plug, held), {"type": "string"})
+    return None
 
 
 def _top_nodes(names: Names) -> list[Node]:

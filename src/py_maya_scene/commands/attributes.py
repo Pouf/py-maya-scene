@@ -24,6 +24,7 @@ from ..resolvers.type_details import (
 )
 from ..units import CONVERSION_TICKS, TICKS_PER_SECOND
 from .connections import CONVERSIONS, Plug, instanced, plug_at
+from .creators import created
 from .flags import check_flags, one_string, strings
 from .names import parses
 from .nodes import (
@@ -96,17 +97,22 @@ def _drivers(wiring: Wiring, attribute: Attribute) -> list[tuple[Attribute, Plug
     """The connections that drive the attribute, one of its parents or of
     its children, as the driven attribute and the plug driving it."""
     node = attribute.node
-    found = []
-    for _, source, destination in wiring.entries(node):
-        if destination.node is not node:
-            continue
-        try:
-            driven = node.attr(instanced(destination))
-        except ValueError:  # a name no attribute can have
-            continue
-        if _overlap(attribute._path, driven._path):
-            found.append((driven, source))
-    return found
+
+    def work() -> dict[str, list[tuple[Attribute, Plug]]]:
+        by_root: dict[str, list[tuple[Attribute, Plug]]] = {}
+        for _, source, destination in wiring.entries(node):
+            if destination.node is not node:
+                continue
+            try:
+                driven = node.attr(instanced(destination))
+            except ValueError:  # a name no attribute can have
+                continue
+            by_root.setdefault(driven._path[0][0], []).append((driven, source))
+        return by_root
+
+    path = attribute._path
+    given = wiring.once(node, "driven plugs", work).get(path[0][0], [])
+    return [pair for pair in given if _overlap(path, pair[0]._path)]
 
 
 def _converts(attribute: Attribute) -> bool:
@@ -204,7 +210,23 @@ def _own(wiring: Wiring, attribute: Attribute, seen: Seen = frozenset()) -> Any:
             # Maya gives no names while a mesh is the target
             named = kept.components
             return None if named[:1] and named[0].startswith("vtx") else named
+    held = _held_list(wiring, attribute)
+    if held is not None and attribute._path[1][1] is not None:
+        return _held_element(attribute, *held)
     return attribute.value
+
+
+def _held_element(attribute: Attribute, numbers: list[float], width: int) -> Any:
+    """One of the colours or UVs of a set, or a number of it, 0 for those the
+    set does not hold."""
+    (_, index), *child = attribute._path[1:]
+    assert index is not None  # told by the caller
+    found = numbers[index[0] * width : (index[0] + 1) * width] or [0.0] * width
+    found = [float32_or_infinity(number) for number in found]
+    if not child:
+        return tuple(found)
+    spec = attribute.node._specs()[attribute._path[1][0]]
+    return found[spec.children.index(child[0][0])]
 
 
 def _child(attribute: Attribute, name: str) -> Attribute:
@@ -448,6 +470,11 @@ def within_limits(attribute: Attribute, value: Any) -> Any:
     return kept[0]
 
 
+def value_of(wiring: Wiring, node: Node, name: str) -> Any:
+    """What a plug of a node holds, or what drives it gives."""
+    return resolved(wiring, node.attr(name))
+
+
 def resolved(wiring: Wiring, attribute: Attribute, seen: Seen = frozenset()) -> Any:
     """The value of a plug as `Attribute.value` gives it, read from the plug
     that drives it when a connection does."""
@@ -574,6 +601,9 @@ def _element_number(wiring: Wiring, element: Attribute, seen: Seen) -> float:
 def _indices(wiring: Wiring, attribute: Attribute) -> list[int]:
     """The indices of the elements Maya has of a multi named with no index,
     those the file sets or connects."""
+    held = _held_list(wiring, attribute)
+    if held is not None and attribute._path[1][1] is None:
+        return list(range(len(held[0]) // held[1]))
     node = attribute.node
     stored = attribute._element_indices()
     if stored and attribute._in_internal_multi() and attribute._sparse() is None:
@@ -931,9 +961,6 @@ def get_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> An
     if flags.get("type"):
         return _type_name(attribute)
     if flags.get("size"):
-        held = _held_size(wiring, attribute)
-        if held is not None:
-            return held
         return len(_indices(wiring, attribute)) if attribute._is_array() else 1
     if flags.get("lock"):
         return locked(wiring, attribute)
@@ -979,7 +1006,7 @@ def _remember(wiring: Wiring, attribute: Attribute) -> None:
 
 
 # The colours and the UVs of a set of a mesh, by short names
-_SET_LISTS = ([("clst", True), ("clsp", False)], [("uvst", True), ("uvsp", False)])
+_SET_LISTS = (["clst", "clsp"], ["uvst", "uvsp"])
 
 
 # What a curve or a surface shape tells of its geometry, by short name
@@ -1022,36 +1049,44 @@ def _reach(knots: list[float], degree: int) -> tuple[float, float]:
     return knots[degree - 1], knots[len(knots) - degree]
 
 
-def _held_size(wiring: Wiring, attribute: Attribute) -> int | None:
-    """How many colours or UVs a set of a mesh with no history holds, which
-    a `.mb` keeps in the mesh's own record, None for another plug."""
+def _held_list(wiring: Wiring, attribute: Attribute) -> tuple[list[float], int] | None:
+    """The colours or the UVs a set of a mesh holds, which a `.mb` keeps in the
+    mesh's own record, and how many numbers each takes. None for another plug
+    and for a mesh Maya has not computed yet, one its creator alone makes, or
+    nodes that are no deformers for all those of a set."""
     node = attribute.node
     path = attribute._path
-    held = [(name, index is not None) for name, index in path]
-    if (
-        node.type != "mesh"
-        or held not in _SET_LISTS
-        or _drivers(wiring, node.attr("i"))
-    ):
-        return None
-    mesh = node._record.geometry()
-    if not isinstance(mesh, geo.Mesh):
+    if node.type != "mesh" or [name for name, _ in path[:2]] not in _SET_LISTS:
         return None
     multi, element = path[0]
     if element is None or element[0] != element[1]:
         return None
-    index = element[0]
+    drivers = _drivers(wiring, node.attr("i"))
+    if not drivers:
+        mesh = wiring.kept(node, "record geometry", node._record.geometry)
+    elif created(wiring, drivers[0][1].node) is not None:
+        return None
+    else:
+        from .geometry import history, shaped
+
+        if path[1][1] is None:
+            made = history(wiring, node)
+            if made is None or made.original is None:
+                return None
+        mesh = shaped(wiring, node)
+    if not isinstance(mesh, geo.Mesh):
+        return None
     leaf = "clsn" if multi == "clst" else "uvsn"
-    name = node.attr(f"{multi}[{index}].{leaf}").value
+    name = node.attr(f"{multi}[{element[0]}].{leaf}").value
     if multi == "clst":
         for kept in mesh.colour_sets:
             if kept[0] == name:
-                return len(kept[2]) // 4
-    else:
-        for kept in mesh.uv_sets:
-            if kept[0] == name:
-                return len(kept[1]) // 2
-    return 0
+                return kept[2], 4
+        return [], 4
+    for held in mesh.uv_sets:
+        if held[0] == name:
+            return held[1], 2
+    return [], 2
 
 
 def mirrored(wiring: Wiring, attribute: Attribute) -> Attribute | None:
@@ -1519,10 +1554,14 @@ def _limits(attribute: Attribute) -> dict[str, list[float] | None]:
     for plug in plugs:
         if plug.spec is None:
             return {}
+        added = plug.node._added(plug.spec.short_name) is not None
         for flag, number in _own_limits(plug).items():
             numbers = found.setdefault(flag, [])
             if number is None or numbers is None:
                 found[flag] = None
+            elif plug.spec.kind == "time" and added:
+                # As `addAttr` was given it, in any unit
+                numbers.append(number)
             else:
                 numbers.append(_scene_number(plug, plug.spec.kind, number))
     return found

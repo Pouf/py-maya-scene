@@ -514,6 +514,22 @@ def plug_matrix(wiring: Wiring, attribute: Attribute) -> Matrix:
     return inverse(found) if short in _INVERSES else found
 
 
+def plug_world_position(wiring: Wiring, attribute: Attribute) -> Any:
+    """The `worldPosition` of a locator for one of its instances, or one of its
+    axes, in the scene's unit."""
+    node = attribute.node
+    index = attribute._path[0][1]
+    if index is None or index[0] >= len(node.paths):
+        raise NotImplementedError(f"{attribute} with no instance")
+    above = parent_matrix(wiring, node.paths[index[0]])
+    size = node.scene.units.size("linear")
+    place = point(three(wiring, node, "localPosition"), above)
+    values = tuple(number / size for number in place)
+    if len(attribute._path) == 1:
+        return values
+    return values["xyz".index(attribute._path[1][0][-1])]
+
+
 def _parent_side(wiring: Wiring, node: Node, path: str) -> Matrix:
     """The parent matrix of a transform, its offset parent matrix and its
     parent's world matrix, unless it inherits no transform."""
@@ -667,7 +683,7 @@ def _world_turn(
     if placed.joint:
         frame = multiply(rotation(placed.values["jointOrient"]), frame)
     turn = product(frame, rotation(given, order), inverse(frame))
-    return maya_angles(_rotation_part(turn), order)
+    return maya_angles(turn_part(turn), order)
 
 
 def _plain(placed: Placement, node: Node) -> None:
@@ -789,7 +805,7 @@ def shape_holder(
 def _joint_values(placed: Placement, change: Matrix) -> dict[str, list[float]]:
     """The translate and joint orient that keep a joint in place when what
     is above it turns and moves by `change`."""
-    orient = multiply(rotation(placed.values["jointOrient"]), _rotation_part(change))
+    orient = multiply(rotation(placed.values["jointOrient"]), turn_part(change))
     return {
         "translate": point(placed.values["translate"], change),
         "jointOrient": maya_angles(orient, 0),
@@ -1202,6 +1218,11 @@ def _transposed(matrix: Sequence[float]) -> Matrix:
     return found
 
 
+def as_normal(vector: Sequence[float], matrix: Matrix) -> list[float]:
+    """A direction square to something, through a matrix."""
+    return point(vector, _transposed(inverse(matrix)))
+
+
 def _query(
     wiring: Wiring,
     placed: Placement,
@@ -1485,14 +1506,14 @@ def _moved_along(
     `given` along some, or to a place along the three."""
     distances = [given.get(axis, 0.0) for axis in range(3)]
     current = placed.values["translate"]
-    own = _rotation_part(placed.matrix())
+    own = turn_part(placed.matrix())
     relative = bool(flags.get("relative"))
     if not relative and len(given) < 3:
         raise NotImplementedError("move of some axes in object space")
     # Its scale included, unless the distances are measured in the world
     step = _direction(distances, own)
     if flags.get("worldSpaceDistance"):
-        world = multiply(own, _rotation_part(above))
+        world = multiply(own, turn_part(above))
         step = [0.0, 0.0, 0.0]
         for axis in range(3):
             row = world[axis * 4 : axis * 4 + 3]
@@ -1501,7 +1522,7 @@ def _moved_along(
                 size = 1.0
             for column in range(3):
                 step[column] += distances[axis] * row[column] / size
-        step = _direction(step, inverse(_rotation_part(above)))
+        step = _direction(step, inverse(turn_part(above)))
     if not relative:
         pivots = [a - b for a, b in zip(placed.matrix()[12:15], current)]
         return [a - b for a, b in zip(step, pivots)]
@@ -1528,7 +1549,7 @@ def _moved_in_world(
     return [a - b for a, b in zip(point(target, inverse(above)), offset)]
 
 
-def _rotation_part(matrix: Sequence[float]) -> Matrix:
+def turn_part(matrix: Sequence[float]) -> Matrix:
     """The upper rows of a matrix, its translation left out."""
     found = list(matrix)
     found[12:15] = [0.0, 0.0, 0.0]

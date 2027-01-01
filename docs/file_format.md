@@ -742,7 +742,8 @@ Measured by renaming nodes in Maya and saving:
   `a|planeShape->|curve1` and `planeA->curve1Shape`, the last one leaving
   out the transform above the shape. Measured on Maya 2022 and 2025, with
   names shared by two planes and after renames.
-- Default nodes keep the root namespace prefix (`:initialShadingGroup`).
+- Default nodes keep the root namespace prefix (`:initialShadingGroup`), but
+  a node under `persp` or `top` names its parent without it.
 - `cmds.rename` on a transform also renames its shape children, the
   instanced ones too, whose name starts with the old name, or with the old
   name without its trailing digits. The new name takes the place of what
@@ -1458,6 +1459,12 @@ compared by the replay of `<scene>.edits.json`.
   equal to the offset. Maya works out the length later. A sound of the same
   text for a file edits the node that has it. The end of an edited sound is
   its offset plus its source end less its source start.
+- `setAttr`, `setKeyframe` and connections hold no time attribute to its
+  minimum or maximum, and `attributeQuery` gives those of an added one as
+  `addAttr` was given them, in any unit.
+- `setKeyframe` with no value keys what the plug last gave when something asked
+  for it. In a session where nothing read a curve since its last keys, Maya
+  keys the value from before them.
 - `listConnections -skipConversionNodes` gives the plug beyond a
   conversion node. `namespaceInfo -currentNamespace` is the root one, `:`,
   and `-absoluteName` puts `:` before each name. `currentTime -query` is
@@ -2235,7 +2242,8 @@ Measured in Maya 2022 and 2025 on the fixture `transforms`.
   `-parent` or the world, and selects it. `spaceLocator` makes a transform
   `locator1` and its shape `locatorShape1` (`locShape` for a locator named
   `loc`), puts `-position` in the shape's `localPosition`, selects the
-  transform and gives its name in a list.
+  transform and gives its name in a list. The `worldPosition` of a locator is
+  its `localPosition` through the matrix above it, one element per instance.
 - `hide` sets the visibility of the nodes off, `-allObjects` that of every node
   under the world, the default cameras too. `showHidden` sets it on, `-above`
   for the parents too, `-allObjects` for every DAG node. A locked or connected
@@ -2409,6 +2417,17 @@ last bit when it gets Maya's tangents.
   named, or past its last key, counts as 0. The keys of the curves named are
   left selected, and no others, from the key nearest `startTime` to the one
   nearest `endTime`, the later of two as near.
+- `filterCurve -filter simplify` keeps the first and the last key of the range.
+  Of the others it goes through, it leaves one out when the line from the last
+  key kept to the next key passes within `tolerance` of it, a share of the
+  range of the values. A key nearer than `minTimeStep` to the last one kept goes
+  too, and one whose next key is further than `maxTimeStep` stays. Keys closer
+  than `timeTolerance` to the next one are left out until they span it. Times
+  are in seconds. The keys kept are made again with the tangent types of new
+  keys and are left selected. A locked curve is counted and left.
+- `filterCurve` passes over driven key curves with a warning in Maya 2025, and
+  counts them in Maya 2022. `snapKey` moves keys to multiples of
+  `timeMultiple` and `valueMultiple`.
 - `keyTangent` leaves the curves of boolean and enum plugs with
   `-stepAttributes` off. `keyTangent -global` holds the tangent types
   new keys take, auto for both and not weighted in a batch session.
@@ -2636,23 +2655,22 @@ Measured in Maya 2022 and 2025 on `names`, `points` and `rig`.
   that holds nodes, unless it merges them with the root or the parent or
   deletes them. `-moveNamespace` leaves the source empty, and `-rename`
   answers the old name.
-- `duplicate` copies a node with its values and what is under it, under
-  the same parent, last. The copy takes the node's name with the next
-  number, in the current namespace, the shapes right under it follow its
-  name, the others keep theirs in the current namespace, and
-  `-renameChildren` numbers those a node of the scene has. It
-  joins the sets the original is in, once, and answers the copies but
-  their shapes. A locked node gives an unlocked copy, a shape copies its
-  transform. Connections into the original stay with it, and the copy
-  keeps the values they gave. A copy of a node that is in a set by its
-  message joins by its message. A copy goes in the display layer of its
-  original, a shape as a transform. A node named twice, or with its
-  shapes, is copied once, and the answer names its copy once for each time
-  it was named, before the copies of the nodes not named. Maya's default
-  nodes are left out, and named alone raise `RuntimeError` "Cannot
-  duplicate internal node - 'lambert1'.". The copy of a joint whose
-  `inverseScale` is driven whole, by whatever node, has its own driven by
-  the `scale` of the nearest joint above it.
+- `duplicate` copies a node with its values and what is under it, under the
+  same parent, last. The copy takes the node's name with the next number, in
+  the current namespace, the shapes right under it follow its name, the others
+  keep theirs in the current namespace, and `-renameChildren` numbers those a
+  node of the scene has. It joins the sets the original is in, once, and
+  answers the copies but their shapes. A locked node gives an unlocked copy, a
+  shape copies its transform. Connections into the original stay with it, and
+  the copy keeps the values they gave. A copy of a node that is in a set by its
+  message joins by its message. A copy goes in the display layer and the render
+  layers of its original, a shape as a transform. A node named twice, or with
+  its shapes, is copied once, and the answer names its copy once for each time
+  it was named, before the copies of the nodes not named. Maya's default nodes
+  are left out, and named alone raise `RuntimeError` "Cannot duplicate internal
+  node - 'lambert1'.". The copy of a joint whose `inverseScale` is driven
+  whole, by whatever node, has its own driven by the `scale` of the nearest
+  joint above it.
 - `reorder` moves a node among its siblings, to the front, the back, or by
   places that go round past the ends. The world's children come in that
   order in `ls -assemblies` and `ls -dagObjects`, `ls` keeps its order.
@@ -2952,7 +2970,8 @@ Measured in Maya 2022 and 2025 with `constructionHistory` off, on the fixture
 - **Edges extruded** (`polyExtrudeEdge`). The new faces take the material, the
   sets and the tags of the face that walks the edge forward. `offset` moves
   away from that face and is in centimetres whatever the unit of the scene,
-  where `localTranslateZ` is in that unit. The UVs of a new face are a unit
+  where `localTranslateZ` is in that unit. An edge of no length is pushed as
+  one along z. The UVs of a new face are a unit
   square in Maya 2022, and lie against those of the edge in Maya 2025.
 - An extrusion can leave one UV on several vertices. Maya splits it when it
   opens the file, so the numbers of UVs then differ from those of the session
@@ -2968,6 +2987,14 @@ Measured in Maya 2022 and 2025 with `constructionHistory` off, on the fixture
 - **What is selected after.** `polyExtrudeFacet` leaves the faces given,
   `polyExtrudeEdge` the last new edges, each by its own name, and `polySmooth`
   every new face after one division, nothing after several.
+
+- `polyMoveVertex -scale` scales along the axes of the world, about the place
+  of the mesh.
+- **Cylinders and cones**. The rings go up from the bottom, each point turned
+  by one more step added up in 32 bit floats. The caps come last. A cylinder
+  has the component tags `bottom`, `bottomRing`, `cylBottomCap`,
+  `cylBottomRing`, `cylSides`, `cylTopCap`, `cylTopRing`, `sides`, `top` and
+  `topRing`, a cone `bottom` and `sides`.
 
 ### Walks over components
 
@@ -3291,6 +3318,11 @@ Measured in Maya 2022 and 2025 on `rig`.
   inverse of the aim, chosen the same way.
 - A constraint Maya makes connects its outputs, then the driven node's
   plugs, then the targets, the order `listConnections` keeps.
+- With no object, a constraint command takes the DAG nodes selected, the last
+  one the node to constrain. A single node raises `RuntimeError` "Target list
+  was empty or contained no valid targets.", and an edit of nothing "Invalid
+  Object.". `poleVectorConstraint` first checks that the last one is an IK
+  handle.
 - `cluster` makes the deformer, a handle `<name>Handle` with its pivots at the
   middle of a box, and a `clusterHandle` shape whose `origin` is that point,
   then the original shape, and selects the handle. Of some vertices, it names a
@@ -3349,7 +3381,14 @@ Measured in Maya 2022 and 2025 on `rig`.
   original shape. `lattice` sets `local` when `ldivisions` is given only.
 - `deltaMush` and `deformer -type deltaMush` connect the deformer as other
   deformers. `copySkinWeights` between meshes whose points match gives each
-  vertex the weights of the same vertex, influences matched by name.
+  vertex the weights of the same vertex, influences matched by name. Between
+  others each vertex takes those of the closest point of the source in the
+  world, both as deformed now. A point inside a face with no inner corner takes
+  from every corner, by the sum of the cotangents of the two angles at the
+  corner over the square of its distance, scaled to 1. On an edge it takes from
+  the two ends by distance, and in a face with an inner corner from the three
+  corners of its triangle. `-uvSpace` looks for the point in the UVs of two
+  sets, and `closestComponent` takes the nearest vertex, the first of two.
 - `polyColorPerVertex` on a mesh with no colour set makes `colorSet1`,
   RGBA, and makes it current. On the whole mesh each face corner gets a
   colour of its own, in face order. On some vertices each of their corners
@@ -3397,6 +3436,7 @@ Measured in Maya 2022 and 2025 on `rig`.
 - `filterExpand` keeps the objects and components of the kinds its masks
   name, each component on its own unless `expand` is off, named by their
   transform, or with `fullPath` components by their shape's full path.
+- `polyEvaluate -uvSetName` of a set the mesh lacks answers for the current one.
 - `polyEvaluate` with several counts answers them by flag. The counts of
   several meshes add up, and what is no mesh is passed over. A curve shape
   tells its `degree`, `spans` and `form` from its curve.
@@ -3444,10 +3484,14 @@ Measured in Maya 2022 and 2025 on `rig`.
   change nothing of a handle at rest. `-edit -disableHandles` sets the
   `ikBlend` of a handle to 0, `-enableHandles` to 1.
 - A bind joins the bind pose its joints are members of while they stand as it
-  holds them, and makes another one else. A pose takes each joint after the
-  nodes above it. It holds itself the matrix of a node that has no `bindPose`,
-  or whose own is that of another pose. `-addInfluence` connects the `bindPose`
-  of such a joint too.
+  holds them, when another skin cluster uses it, and makes another one else.
+  The new one takes the place of the bind poses of those joints no skin cluster
+  uses, which go. A pose takes each joint after the nodes above it, and keeps
+  in `global[n]` whether it only holds the node, true for those above the
+  joints bound, false for the joints. It holds itself the matrix of a node that
+  has no `bindPose`. When one of the nodes it takes is in another bind pose, it
+  holds the matrices of them all and connects the `bindPose` of none, but for
+  `-addInfluence`, which connects that of the joint it adds.
 - `delete -constructionHistory` of a skinned mesh unlocks the transform its
   bind locked. That of a skinned curve or surface stays locked.
 - `skinCluster -unbind` takes the cluster and its bind pose away, puts the
@@ -3479,6 +3523,59 @@ Measured in Maya 2022 and 2025 on `rig`.
 - `ls -intermediateObjects` keeps the nodes outside the DAG and the
   intermediate shapes.
 
+### Other nodes commands make
+
+Measured in Maya 2022 and 2025 on the fixture `flags`, whose cases have the
+answers.
+
+- A shot made with no name keeps the one it got in `shotName`, which a rename
+  leaves. A `scale` of 0 or less changes nothing.
+- `dagPose -save` stores the world and local matrices of the nodes and connects
+  them as the bind pose of a skin does. It takes the whole hierarchy the node
+  is in, from its root and depth first, or with `-selection` the nodes named
+  only, those above them held with `global[n]` on. `-query -members` leaves out
+  the nodes held. `-query -bindPose` of a node gives the bind poses of those
+  above it after its own, the nearest first.
+- `imagePlane` under a camera is a child of the camera's shape. Its size is that
+  of the image, 100 pixels for a unit, or 10 by 10 with no file. Maya answers
+  the pixels of the image for a `coverageX` or `coverageY` of -1. Its
+  `colorSpace` is `Raw` for `.exr`, `.hdr` and `.tx` files, `sRGB` otherwise.
+- `transferAttributes` goes after the deformers of the target. The meshes it
+  reads are in `source`, the last named first, and the original shape of the
+  target stays as `<shape>Orig`.
+- `sculptTarget -target n` stores n in `sculptTargetIndex`. `-regenerate` makes
+  a mesh of a target whose shape is gone and connects it. Its transform goes
+  under the world with the values and the added attributes of the one of the
+  deformed shape, without locks.
+- `blendShape -flipTarget` gives each point the move of the one across, and only
+  works with `edit`. It takes several targets at once, those whose shape is
+  there too. It stores their moves then and lets go of their shapes.
+- `bakePartialHistory` stores what the nodes before the deformers give in the
+  original shape and deletes them. The deformers stay.
+- `normalConstraint` aims along the normal of the nearest point of a mesh,
+  between the normals of the face's corners, and `tangentConstraint` along a
+  curve. Several targets add up by weight. `pointOnPolyConstraint` holds a place
+  by its UVs in `targetU` and `targetV`.
+- A constraint is found by the plugs it drives, wherever it is in the scene. A
+  command given one node that has a constraint of its type answers that
+  constraint and adds no target. `name` and `offset` are still set.
+- `parentConstraint` and `pointOnPolyConstraint` blend with the constraints that
+  move a node or with those that turn it. On a node that has both they raise
+  `RuntimeError` "Object is already connected.", whatever `skipTranslate` and
+  `skipRotate` say. The other types raise it when a constraint drives one of
+  their plugs.
+- A constraint to transforms passes over what is not in the DAG, and raises
+  "Target c not valid. Targets must be of type transform." when the node to
+  constrain is a shape or components of `c`.
+- A shot with no `sequenceStartTime` starts at the first frame of 24 frames per
+  second, 1.25 in a scene of 30. A `sequenceEndTime` before the start in the
+  sequence changes nothing.
+- The `width` and `height` given to `imagePlane` are in centimetres in a scene
+  of any unit.
+- `circle` and `cylinder` of degree 3 have 4 sections at least, those of
+  degree 1 have 3.
+- `listHistory` of a mesh stops at the handle of a deformer. The layers the
+  handle is in are not part of it.
 ### What deformers give
 
 Measured in Maya 2022 and 2025 on `points` and `rig`. Points are in
@@ -3546,6 +3643,11 @@ centimetres, `p` is a point of the geometry a deformer takes.
   of a shape with a history writes them in its `controlPoints`, added to what
   the history gives, and a deformer made after takes them through a `tweak`
   node.
+- A connection into `controlPoints[n]` gives the place of the point of a curve,
+  a surface or a lattice with no history, each axis connected in place of the
+  stored one. On a shape with a history, and into `pnts[n]` of a mesh, it gives
+  what is added to the point, in place of the tweak stored. The first deformer
+  made on the shape moves these connections to its `Orig` shape.
 - `cluster -edit -geometry` and `deformer -edit -geometry` add a shape at the
   index after the highest used, `deformer -edit -remove` connects what fed it
   to what it fed and keeps its original. The first also writes the world

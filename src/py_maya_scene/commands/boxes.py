@@ -316,11 +316,14 @@ def transform_box(wiring: Wiring, node: Node, path: str, world: bool) -> list[fl
     return _box(box_corners(inside, matrix), wiring.names.scene.units.size("linear"))
 
 
-def named_corners(wiring: Wiring, words: list[str]) -> list[Point]:
+def named_corners(
+    wiring: Wiring, words: list[str], parented: bool = False
+) -> list[Point]:
     """The points whose box in the world holds what words name: the points of
     components, the corners of the box of a shape, and those of the box of
-    what is visible under a transform. Among several words Maya takes the box
-    of a transform in the space of its parent."""
+    what is visible under a transform. Among several words, or with
+    `parented`, Maya takes the box of a transform in the space of its
+    parent."""
     names = wiring.names
     found: list[Point] = []
     for word in words:
@@ -334,7 +337,7 @@ def named_corners(wiring: Wiring, words: list[str]) -> list[Point]:
             continue
         inside = _inside(wiring, node, path)
         placed = Placement(wiring, node)
-        if len(set(words)) == 1 or not placed.inherits:
+        if (len(set(words)) == 1 and not parented) or not placed.inherits:
             inside = inside or [(0.0, 0.0, 0.0)]
             found += box_corners(inside, world_matrix(wiring, node, path))
         else:
@@ -506,7 +509,7 @@ def hull(wiring: Wiring, node: Node, spans: bool) -> list[Point]:
     if _shape_kind(node) is None:
         raise NotImplementedError(f"the bounding box of {node.name}, a {node.type}")
     found = stored(wiring, node)
-    controls = _controls(node, found)
+    controls = _controls(wiring, node, found)
     if isinstance(found, geo.NurbsCurve) and spans:
         return projected(bezier(found.knots, homogeneous(controls), found.degree))
     if isinstance(found, geo.NurbsSurface) and spans:

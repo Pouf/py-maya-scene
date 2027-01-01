@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 from ..models.name_index import joined
 from ..models.rename import taken_elsewhere
 from ..resolvers.file_attributes import maya_year
-from .attributes import get_attr, internal, three
+from .attributes import get_attr, internal
 from .components import component_of, is_component, points_named
 from .connections import instanced
 from .edits import (
@@ -32,14 +32,13 @@ from .flags import (
     NOT_ENOUGH,
     check_flags,
     one_string,
-    single,
     strings,
 )
 from .geometry import deformed_shapes
 from .history import list_history
 from .names import in_namespace
 from .node_edits import create_named
-from .nodes import check_there, first_shape, is_a, long_name
+from .nodes import check_there, first_shape, is_a
 from .transforms import (
     IDENTITY,
     PIVOT_NAMES,
@@ -67,26 +66,10 @@ def _value(wiring: Wiring, node: Node, attribute: str) -> Any:
     return get_attr(wiring, (f"{wiring.names.name(node)}.{attribute}",), {})
 
 
-def _sources(wiring: Wiring, node: Node, attribute: str) -> dict[int, Node]:
-    """The nodes connected into the elements of a multi, by index, or into
-    a plug, at index 0. `attribute` is the short name of the multi and of
-    the child the connections reach, `tg.tpm`."""
-    multi, _, child = attribute.partition(".")
-    found = {}
-    for _, source, destination in wiring.entries(node):
-        if destination.node is not node:
-            continue
-        name = instanced(destination)
-        head, bracket, rest = name.partition("[")
-        if head != multi:
-            continue
-        if not bracket:
-            found[0] = source.node
-            continue
-        index, _, tail = rest.partition("]")
-        if tail.lstrip(".") == child:
-            found[int(index)] = source.node
-    return found
+def influences_of(wiring: Wiring, skin: Node) -> dict[int, Node]:
+    """The joints of a skin cluster, by index."""
+    joints = wiring.sources(skin, "ma")
+    return {index: joint.node for index, joint in joints.items()}
 
 
 # The shapes a deformer is named by, a cluster's handle and a lattice
@@ -206,7 +189,7 @@ def skin_cluster(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     check_flags("skinCluster", flags, handled)
     node = deformer_named(wiring, args, "skinCluster")
     names = wiring.names
-    influences = _sources(wiring, node, "ma")
+    influences = influences_of(wiring, node)
     for flag, attribute in SKIN_SETTINGS.items():
         if flags.get(flag):
             return int(_value(wiring, node, attribute))
@@ -246,7 +229,7 @@ def _weights(node: Node, vertex: int) -> dict[int, float]:
     return found
 
 
-def _all_weights(node: Node) -> dict[int, dict[int, float]]:
+def all_weights(node: Node) -> dict[int, dict[int, float]]:
     lists = node.attr("wl")._sparse_elements()
     if lists is not None:
         return lists
@@ -271,6 +254,9 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     `transform` given nothing, those that reach `ignoreBelow`."""
     check_flags("skinPercent", flags, ("query", "value", "transform", "ignoreBelow"))
     words = strings(args)
+    for word in words[1:]:
+        if "." in word:
+            check_there(wiring.names, word)
     points = [word for word in words[1:] if is_component(wiring.names, word)]
     node = percent_skin(wiring, words[0], points)
     if "transform" not in flags and not flags.get("value"):
@@ -280,7 +266,7 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     if node is None:
         return None
     names = wiring.names
-    influences = _sources(wiring, node, "ma")
+    influences = influences_of(wiring, node)
     asked = flags.get("transform")
     index = None
     if asked is not None:
@@ -289,7 +275,7 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     if len(vertices) == 1:
         weights = [_weights(node, vertices[0])]
     else:
-        stored = _all_weights(node)
+        stored = all_weights(node)
         weights = [stored.get(vertex, {}) for vertex in vertices]
     if index is not None:
         return sum(held.get(index, 0.0) for held in weights) / len(weights)
@@ -303,63 +289,6 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
             name = names.name(influences[number])
             found.append(reached if flags.get("value") else name)
     return found or None
-
-
-def constraint(
-    command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> Any:
-    """What the constraint of a node holds, by default its name, None for a
-    node with no such constraint."""
-    handled = ("query", "targetList", "weightAliasList", "maintainOffset", "offset")
-    check_flags(command, flags, (*handled, "weight", "name"))
-    if len(strings(args)) > 1:
-        raise RuntimeError("Cannot specify targets for this query.")
-    word = single(command, args)
-    names = wiring.names
-    name, dot, _ = word.partition(".")
-    node, _ = names.one(name)
-    if dot or not node.is_dag:
-        raise RuntimeError("Invalid Object.")
-    if flags.get("weight"):
-        # Maya wants the targets, which it does not take in a query
-        raise RuntimeError("Target list was empty or contained no valid targets.")
-    if node.type != command:
-        driven = "ikHandle" if command == "poleVectorConstraint" else "transform"
-        if node._is_shape and node.parent is not None:
-            node = node.parent
-            told = node
-        else:
-            told = None if is_a(node, driven) else node
-        if told is not None:
-            raise RuntimeError(
-                f"Target {names.name(told)} not valid. Targets must be of type {driven}."
-            )
-        under = [child for child in node.children if child.type == command]
-        if not under:
-            return None
-        node = under[0]
-    targets = _sources(wiring, node, "tg.tpm")
-    if not targets:
-        targets = _sources(wiring, node, "tg.tt")
-    # A node of a reference that is not loaded is no target
-    targets = {i: target for i, target in targets.items() if target.is_dag}
-    if flags.get("targetList"):
-        return [names.name(targets[index]) for index in sorted(targets)] or None
-    if flags.get("weightAliasList"):
-        # The weights are added attributes `w0`, `w1`, named after the
-        # targets, that drive the targets' weights
-        weights = {}
-        for _, source, destination in wiring.entries(node):
-            attribute = destination.attribute
-            if destination.node is node and attribute.endswith(".tw"):
-                index = int(attribute[3:].partition("]")[0])
-                weights[index] = long_name(node, source.attribute)
-        found = [weights.get(i, long_name(node, f"w{i}")) for i in sorted(targets)]
-        return found or None
-    if flags.get("offset"):
-        # In centimetres and radians whatever the units of the scene
-        return three(wiring, node, "offset")
-    return names.name(node)
 
 
 # What `ikHandle` answers when several flags are asked, the first of these
@@ -401,15 +330,17 @@ def ik_handle(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> A
         return float(_value(wiring, node, "poWeight"))
     if flags.get("priority"):
         return int(_value(wiring, node, "priority"))
-    start = _sources(wiring, node, "hsj").get(0)
-    effector = _sources(wiring, node, "hee").get(0)
+    first = wiring.driver(node, "hsj")
+    last = wiring.driver(node, "hee")
+    start = first.node if first is not None else None
+    effector = last.node if last is not None else None
     if flags.get("startJoint"):
         return names.name(start) if start is not None else None
     if flags.get("endEffector"):
         return names.name(effector) if effector is not None else None
     if flags.get("solver"):
-        solver = _sources(wiring, node, "hsv").get(0)
-        return names.name(solver) if solver is not None else None
+        solver = wiring.driver(node, "hsv")
+        return names.name(solver.node) if solver is not None else None
     if flags.get("jointList"):
         if start is None or effector is None:
             return None

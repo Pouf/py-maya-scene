@@ -39,9 +39,9 @@ from .geometry import (
     has_history,
     point_at,
     points_of,
+    shown_tweaks,
     stored,
     topology,
-    tweaks,
     vertices_of,
 )
 from .names import parses
@@ -342,10 +342,10 @@ def positions(wiring: Wiring, text: str, world: bool) -> list[float]:
     (asked,) = components(wiring, [text])
     geometry = stored(wiring, asked.node)
     if asked.kind == "ep" and isinstance(geometry, geo.NurbsCurve):
-        found, numbers = edit_points(asked.node, geometry), asked.picked
+        found, numbers = edit_points(wiring, asked.node, geometry), asked.picked
     else:
         # Maya holds the points of meshes as 32 bit floats
-        found = points_of(asked.node, geometry, isinstance(geometry, geo.Mesh))
+        found = points_of(wiring, asked.node, geometry, isinstance(geometry, geo.Mesh))
         numbers = point_numbers(geometry, asked)
     matrix = parent_matrix(wiring, asked.path) if world else None
     flat: list[float] = []
@@ -360,7 +360,7 @@ def positions(wiring: Wiring, text: str, world: bool) -> list[float]:
 # The names `getAttr` reads points by, and what follows for one coordinate
 _POINT_PLUG = re.compile(
     r"(cv|ep|vtx|f|e|pt|pnts|cp|controlPoints|vt|vrts)((?:\[[^\]]*\])+)"
-    r"(?:\.(?:pnt)?([xyz])(?:Value|v)?)?"
+    r"(?:\.(?:pnt|p)?([xyz])(?:Value|v)?)?"
 )
 
 
@@ -400,12 +400,12 @@ def point_values(wiring: Wiring, word: str) -> Any:
                 (float32_or_infinity(x), float32_or_infinity(y), float32_or_infinity(z))
             )
     elif isinstance(found, geo.NurbsCurve) and kind == "ep":
-        places = edit_points(node, found)
+        places = edit_points(wiring, node, found)
         for index in asked.picked:
             x, y, z = places[index]
             values.append((x / linear, y / linear, z / linear))
     elif isinstance(found, geo.Mesh) or has_history(wiring, node):
-        moved = tweaks(node)
+        moved = shown_tweaks(wiring, node)
         for index in point_numbers(found, asked):
             x, y, z = moved.get(index, (0.0, 0.0, 0.0))
             if isinstance(found, geo.Mesh):
@@ -415,7 +415,7 @@ def point_values(wiring: Wiring, word: str) -> Any:
                 )
             values.append((x, y, z))
     else:
-        places = points_of(node, found)
+        places = points_of(wiring, node, found)
         for index in point_numbers(found, asked):
             x, y, z = places[index]
             values.append((x / linear, y / linear, z / linear))
@@ -488,7 +488,7 @@ def point_position(
                 values.append(float(bracket))
             except ValueError:
                 raise NotImplementedError(f"pointPosition of {text}") from None
-    place = point_at(node, geometry, values)
+    place = point_at(wiring, node, geometry, values)
     if not flags.get("local"):
         place = _placed(place, parent_matrix(wiring, path))
     return [number / linear for number in place]

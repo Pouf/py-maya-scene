@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 from ..collector import no_collection
 from ..resolvers.file_attributes import maya_year
+from ..resolvers.schema import TYPE_IDS
 from . import (
     arguments,
     attributes,
+    blend_targets,
     boxes,
     component_sets,
     components,
@@ -30,6 +32,7 @@ from . import (
     geometry_edits,
     history,
     ik_edits,
+    image_planes,
     key_copies,
     key_edits,
     layer_edits,
@@ -43,6 +46,7 @@ from . import (
     placing,
     point_edits,
     polygon_edits,
+    poses,
     reference_files,
     references,
     rig,
@@ -54,7 +58,9 @@ from . import (
     skin_edits,
     sounds,
     spaces,
+    transfers,
 )
+from .deformer_making import NOTHING
 from .flag_values import read_flags
 from .flags import CONFLICTING, NOT_ENOUGH, check_flags, strings
 from .names import Names
@@ -544,17 +550,14 @@ class Commands:
 
     def polyMoveVertex(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Push the vertices of a mesh with no history along their normals by
-        `localTranslateZ`, its tweaks put into its points. Needs
-        `constructionHistory` off."""
-        args, flags = self._read_selected("polyMoveVertex", args, flags)
-        shape, moved = mesh_edits.move_vertex(self._connections(), args, flags)
-        self._selection.drop_parts(shape)
-        self.select(moved, add=True)
+        `localTranslateZ`, or `scale` them in the world, its tweaks put into
+        its points. Needs `constructionHistory` off."""
+        self._edit_mesh("polyMoveVertex", mesh_edits.move_vertex, args, flags)
 
     def _edit_mesh(
         self,
         command: str,
-        edit: Callable[..., polygon_edits.Left],
+        edit: Callable[..., mesh_edits.Left],
         args: tuple[Any, ...],
         flags: dict[str, Any],
     ) -> None:
@@ -668,6 +671,13 @@ class Commands:
     def polySmooth(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Divide the faces of a mesh with no history and smooth it."""
         self._edit_mesh("polySmooth", polygon_edits.smooth, args, flags)
+
+    def transferAttributes(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Give the last mesh named the points, the UVs, the normals or the
+        colours of the others, by a node that stays in its history."""
+        args, flags = self._read_selected("transferAttributes", args, flags)
+        names = self._node_names()
+        return transfers.transfer_attributes(names, self._connections, args, flags)
 
     def polyTriangulate(self, *args: Any, **flags: Any) -> None:  # noqa: N802
         """Cut the quads of a mesh in triangles."""
@@ -1147,11 +1157,13 @@ class Commands:
         return key_edits.scale_key(self._connections(), args, flags)
 
     def filterCurve(self, *args: Any, **flags: Any) -> int:  # noqa: N802
-        """Take the jumps out of keyed rotations, the `euler` filter, in the
-        range `startTime` and `endTime` give. Other filters are refused."""
+        """Take the jumps out of keyed rotations, the `euler` filter, or leave
+        out the keys a curve does without, `simplify`, in the range `startTime`
+        and `endTime` give. Other filters are refused."""
         args, flags = self._read("filterCurve", args, flags)
         args = self._or_selected_keys(args)
-        return curve_filters.filter_curve(self._connections(), args, flags)
+        new = self._new_tangents.codes
+        return curve_filters.filter_curve(self._connections(), args, flags, new)
 
     def _light(self, command: str, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
         flags = self._flags(command, flags)
@@ -1352,6 +1364,21 @@ class Commands:
         """With `query`, the targets and weight names of a constraint."""
         return self._constraint("aimConstraint", args, flags)
 
+    def normalConstraint(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Turn the last node to the normals of meshes where they are nearest
+        it. With `query`, the targets and weight names of a constraint."""
+        return self._constraint("normalConstraint", args, flags)
+
+    def tangentConstraint(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Turn the last node to the tangents of curves where they are
+        nearest it. With `query`, the targets and weight names."""
+        return self._constraint("tangentConstraint", args, flags)
+
+    def pointOnPolyConstraint(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Put the last node on meshes, at the UVs of the vertex, the edge or
+        the face that names each. With `query`, the targets and weight names."""
+        return self._constraint("pointOnPolyConstraint", args, flags)
+
     def scaleConstraint(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """With `query`, the targets and weight names of a constraint."""
         return self._constraint("scaleConstraint", args, flags)
@@ -1361,13 +1388,16 @@ class Commands:
     ) -> Any:
         args, flags = self._read(command, args, flags)
         if flags.get("query"):
-            return rig.constraint(
+            return constraints.constraint(
                 command, self._connections(), self._or_selected(args), flags
             )
         names = self._node_names()
+        chosen = []
+        if command == "pointOnPolyConstraint":
+            chosen = self._selection.texts(names)
         args = nodes.spread(names, args)
         return constraint_edits.constrain(
-            names, self._connections, command, args, flags
+            names, self._connections, command, args, flags, chosen
         )
 
     def cluster(self, *args: Any, **flags: Any) -> list[str] | None:
@@ -1428,6 +1458,26 @@ class Commands:
         `constructionHistory` is off, its transform selected."""
         return self._primitive("polySphere", shape_edits.poly_sphere, args, flags)
 
+    def polyCylinder(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """A cylinder mesh, made by a `polyCylinder` node unless
+        `constructionHistory` is off."""
+        return self._primitive("polyCylinder", shape_edits.poly_cylinder, args, flags)
+
+    def polyCone(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """A cone mesh, made by a `polyCone` node unless
+        `constructionHistory` is off."""
+        return self._primitive("polyCone", shape_edits.poly_cone, args, flags)
+
+    def nurbsPlane(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """A flat surface, made by a `makeNurbPlane` node unless
+        `constructionHistory` is off."""
+        return self._primitive("nurbsPlane", shape_edits.nurbs_plane, args, flags)
+
+    def cylinder(self, *args: Any, **flags: Any) -> list[str]:
+        """A tube of a surface, made by a `makeNurbCylinder` node unless
+        `constructionHistory` is off."""
+        return self._primitive("cylinder", shape_edits.cylinder, args, flags)
+
     def circle(self, *args: Any, **flags: Any) -> list[str]:
         """A circle curve, made by a `makeNurbCircle` node unless
         `constructionHistory` is off, its transform selected."""
@@ -1472,6 +1522,15 @@ class Commands:
         self._selection.take(self._node_names().one(made[0])[0])
         return made
 
+    def imagePlane(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """A plane that shows an image, selected, under a `camera` or on its
+        own."""
+        args, flags = self._read("imagePlane", args, flags)
+        names = self._node_names()
+        made = image_planes.image_plane(names, self._connections, args, flags)
+        self._selection.take(made[0])
+        return [node.name for node in made]
+
     def deformer(self, *args: Any, **flags: Any) -> Any:
         """A deformer of a `type` on a mesh with no history, a delta mush, or
         with `query` the shapes a deformer gives their geometry. With `edit`,
@@ -1503,6 +1562,14 @@ class Commands:
         in the same places."""
         args, flags = self._read_selected("copySkinWeights", args, flags)
         skin_edits.copy_skin_weights(self._connections(), args, flags)
+
+    def bakePartialHistory(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """Delete the history of shapes but for their deformers."""
+        args, flags = self._read_selected("bakePartialHistory", args, flags)
+        names = self._node_names()
+        return deformer_edits.bake_partial_history(
+            names, self._connections, args, flags
+        )
 
     def poleVectorConstraint(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Make a pole vector constraint of an IK handle to targets, or with
@@ -1732,3 +1799,101 @@ class Commands:
         `recurse`, or with `currentNamespace` the root one."""
         flags = self._flags("namespaceInfo", flags)
         return scenes.namespace_info(self._node_names(), args, flags)
+
+    def unknownPlugin(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """The plugins Maya did not find. Those the file requires count as
+        loaded, so there are none to `list` or to `remove`."""
+        flags = self._flags("unknownPlugin", flags)
+        session.unknown_plugin(self._plugins, args, flags)
+
+    def unknownNode(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Maya's error for a node of a known type, which every node is."""
+        args, flags = self._read_selected("unknownNode", args, flags)
+        session.unknown_node(self._node_names(), args, flags)
+
+    def allNodeTypes(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
+        """The node types known, those of Maya and those of plugins that
+        `add_node_types` added."""
+        check_flags("allNodeTypes", self._flags("allNodeTypes", flags), ())
+        return sorted(TYPE_IDS)
+
+    def dgeval(self, *args: Any, **flags: Any) -> int:
+        """Nothing to compute ahead."""
+        args, flags = self._read_selected("dgeval", args, flags)
+        check_flags("dgeval", flags, ("verbose",))
+        for word in strings(args):
+            self._node_names().one(word.partition(".")[0])
+        return 0
+
+    def makePaintable(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """Nothing to paint."""
+        self._flags("makePaintable", flags)
+
+    def jointDisplayScale(self, *args: Any, **flags: Any) -> float | None:  # noqa: N802
+        """The size joints are drawn at, 1 at first, which no file keeps."""
+        flags = self._flags("jointDisplayScale", flags)
+        return self._interface.joint_display_scale(args, flags)
+
+    def colorManagementFileRules(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """The colour space the rules Maya starts with give the file to
+        `evaluate`."""
+        return session.file_rules(args, self._flags("colorManagementFileRules", flags))
+
+    def sculptTarget(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
+        """Set the `target` of a blend shape that moved points go to, or
+        with `regenerate` make the mesh of one that has none again."""
+        args, flags = self._read_selected("sculptTarget", args, flags)
+        names = self._node_names()
+        return blend_targets.sculpt_target(names, self._connections, args, flags)
+
+    def dagPose(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Save where nodes stand in a pose with `save`, or with `query` the
+        `bindPose` of a node or the `members` of a pose."""
+        args, flags = self._read_selected("dagPose", args, flags)
+        return poses.dag_pose(self._node_names(), self._connections, args, flags)
+
+    def toggle(self, *args: Any, **flags: Any) -> bool | None:
+        """Turn `controlVertex`, `editPoint`, `hull`, `localAxis` and
+        `template` on or off, to `state` when given, or tell one with
+        `query`."""
+        flags = self._flags("toggle", flags)
+        names = self._node_names()
+        words = strings(args) or self._selection.texts(names)
+        return display.toggle(self._connections(), tuple(words), flags)
+
+    def polyOptions(self, *args: Any, **flags: Any) -> list[Any] | None:  # noqa: N802
+        """Set how meshes show their colours with `colorShadedDisplay`,
+        `colorMaterialChannel` and `materialBlend`, or tell it with
+        `query`."""
+        args, flags = self._read_selected("polyOptions", args, flags)
+        return display.poly_options(self._connections(), args, flags)
+
+    def snapKey(self, *args: Any, **flags: Any) -> int:  # noqa: N802
+        """Move keys to the nearest multiple of `timeMultiple`, 1 by
+        default, or their values to one of `valueMultiple`. Returns how many
+        keys were in the way of others."""
+        args, flags = self._read("snapKey", args, flags)
+        args, flags = self._keys_asked("snapKey: ", args, flags)
+        if not args:
+            raise TypeError("Error retrieving default arguments")
+        return key_edits.snap_key(self._connections(), args, flags)
+
+    def CenterPivot(self, *args: Any) -> None:  # noqa: N802
+        """`xform` with `centerPivots`, Maya's menu item."""
+        self.xform(*args, centerPivots=True)
+
+    def DeleteHistory(self, *args: Any) -> None:  # noqa: N802
+        """`delete` with `constructionHistory`, Maya's menu item."""
+        self.delete(*args, constructionHistory=True)
+
+    def CreateCluster(self, *args: Any, **flags: Any) -> None:  # noqa: N802
+        """`cluster` of what is given or selected, Maya's menu item, which
+        takes no name. Selects the cluster too."""
+        try:
+            made = self.cluster(*args, envelope=1)
+        except RuntimeError as problem:
+            if str(problem) != NOTHING:
+                raise
+            return
+        assert made is not None  # nothing is asked
+        self.select(made[::-1])

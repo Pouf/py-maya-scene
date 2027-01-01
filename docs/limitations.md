@@ -159,9 +159,10 @@ everything Maya knows is in a file:
   keys, a plug driven through a blend, several curves onto one curve, or in
   Maya 2023 and 2024 onto plugs of other names, `-copies` with `-option
   replace`, and fixed tangents onto a curve of another unit or weighting.
-- `filterCurve` is the Euler filter of the rotations of nodes. It refuses
-  the other filters, weighted curves, and a range whose keys the axes have at
-  different times.
+- `filterCurve` knows the filters `euler` and `simplify`. The first refuses
+  weighted curves and a range whose keys the axes have at different times, the
+  second a range of one time. A driven key curve is refused in files of Maya
+  2023 and 2024, and by `simplify` in those of Maya 2022, which crashes on it.
 - `listHistory` follows connections through what Maya says affects what
   for common node types, measured with `cmds.affects`, and through any
   connection of no message for the others. With `-allConnections`, and after
@@ -282,6 +283,9 @@ everything Maya knows is in a file:
 - `reverseCurve`, `closeCurve` and `reverseSurface` refuse shapes with a
   history, tweaks or component tags and trimmed surfaces, and `closeCurve`
   keeping the shape of the curve.
+- A curve, a surface or a lattice whose points connections place gives those
+  points, but refuses to have them moved, frozen or duplicated. A second
+  deformer on a curve or a surface whose tweaks are connected is refused too.
 - `attachCurve`, `rebuildCurve`, `rebuildSurface`, `fitBspline`, `loft` and
   `duplicateCurve` make no history, so `constructionHistory=False` is needed
   where Maya's default is on, and refuse to change a shape with a history,
@@ -324,21 +328,46 @@ everything Maya knows is in a file:
   `divisions`, `keepFacesTogether`, `smoothingAngle`, and `offset` for edges.
   They refuse a twist, a taper, a thickness, a pivot or an `inputCurve`, faces
   with holes and edges of more than two faces, `polyExtrudeEdge` also files of
-  Maya 2023 and 2024, faces that look opposite ways and a few rows that leave
-  an open border. Points are within 32 bit float rounding of Maya's. After an
-  `offset` along several edges in a row, one border edge can stay hard where
-  Maya leaves it smooth, by a rule that was not found.
+  Maya 2023 and 2024, faces that look opposite ways, an `offset` of an edge of
+  no length and a few rows that leave an open border. Points are within 32 bit
+  float rounding of Maya's. After an `offset` along several edges in a row, one
+  border edge can stay hard where Maya leaves it smooth, by a rule that was not
+  found.
 - `polySmooth` divides a whole mesh as Catmull and Clark do. It refuses some
   of the faces only, creases, faces with holes or that look opposite ways, the
   OpenSubdiv ways and `smoothUVs` with another `keepMapBorders` than 1.
 - The polygon commands refuse a mesh with pinned UVs whose UVs they change,
   and a mesh of a referenced file.
+- `transferAttributes` makes its node with any flag, but the points and the UVs
+  it gives are only worked out from one mesh, with `searchMethod` 3, by the
+  place in the world or in the mesh, by UVs, by component or by topology. The
+  UVs by component and topology only. Normals, UVs of a mesh with none or of a
+  vertex with no face, the colours of a mesh that has some, UVs on a seam and
+  a part of the target are refused, and so are its queries. Between meshes of
+  other faces, the UV sets the target lacks are refused, as Maya hides them
+  until the history goes.
+- `getAttr` of the UVs or colours of a set gives those of the mesh as its
+  deformers make it, and 0 when a creator such as `polyPlane` alone makes it, as
+  Maya does until it computes the mesh.
+- `polyInfo -edgeToVertex` tells an edge soft after `transferAttributes` of
+  normals where Maya tells it hard, because of rounding.
+- `polyCylinder` and `polyCone` make new meshes only, with no round cap, and
+  refuse their edits and queries. `createUVs` 3 of a cylinder is refused for
+  files of Maya 2023 and 2024. The same goes for the edits and queries of
+  `nurbsPlane` and `cylinder`.
+- Not handled, as their results are not followed: `polyAutoProjection`,
+  `polyCylindricalProjection`, `polyPoke`, `polyCircularize`, `polySplitEdge`,
+  `polySplitVertex`, `polyMoveEdge`, `polyUVOverlap`, `polyUniteSkinned`,
+  `polyMultiLayoutUV`, `polyGeoSampler`, `uvSnapshot`, `untangleUV` and
+  `revolve`.
 - `polySoftEdge` leaves an edge of three faces or more, and one its two faces
   walk the same way, hard. In Maya the answer depends on what the session did
   before.
 - A polygon command selects what it leaves in place of every other component
   of the mesh. Maya keeps those of other kinds when they were selected after
   points of the mesh had moved, or before `delete` took some of its faces.
+  There, `polyHole` of a mesh whose points have moved selects the faces one
+  command later.
 - Adding components to a set whose object group on that mesh was left empty is
   refused. `sets -clear` drops such a group, where Maya keeps it.
 - `polyToCurve` knows the degrees 1 and 3, and refuses a mesh shown smooth
@@ -493,6 +522,7 @@ was passed until the file is read again, the plug is not stored.
   which Maya connects through a conversion node.
 - `xform`, `move`, `rotate` and `scale` of a node a constraint drives
   through a whole compound, `constraintTranslate` into `translate`.
+- Constraints given a set.
 - Constraints driving a node with a rotate axis.
   `getAttr` of what a scale constraint with several targets and an offset
   gives, Maya then keeps an offset per target the node does not show.
@@ -509,6 +539,15 @@ was passed until the file is read again, the plug is not stored.
   and a mesh added to a skin cluster. `disconnectAttr` of the shape a
   deformer gives. `reorderDeformers` of a transform or a handle in place of a
   deformer.
+- `sculptTarget` refuses an in-between, a target whose mesh is there and one
+  with no alias, `blendShape -flipTarget` a target in tangent space and a shape
+  with two sides that differ. `mirrorTarget` is not handled. A flip goes by the
+  shape as computed, where Maya flips nothing of a shape its session has not
+  computed yet.
+- `normalConstraint`, `tangentConstraint` and `pointOnPolyConstraint` refuse a
+  place as near several points, on a hard edge or on a seam, and the vertices
+  of faces that are no quads or triangles. A `pointOnPolyConstraint` goes by
+  the one UV set of its mesh.
 - After a deformer goes in front of a chain, `listHistory` and
   `listConnections` give the same nodes as Maya in another order. Maya keeps
   an order of connections per node, a file one list of them all.
@@ -525,11 +564,14 @@ was passed until the file is read again, the plug is not stored.
   `joint -orientJoint` but `xyz` with y or z up or down, on joints with
   several children, scales or rotate axes. `joint -edit` with `-rotationOrder`
   of a joint that is turned, with `-orientation` under a turned node, and with
-  `-component` and anything but a position. `copySkinWeights` between meshes
-  whose points differ, by `rayCast`, or that mirrors a skin whose sides do not
-  match point for point and joint for joint or that is out of its bind pose.
+  `-component` and anything but a position. `copySkinWeights` by `rayCast`, by
+  the closest vertex in UVs, by the UVs of a vertex on a seam, from a mesh with
+  faces of more than four sides or with holes, to or from a mesh with other
+  deformers, or that mirrors a skin whose sides do not match point for point
+  and joint for joint or that is out of its bind pose. The weights it mixes
+  within a face are within 1e-6 of Maya's, which uses 32 bit floats.
   `blendShape -resetTargetDelta` of a target no shape gives. `ikHandle -edit`
-  with another solver.
+  with another solver, and a spline one.
 - Deformers made on a mesh whose history is other than a chain of skin
   clusters, blend shapes, clusters, delta mushes and lattices, bind methods
   but the two of distance, binds to a joint and to some of the joints under
@@ -542,7 +584,18 @@ was passed until the file is read again, the plug is not stored.
   joint's rotation as it is, where Maya's solver leaves a rounding of
   about 1e-14 degrees.
 - `loadPlugin` marks a plugin loaded for `pluginInfo` without looking for
-  it, and its node types come from `add_node_types`.
+  it, and its node types come from `add_node_types`. `pluginInfo` has no
+  `path`, nor `internalVar` a `mayaInstallDir`, which a file does not tell.
+- `setKeyframe` with no value keys what the plug gives now, where Maya keys
+  what it gave when its session last read it.
+- `imagePlane` reads the size of PNG, JPEG and EXR files. It refuses a name that
+  ends with a digit, edits and queries. `gravity` refuses several objects, a
+  curve or a surface, edits and queries.
+- `allNodeTypes` lists every type Maya 2022 and 2025 know with their plugins,
+  where a session only has those of the plugins it loaded.
+- Plugin commands are not handled, `cvWrap` and `nearestPointOnMesh` among
+  them, nor are `rigidBody`, `connectDynamic`, `exportEdits`, `colorIndex`,
+  `colorManagementConvert` and `help -list`.
 
 Some node types refuse connections by rules of their own, as Alembic's
 cache node refuses its own `nodeState`. `connectAttr` makes those

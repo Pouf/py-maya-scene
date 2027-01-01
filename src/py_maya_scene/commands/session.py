@@ -10,10 +10,11 @@ import tempfile
 from typing import TYPE_CHECKING, Any
 
 from ..resolvers.file_attributes import maya_year
-from .flags import NOT_ENOUGH, check_flags, strings
+from .flags import COMMAND_ERROR, NOT_ENOUGH, check_flags, strings
 
 if TYPE_CHECKING:
     from ..models.scene import Scene
+    from .names import Names
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +175,7 @@ class Interface:
         self.popup = True
         self.materials = "immediate"
         self.up = "y"
+        self.joints = 1.0
         self.selecting = {
             "trackSelectionOrder": False,
             "selectTypeChangeAffectsActive": False,
@@ -195,6 +197,17 @@ class Interface:
         if axis == self.up:
             log.warning("%s-axis is already the Up-axis", axis.upper())
         self.up = axis
+        return None
+
+    def joint_display_scale(
+        self, args: tuple[Any, ...], flags: dict[str, Any]
+    ) -> float | None:
+        check_flags("jointDisplayScale", flags, ("query", "absolute"))
+        if flags.get("query"):
+            return self.joints
+        if len(args) != 1:
+            raise RuntimeError(NOT_ENOUGH)
+        self.joints = float(args[0])
         return None
 
     def select_pref(self, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
@@ -346,14 +359,15 @@ def _plugin_name(word: str) -> str:
 
 
 # What only the plugin itself tells
-_PLUGIN_DETAILS = ("path", "dependNode", "vendor", "command", "unloadOk")
+_PLUGIN_DETAILS = ("path", "vendor", "command", "unloadOk")
 
 
 def plugin_info(plugins: Plugins, args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
     """What a session knows of plugins once it read the file: those the file
     requires, and those `loadPlugin` added, loaded."""
     states = ("query", "loaded", "registered", "version", "listPlugins", "name")
-    handled = ("pluginsInUse", "edit", "remove", "autoload", *_PLUGIN_DETAILS)
+    handled = ("pluginsInUse", "dependNode", "edit", "remove", "autoload")
+    handled += _PLUGIN_DETAILS
     check_flags("pluginInfo", flags, (*states, *handled))
     if not (flags.get("query") or flags.get("edit")):
         raise RuntimeError("Plug-in path must be specified in create mode")
@@ -384,4 +398,59 @@ def plugin_info(plugins: Plugins, args: tuple[Any, ...], flags: dict[str, Any]) 
         raise RuntimeError("Invalid object or value:")
     if flags.get("version") and known is not None:
         return known.version
+    if flags.get("dependNode") and known is not None:
+        # The file names the types its nodes use, not every one
+        return list(known.node_types) or None
     raise NotImplementedError(f"pluginInfo query of {sorted(flags)}")
+
+
+def unknown_plugin(
+    plugins: Plugins, args: tuple[Any, ...], flags: dict[str, Any]
+) -> None:
+    """The plugins a session did not find. Those the file requires count as
+    loaded here, so there are none to list or to remove."""
+    handled = ("query", "list", "remove", "version", "nodeTypes", "dataTypes")
+    check_flags("unknownPlugin", flags, handled)
+    if flags.get("query"):
+        if set(flags) == {"query"}:
+            raise RuntimeError("Invalid flag for query.")
+        if flags.get("list"):
+            return None
+    elif not flags.get("remove"):
+        raise RuntimeError("Invalid flag for create.")
+    raise RuntimeError("No matching unknown plug-in.")
+
+
+def unknown_node(names: Names, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
+    """The plugin of a node whose type a session does not know. The file
+    names the type and the plugin of every node, so none is unknown here."""
+    handled = ("query", "plugin", "realClassName", "realClassTag")
+    check_flags("unknownNode", flags, handled)
+    words = strings(args)
+    if not words or not flags.get("query"):
+        raise RuntimeError(COMMAND_ERROR)
+    node, _ = names.one(words[0])
+    raise RuntimeError(f"Node '{names.name(node)}' is not an unknown node.")
+
+
+# The colour space the rules Maya starts with give files of these extensions
+_RAW_FILES = ("exr", "hdr", "tx")
+
+
+def color_space(path: str) -> str:
+    """The colour space a file gets by the rules Maya starts with."""
+    extension = path.rpartition(".")[2].lower()
+    return "Raw" if extension in _RAW_FILES else "sRGB"
+
+
+def file_rules(args: tuple[Any, ...], flags: dict[str, Any]) -> Any:
+    """What the rules Maya starts with give a file. Maya keeps the rules in
+    its preferences, not in the scene."""
+    check_flags(
+        "colorManagementFileRules", flags, ("evaluate", "restoreDefaults", "listRules")
+    )
+    if flags.get("listRules"):
+        return ["Default", *_RAW_FILES]
+    if "evaluate" in flags:
+        return color_space(str(flags["evaluate"]))
+    return None

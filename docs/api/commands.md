@@ -38,13 +38,18 @@ scene.save_as("edited.ma")
 | `setDrivenKeyframe` | `query` with `driver`, `currentDriver` or `driven` |
 | `listHistory` | `future`, `breadthFirst`, `pruneDagObjects`, `levels`, `leaf`, `interestLevel`, `allFuture`, `allConnections`, `groupLevels`, `historyAttr`, `fastIteration` |
 | `skinCluster` | `query` with `influence`, `weightedInfluence`, `geometry`, `maximumInfluences`, `normalizeWeights`, `dropoffRate`, `skinMethod` |
-| `skinPercent` | `query` with `value`, `transform` |
+| `skinPercent` | `query` with `value`, `transform`, `ignoreBelow` |
 | `percent` | `query` with `value`, of a cluster or a delta mush |
 | `polyEditUV` | `query` with `uValue`, `vValue` |
 | `arclen` | `constructionHistory` off |
 | `convertUnit` | `fromUnit`, `toUnit` |
+| `dagPose` | `query` with `bindPose`, `members`, `name` |
+| `unknownPlugin` | `query` with `list`, `version`, `nodeTypes`, `dataTypes`, and `remove` |
+| `unknownNode` | `query` with `plugin`, `realClassName`, `realClassTag` |
+| `allNodeTypes` | |
+| `colorManagementFileRules` | `evaluate`, `listRules`, and `restoreDefaults` |
 | `sound` | `query` with one of `offset`, `file`, `mute`, `sourceStart`, `sourceEnd`, `endTime`, `length`, `name` |
-| `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint` | `query` with `targetList`, `weightAliasList`, `maintainOffset`, `offset` |
+| `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint`, `normalConstraint`, `tangentConstraint`, `pointOnPolyConstraint` | `query` with `targetList`, `weightAliasList`, `maintainOffset`, `offset` |
 | `ikHandle` | `query` with `startJoint`, `endEffector`, `solver`, `jointList`, `sticky` |
 | `joint` | `query` with `position`, `absolute`, `relative`, `orientation`, `radius`, `scaleCompensate`, `degreeOfFreedom` |
 | `camera` | `query` with `aspectRatio`, `horizontalFilmAperture`, `verticalFilmAperture`, `horizontalFieldOfView`, `verticalFieldOfView`, `orthographic`, `nearClipPlane`, `farClipPlane`, `centerOfInterest`, `focalLength`, `lensSqueezeRatio`, `filmFit`, `overscan`, `horizontalFilmOffset`, `verticalFilmOffset`, `cameraScale`, `lockTransform`, `orthographicWidth`, `motionBlur`, `shutterAngle`, `panZoomEnabled`, `horizontalPan`, `verticalPan`, `zoom`, `horizontalShake`, `startupCamera` |
@@ -111,7 +116,8 @@ scene.save_as("edited.ma")
 | `selectKey` | `time`, `float`, `index`, `attribute`, `addTo`, `toggle`, `remove`, `replace`, `clear`, `keyframe`, `shape` |
 | `copyKey` | `time`, `float`, `index`, `attribute`, `animation`, `selected`, `option` `keys` or `curve`, `controlPoints`, `shape`, `hierarchy` none |
 | `pasteKey` | `time`, `attribute`, `option` `insert`, `replace`, `replaceCompletely` or `merge`, `timeOffset`, `valueOffset`, `copies`, `connect` |
-| `filterCurve` | `filter` euler, `startTime`, `endTime` |
+| `filterCurve` | `filter` euler or simplify, `startTime`, `endTime`, `tolerance`, `timeTolerance`, `minTimeStep`, `maxTimeStep` |
+| `snapKey` | `timeMultiple`, `valueMultiple`, `time`, `float`, `index`, `attribute`, `shape` |
 | `keyTangent` | `edit` with `time`, `float`, `index`, `inTangentType`, `outTangentType`, `inAngle`, `outAngle`, `inWeight`, `outWeight`, `absolute`, `lock`, `weightLock`, `weightedTangents`, `attribute`, `animation`, `selected`, `stepAttributes`, and `global` with `inTangentType` and `outTangentType`, `shape` |
 | `setDrivenKeyframe` | `currentDriver` or `driver`, `driverValue`, `value`, `inTangentType`, `outTangentType`, `attribute` |
 | `setInfinity` | `preInfinite`, `postInfinite`, `query`, `attribute`, `shape` |
@@ -171,17 +177,20 @@ scene.save_as("edited.ma")
 | `transformLimits` | `translationX`, `translationY`, `translationZ`, `rotationX`, `rotationY`, `rotationZ`, `scaleX`, `scaleY`, `scaleZ`, `enableTranslationX`, `enableTranslationY`, `enableTranslationZ`, `enableRotationX`, `enableRotationY`, `enableRotationZ`, `enableScaleX`, `enableScaleY`, `enableScaleZ` |
 | `skinPercent` | `transformValue`, `relative`, `zeroRemainingInfluences`, `normalize`, `pruneWeights` |
 | `skinCluster` | `edit` with `addInfluence`, `removeInfluence`, `weight` 0, `lockWeights`, `forceNormalizeWeights`, `influence` with `dropoffRate`, `obeyMaxInfluences`, `unbind`, `unbindKeepHistory`, `recacheBindMatrices`, `selectInfluenceVerts`, `addToSelection`, and a mesh with no history bound to joints with `toSelectedBones`, `name`, `maximumInfluences`, `dropoffRate`, `bindMethod` 0 or 1, `normalizeWeights` 1, `obeyMaxInfluences`, `weightDistribution` 0, `removeUnusedInfluence` off, `skinMethod`, `ignoreBindPose` |
-| `blendShape` | a mesh with `name`, `origin`, `topologyCheck`, `frontOfChain`, `after`, `parallel`, `automatic`, `inBetween`, and `edit` with `geometry`, `remove`, `resetTargetDelta`, `weight`, `target`, `inBetween` and `inBetweenType` for one between |
+| `blendShape` | a mesh with `name`, `origin`, `topologyCheck`, `frontOfChain`, `after`, `parallel`, `automatic`, `inBetween`, and `edit` with `geometry`, `remove`, `resetTargetDelta`, `weight`, `target`, `inBetween` and `inBetweenType` for one between, `tangentSpace`, and `flipTarget` with `symmetryAxis`, `symmetrySpace` |
+| `sculptTarget` | `edit` with `target`, `regenerate`, `inbetweenWeight` |
 | `cluster` | meshes, curves, surfaces and lattices, some of their points, or nothing, with `name`, `relative`, `envelope`, `ignoreSelected`, `weightedNode`, and `edit` with `geometry`, `envelope` |
 | `percent` | a cluster or a delta mush and vertices, with `value`, `addPercent`, `multiplyPercent` |
 | `lattice` | a mesh, a curve, a surface, some of its points, or nothing, with `name`, `divisions`, `ldivisions`, `objectCentered`, `outsideLattice`, `ignoreSelected`, `scale`, `rotation` |
 | `reorderDeformers` | two deformers of one mesh's chain and the mesh |
 | `deltaMush` | shapes, their points or what is above them, with `name`, `smoothingIterations`, `smoothingStep`, `pinBorderVertices` |
 | `deformer` | `type` deltaMush on what `deltaMush` takes, with `name` `ignoreSelected` and the flags of `deltaMush`, and `edit` with `geometry` and `remove`, `query` with `geometry` and `geometryIndices` |
-| `copySkinWeights` | `sourceSkin` and `destinationSkin` or two meshes, `noMirror`, or one skin with `mirrorMode` and `mirrorInverse`, `surfaceAssociation` closestPoint or closestComponent, `influenceAssociation`, `normalize`, between meshes whose points are in the same places |
+| `copySkinWeights` | `sourceSkin` and `destinationSkin` or two meshes, `noMirror`, or one skin with `mirrorMode` and `mirrorInverse`, `surfaceAssociation` closestPoint or closestComponent, `influenceAssociation`, `normalize`, `uvSpace` |
 | `polyColorPerVertex` | `colorRGB`, `alpha`, `remove`, `notUndoable`, on a mesh with no history or some of its vertices |
 | `polyPlane` | `name`, `width`, `height`, `subdivisionsX`, `subdivisionsY`, `subdivisionsWidth`, `subdivisionsHeight`, `axis`, `createUVs` 1 or 2, `constructionHistory` |
 | `polyCube` | `name`, `width`, `height`, `depth`, `subdivisionsX`, `subdivisionsY`, `subdivisionsZ`, `subdivisionsWidth`, `subdivisionsHeight`, `subdivisionsDepth`, `axis`, `createUVs` 0 to 4, `constructionHistory` |
+| `polyCylinder`, `polyCone` | `name`, `radius`, `height`, `axis`, `subdivisionsX` or `subdivisionsAxis`, `subdivisionsY` or `subdivisionsHeight`, `subdivisionsZ`, `subdivisionsCaps`, `roundCap` off, `createUVs`, `constructionHistory` |
+| `nurbsPlane`, `cylinder` | `name`, `axis`, `pivot`, `degree`, `constructionHistory`, `width`, `lengthRatio`, `patchesU`, `patchesV` of a plane, `radius`, `heightRatio`, `sections`, `spans` of a cylinder |
 | `polySphere` | `name`, `radius`, `subdivisionsX`, `subdivisionsY`, `subdivisionsAxis`, `subdivisionsHeight`, `axis`, `createUVs` 0 to 2, `constructionHistory` |
 | `circle` | `name`, `radius`, `normal`, `normalX`, `normalY`, `normalZ`, `center`, `centerX`, `centerY`, `centerZ`, `sections`, `degree` 1 or 3, `constructionHistory` |
 | `ikHandle` | `startJoint`, `endEffector`, `name`, `solver` `ikRPsolver` or `ikSCsolver`, `sticky`, `priority`, `weight`, `positionWeight`, `setupForRPsolver`, `snapHandleToEffector`, and `edit` with those values, `name`, `enableHandles`, `disableHandles` |
@@ -205,7 +214,9 @@ scene.save_as("edited.ma")
 | `polySelectSp` | `loop`, `ring`, and `query` |
 | `polySelectConstraint` | `mode` 0 or 3, `type`, `where`, `size`, `order`, `orderbound`, `length`, `lengthbound`, `disable` |
 | `polyEditUV` | `uValue`, `vValue`, `angle`, `scaleU`, `scaleV`, `pivotU`, `pivotV`, `relative`, `uvSetName`, on a mesh with no history |
-| `polyMoveVertex` | `localTranslateZ` with `constructionHistory` off |
+| `polyMoveVertex` | `localTranslateZ`, or `scale`, `scaleX`, `scaleY`, `scaleZ`, with `constructionHistory` off |
+| `transferAttributes` | `transferPositions`, `transferUVs`, `transferNormals`, `transferColors`, `sampleSpace`, `sourceUvSpace`, `targetUvSpace`, `sourceUvSet`, `targetUvSet`, `sourceColorSet`, `targetColorSet`, `searchMethod`, `flipUVs`, `colorBorders`, `name` |
+| `bakePartialHistory` | `prePostDeformers`, `preDeformers` |
 | `reverseCurve`, `closeCurve` | `replaceOriginal`, `constructionHistory`, and `preserveShape` off to close a curve |
 | `reverseSurface` | `direction`, `replaceOriginal`, `constructionHistory` |
 | `attachCurve` | `name`, `replaceOriginal`, `method` 0, `keepMultipleKnots`, with `constructionHistory` off, as the ones below |
@@ -219,9 +230,18 @@ scene.save_as("edited.ma")
 | `aliasAttr` | an alias and a plug, `remove` |
 | `matchTransform` | `position`, `rotation`, `scale`, `pivots`, `rotatePivot`, `scalePivot`, and some axes of the first three (`positionX`, `rotationY`) |
 | `unloadPlugin` | `force` |
-| `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint` | `name`, `weight`, `maintainOffset`, `offset`, `skip`, `skipTranslate`, `skipRotate`, and `edit` with `weight`, `remove`, or `offset` of a point or an orient constraint |
-| `aimConstraint` | also `aimVector`, `upVector`, `worldUpVector`, `worldUpType`, `worldUpObject` |
+| `parentConstraint`, `pointConstraint`, `orientConstraint`, `aimConstraint`, `scaleConstraint`, `poleVectorConstraint` | `name`, `weight`, `maintainOffset`, `offset`, `skip`, `skipTranslate`, `skipRotate`, and `edit` with `weight`, `remove`, or `offset` of a point or an orient constraint. The selection with no node named |
+| `normalConstraint`, `tangentConstraint`, `pointOnPolyConstraint` | `name`, `weight`, and `edit` with `weight`, `remove`. `maintainOffset`, `offset` and `skip` of `pointOnPolyConstraint` |
+| `aimConstraint`, `normalConstraint`, `tangentConstraint` | also `aimVector`, `upVector`, `worldUpVector`, `worldUpType`, `worldUpObject` |
 | `camera` | `name`, `edit`, `filmFit`, `overscan`, `horizontalFilmOffset`, `verticalFilmOffset`, `lockTransform`, `cameraScale`, `focalLength`, `horizontalFilmAperture`, `verticalFilmAperture`, `nearClipPlane`, `farClipPlane`, `orthographic`, `orthographicWidth`, `centerOfInterest`, `lensSqueezeRatio`, `motionBlur`, `shutterAngle`, `panZoomEnabled`, `horizontalPan`, `verticalPan`, `zoom`, `horizontalShake`, `verticalShake`, `filmTranslateH`, `filmTranslateV`, `filmRollValue`, `displayFilmGate`, `displayResolution`, `displayGateMask`, `displaySafeAction` |
+| `imagePlane` | `name`, `camera`, `fileName`, `width`, `height`, `lookThrough`, `showInAllViews` |
+| `dagPose` | `save` with `name`, `bindPose`, `selection` |
+| `polyOptions` | `colorShadedDisplay`, `colorMaterialChannel`, `materialBlend`, and their `query` |
+| `toggle` | `template`, `localAxis`, `controlVertex`, `editPoint`, `hull`, `state`, and `query` |
+| `jointDisplayScale` | a number, `absolute`, and `query` |
+| `makePaintable` | `attrType`, `uiName`, `shapeMode`, `altAttribute`, `activate`, `activateAll`, `remove`, `clearAll`, and `query` |
+| `dgeval` | `verbose` |
+| `CenterPivot`, `DeleteHistory`, `CreateCluster` | the commands of Maya's menus, on the nodes selected |
 
 ## Reference
 

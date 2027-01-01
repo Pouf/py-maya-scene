@@ -49,7 +49,8 @@ def points_stored(
         return partial(_tweak_mesh, wiring, shape, geometry, moves, placed)
     if has_history(wiring, shape):
         return partial(_tweak_points, wiring, shape, geometry, moves)
-    if shape.attr("cp")._element_indices():
+    kept = shape.attr("cp")
+    if kept._element_indices() or _drivers(wiring, kept):
         raise NotImplementedError(f"{name}, which has tweaks")
     if isinstance(geometry, geo.NurbsSurface) and geometry.trim != b"N":
         raise NotImplementedError(f"{name}, which is trimmed")
@@ -140,7 +141,7 @@ def _tweak_points(
     places in its own space, in centimetres, as tweaks on top of what the
     history makes."""
     linear = shape.scene.units.size("linear")
-    places = points_of(shape, geometry)
+    places = points_of(wiring, shape, geometry)
     had = tweaks(shape)
     for index, new in moves.items():
         tweak = list(had.get(index, (0.0, 0.0, 0.0)))
@@ -277,7 +278,7 @@ def _set_points(
     shape = multi.node
     if shape.type != "mesh" and not has_history(wiring, shape):
         geometry = stored(wiring, shape)
-        found = points_of(shape, geometry)
+        found = points_of(wiring, shape, geometry)
         name = f"setAttr on {multi}"
         if max(numbers) >= len(found):
             raise NotImplementedError(f"{name}, past its points")

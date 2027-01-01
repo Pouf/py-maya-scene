@@ -306,7 +306,7 @@ def _rename_one(
                 if new_value != value:
                     writes.append(partial(record.set_value, new_value))
     if moved:
-        stored = None if under is None else scene._stored_name(under, under.path)
+        stored = None if under is None else scene._parent_name(under)
         writes.append(partial(node._record.set_parent_name, stored))
     else:
         writes.append(partial(node._record.set_name, new_name))

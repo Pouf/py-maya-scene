@@ -19,6 +19,7 @@ from . import layers
 from .attributes import _drivers
 from .components import is_component
 from .connections import CONVERSIONS, before_conversion, instanced
+from .creators import Created
 from .curves import curves_of
 from .edits import (
     _kept,
@@ -43,7 +44,6 @@ from .nodes import (
     obj_exists,
     owner,
 )
-from .primitives import Created
 
 if TYPE_CHECKING:
     from typing import Container
@@ -253,6 +253,14 @@ def _delete_history(scene: Scene, wiring: Wiring, args: tuple[Any, ...]) -> None
         skinned = any(maker.type == "skinCluster" for maker in given.makers)
         if skinned and shape.type == "mesh":
             _unlock(shape.parent)
+    for node in gone:
+        if node.type == "wire":
+            # The curves it finds at rest stay, as they do not when it is deleted
+            rests = []
+            for position, _, destination in wiring.entries(node):
+                if root_name(destination.attribute) in ("bw", "baseWire"):
+                    rests.append(position)
+            wiring.cut(rests)
     if gone:
         delete(scene, wiring, tuple(names.name(node) for node in gone), {})
 
@@ -366,6 +374,8 @@ def drop_groups(node: Node, elements: set[str]) -> None:
 _HANDLED = {
     "cluster": ("x", "clusterXforms"),
     "ffd": ("dlp", "deformedLatticePoints"),
+    "nonLinear": ("ma", "matrix"),
+    "softMod": ("ma", "matrix", "x", "softModXforms"),
 }
 
 
@@ -466,6 +476,14 @@ class _Removal:
                     return True
         return False
 
+    def _base_wire(self, curve: Node) -> bool:
+        """Whether a curve is where a wire that goes finds one at rest."""
+        for position, source, destination in self.wiring.entries(curve):
+            if position in self.cut and source.node is curve:
+                if destination.node.type == "wire":
+                    return root_name(destination.attribute) in ("bw", "baseWire")
+        return False
+
     def _bypassed(self, node: Node) -> bool:
         """Whether a node gives its geometry to a deformer that goes, whose
         own goes to a node that stays."""
@@ -559,12 +577,15 @@ class _Removal:
             return self._cuts(node, ("hsj", "hee", "hsv"), True)
         if node.type == "reference":
             return False
-        inputs = outputs = members = targets = joints = 0
+        if node.type == "nurbsCurve":
+            return lost_output and self._base_wire(node)
+        inputs = outputs = members = targets = joints = curves = shapes = 0
         for position, source, destination in self.wiring.entries(node):
             if position in self.cut or source.node is destination.node:
                 continue
             if source.node is node:
                 outputs += 1
+                shapes += root_name(source.attribute) in ("og", "outputGeometry")
                 continue
             inputs += 1
             if makes_member(source, destination):
@@ -574,6 +595,8 @@ class _Removal:
                 targets += 1
             elif root in ("m", "ma"):
                 joints += 1
+            elif root in ("dw", "deformedWire"):
+                curves += 1
         chain = type_chain(node.type, scene.version)
         if "animBlendNodeBase" in chain:
             # The blend node of an animation layer goes with the plug it
@@ -595,8 +618,14 @@ class _Removal:
                 return True
             # It stays while it holds a joint, with no geometry too
             lost_input = False
+        if node.type == "wire" and lost_input and not curves:
+            if self._cuts(node, ("dw", "deformedWire"), True):
+                return True
+        if node.type == "nonLinear" and lost_output and not shapes:
+            # What it gives its handle does not keep it
+            return True
         if node.type in _HANDLED and lost_input:
-            # A cluster goes with its handle, a lattice deformer with its lattice
+            # A deformer goes with its handle or its lattice
             if self._cuts(node, _HANDLED[node.type], True):
                 return True
         if node.type in ("lattice", "baseLattice") and lost_output:
@@ -891,6 +920,11 @@ def asked(
         node, _ = owner(names, node_name, attribute)
         targets += _around(wiring, node, word, flags)
     return targets, cuts
+
+
+def check_delete(wiring: Wiring, nodes: list[Node]) -> None:
+    """Raise what `delete` of nodes outside the DAG refuses."""
+    _plan(wiring.names.scene, wiring, [(node, node.name) for node in nodes], True)
 
 
 def delete(

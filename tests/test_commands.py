@@ -39,6 +39,7 @@ UNORDERED = (
     "editDisplayLayerMembers",
     "listHistory",
     "filePathEditor",
+    "uvLink",
 )
 # Maya gives the data type of an added compound twice in a `.mb` file, once
 # in a `.ma` one
@@ -119,18 +120,29 @@ def _flags(call: dict[str, Any]) -> dict[str, Any]:
     return flags
 
 
+def _unexpanded(text: str) -> str:
+    return text.replace(os.environ["PY_MAYA_EXPORTS"], "$PY_MAYA_EXPORTS")
+
+
 def _answer(scene: py_maya_scene.Scene, call: dict[str, Any]) -> tuple[str, Any]:
     """What `scene.cmds` answers the call: its result, the class and the text
     of what it raises, or `todo` for a command or a flag not handled yet."""
     method = getattr(scene.cmds, call["command"], None)
     if method is None:
         return "todo", None
+    flags = _flags(call)
+    files = call["command"] == "deformerWeights" and "path" in flags
+    if files:
+        # The one command that takes no variable in a path
+        flags["path"] = os.path.expandvars(flags["path"])
     try:
-        return "result", method(*call["args"], **_flags(call))
+        got = method(*call["args"], **flags)
+        return "result", _unexpanded(got) if files else got
     except NotImplementedError:
         return "todo", None
     except (RuntimeError, ValueError, TypeError) as error:
-        return "error", [type(error).__name__, str(error)]
+        text = _unexpanded(str(error)) if files else str(error)
+        return "error", [type(error).__name__, text]
 
 
 def _groups(values: list[Any], size: int) -> list[str]:
@@ -180,8 +192,8 @@ MOVING = (
     "filterCurve",
 )
 ZERO = re.compile(r"-0\.0(?![0-9e])")
-# Skin weights Maya spreads over influences in another order of operations
-WEIGHING = ("skinPercent", "skinCluster", "expression")
+# Weights, times and sizes Maya works out in another order of operations
+WEIGHING = ("skinPercent", "skinCluster", "expression", "shot", "imagePlane")
 
 
 def _moving(call: dict[str, Any]) -> bool:
@@ -766,6 +778,8 @@ LOOSE = (
     "polyUnite",
     "rebuildCurve",
 )
+# Constraints that aim by normals in 32 bit floats
+AIMED = ("normalConstraint", "pointOnPolyConstraint", "tangentConstraint")
 
 
 def _differing(
@@ -794,10 +808,13 @@ def _differing(
             # Pivots at the center of a box, the points of spheres and those of
             # frozen, moved or deformed shapes come from 32 bit float math Maya
             # rounds otherwise
-            close = 1e-6
+            close = max(close, 1e-6)
+        if call["command"] in AIMED:
+            close = 1e-5
         if call["command"] == "skinCluster" and call["args"]:
             # So do weights by the distance to a joint
             weighed = weighed or not {"query", "edit"} & set(call["flags"])
+        weighed = weighed or call["command"] == "copySkinWeights"
     # Selecting a set selects its members, in an order files do not give
     members = False
     for call in calls:
@@ -1727,7 +1744,7 @@ def test_refused_edits_write_nothing() -> None:
         ("rig", "duplicate", ("body",), {"upstreamNodes": True}),
         ("points", "createDisplayLayer", ("nope",), {"name": "broken"}),
         ("rig", "aimConstraint", ("leader", "limited"), {"worldUpType": "object"}),
-        ("rig", "blendShape", ("bump", "blob"), {"tangentSpace": True}),
+        ("rig", "blendShape", ("bump", "blob"), {"parallel": True}),
         (
             "rig",
             "skinCluster",
@@ -1873,3 +1890,18 @@ def test_matrix_answers_are_copies() -> None:
     before = cmds.getAttr("chain.matrixSum")
     before[12] = 99.0
     assert cmds.getAttr("chain.matrixSum")[12] == 0
+
+
+def test_first_target_adds_the_attribute_of_the_aliases(tmp_path: Path) -> None:
+    """A blend shape made with no target gets the attribute that holds its
+    aliases with its first one, without which Maya stops reading a `.ma`."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "points.ma")
+    for name in ("base", "aim"):
+        scene.cmds.polyPlane(name=name, constructionHistory=False)
+    scene.cmds.blendShape("base", name="blend")
+    scene.cmds.blendShape("blend", edit=True, target=["base", 0, "aim", 1])
+    path = tmp_path / "targets.ma"
+    scene.save_as(path)
+    record = path.read_text(encoding="utf-8").split('-n "blend"')[1]
+    record = record.split("createNode")[0]
+    assert record.index('addAttr -ci true -h true -sn "aal"') < record.index('".aal"')

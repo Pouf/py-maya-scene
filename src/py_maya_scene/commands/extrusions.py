@@ -390,7 +390,10 @@ def extrude_edges(
         edge = draft.edges[number]
         rows.grow(edge.start)
         rows.grow(edge.end)
-        along = unit(between(draft.points[edge.start], draft.points[edge.end]))
+        along = between(draft.points[edge.start], draft.points[edge.end])
+        if offset and not any(along):
+            raise NotImplementedError("an offset of an edge of no length")
+        along = look(along)
         total = _look_of(users[number], vectors)
         if dot(total, total) < 1e-12:
             raise NotImplementedError(
@@ -424,20 +427,26 @@ def extrude_edges(
 
 
 def _check_borders(draft: Draft) -> None:
-    """Refuse a soft border edge that starts where no other border edge is,
-    which Maya hardens or not."""
+    """Refuse a soft border edge that starts where no other border edge is or
+    where another one starts, which Maya hardens or not."""
     users = draft.users()
     touching: dict[int, int] = {}
+    starting: dict[int, int] = {}
     for edge, faces in zip(draft.edges, users):
         if len(faces) == 1:
             for vertex in (edge.start, edge.end):
                 touching[vertex] = touching.get(vertex, 0) + 1
+    for corner in draft.corners():
+        if len(users[corner.edge]) == 1:
+            vertex = draft.start(corner)
+            starting[vertex] = starting.get(vertex, 0) + 1
     for face in draft.faces:
         for corner in face.loops[0]:
             edge = draft.edges[corner.edge]
             if edge.source < 0 or edge.hard or len(users[corner.edge]) != 1:
                 continue
-            if touching[draft.start(corner)] == 1:
+            vertex = draft.start(corner)
+            if touching[vertex] == 1 or starting[vertex] > 1:
                 raise NotImplementedError("an extrusion that leaves an open border")
 
 

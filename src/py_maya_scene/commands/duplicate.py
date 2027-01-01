@@ -24,7 +24,7 @@ from .edits import (
     resolved_name,
 )
 from .flags import NOT_ENOUGH, check_flags, strings
-from .geometry import history, keep_made, keep_tags, own_tags
+from .geometry import TWEAKS, has_history, history, keep_made, keep_tags, own_tags
 from .names import in_namespace
 from .node_edits import (
     ONLY_TRANSFORMS,
@@ -40,10 +40,11 @@ from .transforms import PIVOT_NAMES
 if TYPE_CHECKING:
     from ..models.node import Node
     from ..models.scene import Scene
+    from ..storage.base import NodeRecord
     from .connections import Wiring
+    from .creators import Created
     from .geometry import History
     from .names import Names
-    from .primitives import Created
 
 log = logging.getLogger(__name__)
 
@@ -106,8 +107,29 @@ def _driven(wiring: Wiring, node: Node, waiting: bool = False) -> list[tuple[str
         spec = plug.spec
         if spec is not None and spec.storable:
             if plug._is_numeric() or spec.kind == "string":
-                found.append((plug.name, resolved(wiring, plug)))
+                if plug._path[0][0] != TWEAKS.get(node.type):
+                    found.append((plug.name, resolved(wiring, plug)))
+                elif node.type != "mesh" and not has_history(wiring, node):
+                    raise NotImplementedError(f"{plug}, a point connections place")
     return found
+
+
+def give_unlocked(
+    copy: Node, form: NodeRecord, driven: list[tuple[str, Any]], shown: bool = True
+) -> None:
+    """Give a node what another one stores and is given without its locks, nor
+    with `shown` off what it says of the channel box."""
+    copy.scene._copy_records(copy, form)
+    for record in copy._record.attributes():
+        locked, keyable, listed = record.flags
+        if locked or (not shown and (keyable, listed) != (None, None)):
+            record.set_flags(RecordFlags(False, None, None))
+    copy._forget_attributes()
+    for plug, value in driven:
+        copy.attr(plug)._write(value)
+
+
+_LAYERS = ("displayLayer", "renderLayer")
 
 
 def _locked_links(scene: Scene, node: Node) -> list[str]:
@@ -133,7 +155,7 @@ def _feeding(wiring: Wiring, node: Node, given: History | None) -> _Fed:
         joint = node.type == "joint" and instanced(destination) == "is"
         # A copy of a set is empty
         member = destination.attribute.partition("[")[0] in ("gn", "dnsm")
-        if source.node.type != "displayLayer" and not joint and not member:
+        if source.node.type not in _LAYERS and not joint and not member:
             sources.append((source, destination))
     tags: list[tuple[str, list[str]]] = []
     if given is not None:
@@ -220,10 +242,10 @@ def _feed(
         connect_attr(scene, wiring, (plug, f"{name}.{destination.attribute}"), {})
 
 
-def _join_layer(scene: Scene, wiring: Wiring, original: Node, name: str) -> None:
-    """Put the copy of a node in the display layer of the node."""
+def _join_layers(scene: Scene, wiring: Wiring, original: Node, name: str) -> None:
+    """Put the copy of a node in the layers of the node."""
     for source, destination in _inputs(wiring, original):
-        if source.node.type == "displayLayer":
+        if source.node.type in _LAYERS:
             layer = f"{wiring.names.name(source.node)}.{source.attribute}"
             connect_attr(scene, wiring, (layer, f"{name}.{destination.attribute}"), {})
 
@@ -334,7 +356,7 @@ def duplicate(
         if node.name in defaults or node.type == "lightLinker":
             internal.append(node.name)
             continue
-        layered = node.type in ("displayLayer", "renderLayer")
+        layered = node.type in _LAYERS
         if layered and wiring.driver(node, "id", "identification") is not None:
             raise NotImplementedError(f"duplicate of the layer {word}")
         asked.append(node)
@@ -444,7 +466,7 @@ def duplicate(
             copy.attr(plug).locked = True
         _join_sets(scene, wiring, original, names.name(copy))
         copy_groups(wiring, original, copy)
-        _join_layer(scene, wiring, original, names.name(copy))
+        _join_layers(scene, wiring, original, names.name(copy))
         _join_joint(scene, wiring, original, copy)
     for original, copy in joined:
         _join_lists(wiring, original, names.name(copy), fed)
@@ -581,13 +603,7 @@ def instance(
                     _join_sets(scene, wiring, root, path)
             continue
         holder = scene._create_node(root.type, name, root.parent)
-        scene._copy_records(holder, form)
-        for record in holder._record.attributes():
-            if record.flags.locked:
-                record.set_flags(RecordFlags(False, None, None))
-        holder._forget_attributes()
-        for plug, value in driven:
-            holder.attr(plug)._write(value)
+        give_unlocked(holder, form, driven)
         made.append(holder)
         named = asked[position]
         if named is root:

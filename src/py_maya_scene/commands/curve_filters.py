@@ -1,9 +1,12 @@
-"""`filterCurve`, the Euler filter."""
+"""`filterCurve`, the Euler filter and the one that leaves out keys."""
 
 from __future__ import annotations
 
+import logging
+from bisect import bisect_left, bisect_right
 from typing import TYPE_CHECKING, Any
 
+from ..resolvers.file_attributes import maya_year
 from ..units import round_half_away, scene_value
 from .animx import evaluate
 from .attributes import resolved
@@ -17,13 +20,25 @@ if TYPE_CHECKING:
     from ..models.node import Node
     from .connections import Wiring
 
+log = logging.getLogger(__name__)
+
 _AXES = ("rotateX", "rotateY", "rotateZ")
+# What the simplify filter takes, in seconds but the tolerance, a share of the
+# values the keys span
+_SIMPLIFIED = {
+    "tolerance": 0.001,
+    "timeTolerance": 0.0,
+    "minTimeStep": 0.0,
+    "maxTimeStep": 3600.0,
+}
 
 
 def _turned(wiring: Wiring, curve: Curve) -> tuple[Node, int] | None:
     """The node a curve turns and the axis, None for a curve that turns none."""
     _, driven = wiring.ends(curve.node)
-    if not curve.timed or len(driven) > 1:
+    if not curve.timed:
+        return None
+    if len(driven) > 1:
         raise NotImplementedError(f"filterCurve of {curve.name}")
     if not driven or not curve.node.type.endswith("A"):
         return None
@@ -91,16 +106,124 @@ def _nearest(times: list[float], when: float) -> int:
     return min(range(len(times)), key=lambda index: (abs(times[index] - when), -index))
 
 
-def filter_curve(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> int:
-    """Take the jumps out of the rotations the curves key. Returns how many
-    curves the words name."""
-    check_flags("filterCurve", flags, ("filter", "startTime", "endTime"))
-    if flags.get("filter", "euler") != "euler":
-        raise NotImplementedError(f"filterCurve -filter {flags['filter']}")
-    curves = curves_of(wiring, strings(args), unlocked=True)
+def _simplified(times: list[float], values: list[float], flags: dict[str, Any]) -> Any:
+    """The places of the keys a curve keeps its shape with, the first, the
+    last and those past which the line from the key kept before leaves the
+    tolerance."""
+    given = {}
+    for flag, default in _SIMPLIFIED.items():
+        given[flag] = default if flags.get(flag) is None else float(flags[flag])
+    reach = abs((max(values) - min(values)) * given["tolerance"])
+    apart = given["timeTolerance"]
+    last = len(times) - 1
+    kept = [0]
+    # The first key passed over as too near the next one
+    passed = None
+    for place in range(1, last):
+        when, after = times[place], times[place + 1]
+        if when == after:
+            continue
+        if apart > after - when:
+            if passed is None:
+                passed = when
+                continue
+            if apart > when - passed:
+                continue
+        passed = None
+        start = kept[-1]
+        span, whole = when - times[start], after - times[start]
+        if span < given["minTimeStep"]:
+            continue
+        if whole <= given["maxTimeStep"]:
+            risen = values[place] - values[start]
+            slope = (values[place + 1] - values[start]) / whole
+            if (
+                (risen - reach) * (1.0 / span)
+                <= slope
+                <= (risen + reach) * (1.0 / span)
+            ):
+                continue
+        kept.append(place)
+    return kept + [last] if last else kept
+
+
+def _simplify(wiring: Wiring, curve: Curve, flags: dict[str, Any], new: Any) -> None:
+    """Leave out the keys in a range that the shape of a curve does without.
+    Maya makes the others again with the tangents of new keys."""
+    low, high = flags.get("startTime"), flags.get("endTime")
+    if low is not None and high is not None:
+        if low == high:
+            raise NotImplementedError("filterCurve -filter simplify at one time")
+        low, high = min(low, high), max(low, high)
+    first, end = 0, len(curve.inputs)
+    if low is not None:
+        first = bisect_left(curve.inputs, curve.on_tick(low))
+    if high is not None:
+        end = bisect_right(curve.inputs, curve.on_tick(high))
+    if first >= end:
+        raise RuntimeError("Cannot simplify as no keys were found in the time range")
+    times = [given / curve.fps for given in curve.inputs[first:end]]
+    kept = [first + i for i in _simplified(times, curve.values[first:end], flags)]
+    left = list(range(first, first + len(kept)))
+    if curve.node.attr("ktv").locked:
+        left = list(range(first, end))
+        wiring.selected_keys.set(curve.node, left)
+        return
+    keys = Keys(curve.node)
+    for place in kept:
+        keys.codes[place] = list(new)
+        keys.locks[place] = True
+        keys.weight_locks[place] = keys.breakdowns[place] = False
+        keys.fixed[place] = [(1.0, 0.0), (1.0, 0.0)]
+        keys.before[place] = -1
+    keys.touch(kept)
+    keys.remove(sorted(set(range(first, end)) - set(kept)))
+    keys.write(wiring)
+    wiring.selected_keys.set(curve.node, left)
+
+
+def _of_time(wiring: Wiring, words: list[str], simple: bool) -> list[Curve]:
+    """The curves the words name, those Maya does not filter left out."""
+    curves = curves_of(wiring, words, unlocked=True)
+    driven = [curve for curve in curves if not curve.timed]
+    if not driven:
+        return curves
+    year = maya_year(wiring.names.scene.version)
+    if year < 2025 and (year > 2022 or simple):
+        # Maya 2022 crashes on the simplify filter
+        raise NotImplementedError(f"filterCurve of {driven[0].name}")
+    if year >= 2025:
+        for curve in driven:
+            log.warning(
+                f"Skipping curve {curve.name} because it isn't time-based and the "
+                "command only works on time-based curves."
+            )
+        curves = [curve for curve in curves if curve.timed]
+    return curves
+
+
+def filter_curve(
+    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any], new: tuple[int, int]
+) -> int:
+    """Take the jumps out of the rotations the curves key, or leave out the
+    keys they keep their shape without, with `new` the tangents of a new key.
+    Returns how many curves the words name."""
+    handled = ("filter", "startTime", "endTime", *_SIMPLIFIED)
+    check_flags("filterCurve", flags, handled)
+    kind = flags.get("filter", "euler")
+    if kind not in ("euler", "simplify"):
+        raise NotImplementedError(f"filterCurve -filter {kind}")
+    curves = _of_time(wiring, strings(args), kind == "simplify")
+    if curves:
+        wiring.selected_keys.clear()
+    if kind == "simplify":
+        for curve in curves:
+            if curve.inputs and not curve.node.is_referenced:
+                _simplify(wiring, curve, flags, new)
+        return len(curves)
     turned: dict[int, tuple[Node, dict[int, Keys]]] = {}
     for curve in curves:
-        if curve.node.is_referenced:
+        if curve.node.is_referenced or curve.node.attr("ktv").locked:
             # Maya leaves the curves of referenced files as they are
             continue
         found = _turned(wiring, curve)
@@ -115,7 +238,6 @@ def filter_curve(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
             if keys.touched:
                 keys.write(wiring)
     # Maya leaves the keys selected from the one nearest each end of the range
-    wiring.selected_keys.clear()
     for curve in curves:
         if curve.inputs:
             first, last = 0, len(curve.inputs) - 1

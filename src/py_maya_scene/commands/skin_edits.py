@@ -13,51 +13,64 @@ from typing import (
     Dict,
     Iterable,
     Mapping,
-    NamedTuple,
-    Sequence,
 )
 
-from ..binary.scene_chunks import Xform
+from ..binary.geometry import Mesh
 from ..resolvers.file_attributes import maya_year
 from .attributes import settable
+from .closest import Triangles, closest_vertices, flat, uv_places, vertex_places
 from .component_names import ranges
 from .components import holder_name, points_named
 from .connections import instanced
-from .deformer_edits import _deformer_name, deformed, deformers
+from .deformer_making import deformed, deformer_name, deformers_of
 from .edits import (
     _unwire,
     add_attr,
     connect_attr,
-    default_name,
     set_attr,
     set_free,
 )
 from .flags import COMMAND_ERROR, check_flags, several, strings
-from .geometry import POINTS, points, tweaks
+from .geometry import (
+    POINTS,
+    deformed_shapes,
+    points,
+    shaped,
+    shaped_mesh,
+    shown_tweaks,
+)
 from .ik_edits import _position
-from .node_edits import create_named
 from .node_removal import delete
 from .nodes import first_shape
+from .poses import (
+    bind_pose,
+    join,
+    joining,
+    member_of,
+    pose_of,
+    pose_plan,
+    posed,
+    stands,
+    xform_of,
+)
 from .rig import (
     SKIN_SETTINGS,
-    _all_weights,
     _shapes_of,
-    _sources,
     _value,
     _weighted,
+    all_weights,
     deformer_named,
     deformer_of,
     influence_of,
+    influences_of,
     matched,
     percent_skin,
 )
 from .transforms import (
     IDENTITY,
-    Placement,
     inverse,
     multiply,
     point,
-    rotation,
     world_matrix,
 )
 
@@ -71,7 +84,7 @@ log = logging.getLogger(__name__)
 Weights = Dict[int, float]
 
 
-def _store(node: Node, weights: dict[int, Weights]) -> None:
+def store_weights(node: Node, weights: dict[int, Weights]) -> None:
     lists = {}
     for vertex, by_index in weights.items():
         lists[vertex] = [(i, w) for i, w in sorted(by_index.items()) if w]
@@ -208,12 +221,12 @@ def _by_nearness(
     """The shares of influences by the inverse of the distance between the
     bound point and the bones of each joint where they were bound, for the
     nearest ones, as many as the skin cluster takes for a point."""
-    original = _original(wiring, node)
+    original = original_of(wiring, node)
     places_bound = wiring.once(
         original, "points", lambda: points(wiring, original, single=True)
     )
     here = point(list(places_bound[vertex]), node.attr("geomMatrix").value)
-    joints = _sources(wiring, node, "ma")
+    joints = influences_of(wiring, node)
     places = {}
     for index, joint in joints.items():
         places[joint] = inverse(node.attr(f"bindPreMatrix[{index}]").value)[12:15]
@@ -274,7 +287,7 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
     if node is None:
         raise RuntimeError("The skinCluster does not deform the selected component(s)")
     names = wiring.names
-    influences = _sources(wiring, node, "ma")
+    influences = influences_of(wiring, node)
     order = sorted(influences)
     locked = _locked(wiring, influences)
     mode = int(_value(wiring, node, "normalizeWeights"))
@@ -288,7 +301,7 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
         raise NotImplementedError("skinPercent moving weights with others set")
     if not flags:
         return
-    weights = _all_weights(node)
+    weights = all_weights(node)
     vertices = points_named(wiring, words[1:])
     bound: dict[int, Weights] = {}
     if flags.get("resetToDefault"):
@@ -331,7 +344,7 @@ def skin_percent(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -
                 raise NotImplementedError("skinPercent normalizing locked weights")
             current = _normalized(current)
         weights[vertex] = current
-    _store(node, weights)
+    store_weights(node, weights)
     for text in sorted(told):
         log.warning(text)
 
@@ -346,7 +359,7 @@ def _bind_again(
     """The weights a bind gives with the settings of a skin cluster, with
     other dropoff rates for some influences and another count of them, for
     the vertices given or all of them."""
-    influences = _sources(wiring, node, "ma")
+    influences = influences_of(wiring, node)
     if _locked(wiring, influences):
         raise NotImplementedError("the weights of a bind with locked weights")
     order = sorted(influences)
@@ -365,7 +378,7 @@ def _bind_again(
     method = _value(wiring, node, "bindMethod")
     if method not in (0, 1):
         raise NotImplementedError("the weights of a bind by another method")
-    original = _original(wiring, node)
+    original = original_of(wiring, node)
     found = _bind_weights(wiring, original, joints, rates, most, method == 1, vertices)
     weights = {}
     for vertex, shares in found.items():
@@ -375,12 +388,12 @@ def _bind_again(
 
 def force_normalize(wiring: Wiring, node: Node) -> None:
     """Weights of every vertex brought to a sum of 1."""
-    if _locked(wiring, _sources(wiring, node, "ma")):
+    if _locked(wiring, influences_of(wiring, node)):
         raise NotImplementedError("forceNormalizeWeights with locked weights")
-    weights = _all_weights(node)
+    weights = all_weights(node)
     for vertex, current in weights.items():
         weights[vertex] = _normalized(current, reciprocal=True)
-    _store(node, weights)
+    store_weights(node, weights)
 
 
 def skin_cluster_edit(
@@ -421,7 +434,7 @@ def skin_cluster_edit(
         )
     if "smoothWeights" in flags:
         raise NotImplementedError("skinCluster smoothing weights")
-    influences = _sources(wiring, node, "ma")
+    influences = influences_of(wiring, node)
     asked = None
     if "influence" in flags and not added:
         if "lockWeights" in flags or "dropoffRate" in flags:
@@ -486,7 +499,7 @@ def skin_cluster_edit(
         if joining or leaving:
             raise NotImplementedError("skinCluster changing influences and weights")
         weights = _bind_again(wiring, node, rates, None if most is None else int(most))
-        _store(node, weights)
+        store_weights(node, weights)
     for joint in leaving:
         _remove_influence(wiring, node, joint)
     weight = float(flags.get("weight", 0.0)) if joining else 0.0
@@ -536,7 +549,7 @@ def unbind(
     node = deformer_named(wiring(), args, "skinCluster")
     if not flags.get("unbind"):
         _check_settable(wiring(), node, ("nodeState",))
-    pose = _pose(wiring(), node)
+    pose = pose_of(wiring(), node)
     if pose is not None:
         for plug in wiring().ends(pose)[1]:
             if plug.node.type == "skinCluster" and plug.node is not node:
@@ -544,7 +557,7 @@ def unbind(
     holders = []
     for name in _shapes_of(wiring(), node) or []:
         shape, _ = names.one(name)
-        if deformers(wiring(), shape) != [node]:
+        if deformers_of(wiring(), shape) != [node]:
             raise NotImplementedError("skinCluster unbinding among other deformers")
         if shape.parent is not None:
             holders.append(shape.parent)
@@ -571,11 +584,11 @@ def influenced(
     node = deformer_named(wiring, args, "skinCluster")
     joints = [matched(names, name) for name in _listed(flags["selectInfluenceVerts"])]
     asked = set()
-    for index, joint in _sources(wiring, node, "ma").items():
+    for index, joint in influences_of(wiring, node).items():
         if joint in joints:
             asked.add(index)
     moved = []
-    for vertex, weights in sorted(_all_weights(node).items()):
+    for vertex, weights in sorted(all_weights(node).items()):
         if any(weights.get(index) for index in asked):
             moved.append(vertex)
     shapes = _shapes_of(wiring, node) or []
@@ -601,75 +614,19 @@ _DRIVEN = (
 )
 
 
-def _pose(wiring: Wiring, node: Node) -> Node | None:
-    """The bind pose of a skin cluster."""
-    source = wiring.driver(node, "bp")
-    return None if source is None else source.node
-
-
-def _member(wiring: Wiring, pose: Node, joint: Node) -> int | None:
-    for _, source, destination in wiring.entries(pose):
-        if source.node is joint and destination.node is pose:
-            attribute = destination.attribute
-            if attribute.startswith("m[") or attribute.startswith("members["):
-                return int(attribute.partition("[")[2].rstrip("]"))
-    return None
-
-
-def _quaternion(angles: Sequence[float]) -> tuple[float, ...]:
-    """A rotation in x, y, z order as a quaternion, x y z w."""
-    m = rotation(angles)
-    trace = m[0] + m[5] + m[10]
-    if trace <= -0.99:
-        raise NotImplementedError("a bind pose orientation near a half turn")
-    w = math.sqrt(1.0 + trace) / 2
-    return (
-        (m[6] - m[9]) / (4 * w),
-        (m[8] - m[2]) / (4 * w),
-        (m[1] - m[4]) / (4 * w),
-        w,
-    )
-
-
-def _xform(wiring: Wiring, joint: Node) -> Xform:
-    """What a bind pose keeps of a joint."""
-    placed = Placement(wiring, joint)
-    v = placed.values
-    orient = v.get("jointOrient", (0.0, 0.0, 0.0))
-    inverse_scale = v.get("inverseScale", (1.0, 1.0, 1.0))
-    compensates = joint.type == "joint" and bool(
-        _value(wiring, joint, "segmentScaleCompensate")
-    )
-    return Xform(
-        tuple(v["scale"]),
-        tuple(v["rotate"]),
-        placed.order,
-        tuple(v["translate"]),
-        tuple(v["shear"]),
-        tuple(v["scalePivot"]),
-        tuple(v["scalePivotTranslate"]),
-        tuple(v["rotatePivot"]),
-        tuple(v["rotatePivotTranslate"]),
-        _quaternion(v["rotateAxis"]),
-        _quaternion(orient),
-        tuple(inverse_scale),
-        compensates,
-    )
-
-
 def _add_influence(
     wiring: Wiring, node: Node, joint: Node, flags: dict[str, Any]
 ) -> None:
     """Connect a node into the next element of the skin cluster's multis,
     with its bind matrix and its `weight`, and add it to the bind pose."""
     scene = wiring.names.scene
-    influences = _sources(wiring, node, "ma")
+    influences = influences_of(wiring, node)
     # What can refuse comes before the joint is connected
-    pose = _pose(wiring, node)
-    joining = [] if pose is None else _joining(wiring, pose, [joint])
-    kept = [_xform(wiring, member) for member in joining]
-    for member in joining:
-        if _posed(wiring, member) and not _stands(
+    pose = pose_of(wiring, node)
+    members = [] if pose is None else joining(wiring, pose, [joint])
+    kept = [xform_of(wiring, member) for member in members]
+    for member in members:
+        if posed(wiring, member) and not stands(
             wiring, member, _value(wiring, member, "bindPose")
         ):
             raise NotImplementedError(f"addInfluence of {member.name} out of its pose")
@@ -678,7 +635,7 @@ def _add_influence(
     index = max(influences, default=-1) + 1
     weight = float(flags.get("weight", 0.0))
     if weight:
-        weights = _all_weights(node)
+        weights = all_weights(node)
         locked = flags.get("lockWeights")
         share = 1.0
         own = weight
@@ -690,11 +647,11 @@ def _add_influence(
             current = {i: w * share for i, w in current.items()}
             current[index] = own
             weights[vertex] = current
-        _store(node, weights)
+        store_weights(node, weights)
     skin = wiring.names.name(node)
     name = wiring.names.name(joint)
     if pose is not None:
-        _join(wiring, pose, joining, kept, influence=True)
+        join(wiring, pose, members, kept, [joint], influence=True)
     if joint.attr("lockInfluenceWeights").spec is None:
         _lockable(wiring, joint)
     for multi, plug in _DRIVEN:
@@ -704,71 +661,6 @@ def _add_influence(
     set_attr(wiring, (f"{skin}.dropoff[{index}]", rate), {})
     if flags.get("lockWeights"):
         set_attr(wiring, (f"{name}.lockInfluenceWeights", True), {})
-
-
-def _joining(wiring: Wiring, pose: Node | None, joints: list[Node]) -> list[Node]:
-    """The nodes a bind pose takes for joints, each after the nodes above
-    it, without those it has."""
-    members: list[Node] = []
-    for joint in joints:
-        above = [joint]
-        while above[-1].parent is not None:
-            above.append(above[-1].parent)
-        for node in reversed(above):
-            if node in members:
-                continue
-            if pose is None or _member(wiring, pose, node) is None:
-                members.append(node)
-    return members
-
-
-def _posed(wiring: Wiring, node: Node) -> bool:
-    """Whether a bind pose takes the matrix of a joint."""
-    for _, source, _ in wiring.entries(node):
-        if source.node is node and source.attribute == "bps":
-            return True
-    return False
-
-
-def _join(
-    wiring: Wiring,
-    pose: Node,
-    members: list[Node],
-    xforms: list[Xform],
-    influence: bool = False,
-) -> None:
-    """Add nodes to a bind pose, with what it keeps of each. For a new
-    `influence` Maya connects the bind pose of a joint that another pose
-    takes too, and the message of a parent that joins with it."""
-    names = wiring.names
-    scene = names.scene
-    pose_name = names.name(pose)
-    taken = list(pose.attr("members")._element_indices())
-    for _, _, destination in wiring.entries(pose):
-        if destination.node is pose and destination.attribute.startswith("m["):
-            taken.append(int(destination.attribute[2:].partition("]")[0]))
-    first = max(taken, default=-1) + 1
-    for member, (node, xform) in enumerate(zip(members, xforms), first):
-        name = names.name(node)
-        world = world_matrix(wiring, node, node.paths[0])
-        pose.attr(f"xformMatrix[{member}]")._store_data(xform)
-        plugs = (f"{name}.message", f"{pose_name}.members[{member}]")
-        connect_attr(scene, wiring, plugs, {})
-        posed = _posed(wiring, node) and not influence
-        if node.attr("bindPose").spec is None or posed:
-            # The pose holds the matrix of a node with no bind pose of its own,
-            # or whose own is that of another pose
-            pose.attr(f"worldMatrix[{member}]")._store_data(world)
-        else:
-            node.attr("bindPose")._store_data(world)
-            plugs = (f"{name}.bindPose", f"{pose_name}.worldMatrix[{member}]")
-            connect_attr(scene, wiring, plugs, {})
-        holder = f"{pose_name}.world"
-        if node.parent is not None:
-            holder = f"{pose_name}.members[{_member(wiring, pose, node.parent)}]"
-            if influence and node.parent in members:
-                holder = f"{names.name(node.parent)}.message"
-        connect_attr(scene, wiring, (holder, f"{pose_name}.parents[{member}]"), {})
 
 
 def _lockable(wiring: Wiring, joint: Node) -> None:
@@ -789,20 +681,20 @@ def _remove_influence(wiring: Wiring, node: Node, joint: Node) -> None:
     """Disconnect a joint from the skin cluster and its bind pose, its
     weights spread over the other influences. Maya keeps its bind matrix and
     dropoff."""
-    influences = _sources(wiring, node, "ma")
+    influences = influences_of(wiring, node)
     index = next(i for i, influence in influences.items() if influence is joint)
-    weights = _all_weights(node)
+    weights = all_weights(node)
     # The others change only when the weights are kept normalized
     spread = _value(wiring, node, "normalizeWeights") == 1
     for vertex, current in weights.items():
         current = {i: w for i, w in current.items() if i != index}
         weights[vertex] = _normalized(current) if spread else current
-    _store(node, weights)
+    store_weights(node, weights)
     for multi, _ in _DRIVEN:
         _cut(wiring, node, f"{multi}[{index}]", joint)
         node.attr(f"{multi}[{index}]")._remove_element()
-    pose = _pose(wiring, node)
-    member = None if pose is None else _member(wiring, pose, joint)
+    pose = pose_of(wiring, node)
+    member = None if pose is None else member_of(wiring, pose, joint)
     if pose is None or member is None:
         return
     for _, source, _ in wiring.entries(pose):
@@ -915,10 +807,10 @@ def bind(
     shape = meshes[0]
     if shape.type not in POINTS:
         raise NotImplementedError(f"skinCluster of {shape.name}, a {shape.type}")
-    for deformer in deformers(wiring(), shape):
+    for deformer in deformers_of(wiring(), shape):
         if deformer.type == "skinCluster" and _value(wiring(), deformer, "nodeState"):
             raise NotImplementedError("skinCluster of a shape unbound with its history")
-    if any(node.type == "skinCluster" for node in deformers(wiring(), shape)):
+    if any(node.type == "skinCluster" for node in deformers_of(wiring(), shape)):
         holder = names.name(shape.parent or shape)
         raise RuntimeError(
             f"Selected geometry `{holder}` is already connected to a skinCluster"
@@ -929,12 +821,12 @@ def bind(
         raise NotImplementedError("skinCluster with no influence")
     rates = [dropoff] * len(joints)
     weights = _bind_weights(wiring(), shape, joints, rates, most, method == 1)
-    plan = _pose_plan(wiring(), joints)
+    plan = pose_plan(wiring(), joints)
     bind_pre = []
     for joint in joints:
         bind_pre.append(inverse(world_matrix(wiring(), joint, joint.paths[0])))
     scene = names.scene
-    name = _deformer_name(names, flags, "skinCluster")
+    name = deformer_name(names, flags, "skinCluster")
     node, orig = deformed(names, wiring, "skinCluster", name, shape)
     name = names.name(node)
     node.attr("wl")._replace_sparse(weights)
@@ -954,7 +846,7 @@ def bind(
             # Maya takes a number past the last mode
             node.attr(SKIN_SETTINGS[flag])._write(int(flags[flag]), bounded=False)
     set_attr(wiring(), (f"{name}.useComponentsMatrix", True), {})
-    pose = _bind_pose(names, wiring, plan)
+    pose = bind_pose(names, wiring, plan)
     for channel in ("translate", "rotate", "scale"):
         for axis in "XYZ":
             plug = f"{names.name(holder)}.{channel}{axis}"
@@ -1066,14 +958,13 @@ def _bind_weights(
         near = set(range(len(joints)))
         if hierarchy and bones:
             near -= bones.keys() - _reached(dict(enumerate(distances)), bones, most)
-        strengths = []
-        for index, distance in enumerate(distances):
-            if index not in near:
-                continue
-            if not distance:
-                strengths = [(index, 1.0)]
-                break
-            strengths.append((index, (1.0 / distance) ** rates[index]))
+        # The bones the point lies on share it, else all of them do
+        touched = [i for i in sorted(near) if distances[i] < 1e-10]
+        strengths = [(index, 1.0) for index in touched]
+        if not touched:
+            for index in sorted(near):
+                strength = (1.0 / distances[index]) ** rates[index]
+                strengths.append((index, strength))
         # The strongest first, the first influence of those Maya finds as
         # strong, which rounding can leave a hair apart
         ranked: list[tuple[int, float]] = []
@@ -1089,64 +980,6 @@ def _bind_weights(
             kept, total = [(ranked[0][0], 1.0)], 1.0
         found[vertex] = sorted((index, weight / total) for index, weight in kept)
     return found
-
-
-class _PosePlan(NamedTuple):
-    """The bind pose a bind uses, None for a new one, and the members it
-    takes with what the pose keeps of each."""
-
-    pose: Node | None
-    members: list[Node]
-    xforms: list[Xform]
-
-
-def _pose_plan(wiring: Wiring, joints: list[Node]) -> _PosePlan:
-    """The bind pose the joints are members of while they stand as it holds
-    them, and what it or a new one takes. A pose takes each joint after the
-    nodes above it, as Maya lists them."""
-    poses: list[Node] = []
-    for joint in joints:
-        for _, source, destination in wiring.entries(joint):
-            if source.node is joint and destination.node.type == "dagPose":
-                if destination.attribute.startswith("m["):
-                    if destination.node not in poses:
-                        poses.append(destination.node)
-    if len(poses) > 1:
-        raise NotImplementedError("skinCluster to joints of several bind poses")
-    pose = poses[0] if poses else None
-    if pose is not None and not _in_pose(wiring, pose, joints):
-        pose = None
-    members = _joining(wiring, pose, joints)
-    return _PosePlan(pose, members, [_xform(wiring, node) for node in members])
-
-
-def _in_pose(wiring: Wiring, pose: Node, joints: list[Node]) -> bool:
-    """Whether the joints a pose holds stand where it has them."""
-    for joint in joints:
-        member = _member(wiring, pose, joint)
-        if member is None:
-            continue
-        if not _stands(wiring, joint, _value(wiring, pose, f"worldMatrix[{member}]")):
-            return False
-    return True
-
-
-def _stands(wiring: Wiring, joint: Node, held: list[float]) -> bool:
-    """Whether a joint stands where a matrix has it."""
-    world = world_matrix(wiring, joint, joint.paths[0])
-    return max(abs(a - b) for a, b in zip(held, world)) < 1e-6
-
-
-def _bind_pose(names: Names, wiring: Callable[[], Wiring], plan: _PosePlan) -> Node:
-    """The bind pose of the plan, with its members, made when it has none."""
-    pose = plan.pose
-    if pose is None:
-        pose = create_named(names, wiring, "dagPose", default_name(names, "bindPose"))
-        _join(wiring(), pose, plan.members, plan.xforms)
-        set_attr(wiring(), (f"{names.name(pose)}.bindPose", True), {})
-    else:
-        _join(wiring(), pose, plan.members, plan.xforms)
-    return pose
 
 
 # The axis across each mirror plane
@@ -1211,7 +1044,7 @@ def _mirror_weights(wiring: Wiring, skin: Node, flags: dict[str, Any]) -> None:
     `mirrorMode`, from the positive side but with `mirrorInverse`. Each has
     one across, and so has each influence, by its label or its place."""
     axis = _MIRRORS[flags["mirrorMode"]]
-    influences = _sources(wiring, skin, "ma")
+    influences = influences_of(wiring, skin)
     places = {}
     for index, joint in influences.items():
         world = world_matrix(wiring, joint, joint.paths[0])
@@ -1241,14 +1074,15 @@ def _mirror_weights(wiring: Wiring, skin: Node, flags: dict[str, Any]) -> None:
     if len(set(across.values())) != len(across):
         raise NotImplementedError("copySkinWeights of influences with one across")
     for name in _shapes_of(wiring, skin) or []:
-        if any(any(moved) for moved in tweaks(wiring.names.one(name)[0]).values()):
+        shape = wiring.names.one(name)[0]
+        if any(any(moved) for moved in shown_tweaks(wiring, shape).values()):
             raise NotImplementedError("copySkinWeights mirroring a tweaked mesh")
     spots = _world_points(wiring, skin)
     by_place = {}
     for vertex, spot in enumerate(spots):
         # The first of several vertices at one place gives its weights
         by_place.setdefault(tuple(round(value, 4) + 0.0 for value in spot), vertex)
-    weights = _all_weights(skin)
+    weights = all_weights(skin)
     result = dict(weights)
     for vertex, spot in enumerate(spots):
         side = -spot[axis] if flags.get("mirrorInverse") else spot[axis]
@@ -1260,7 +1094,7 @@ def _mirror_weights(wiring: Wiring, skin: Node, flags: dict[str, Any]) -> None:
             raise NotImplementedError("copySkinWeights mirroring uneven sides")
         given = weights.get(by_place[key], {})
         result[vertex] = {across[index]: weight for index, weight in given.items()}
-    _store(skin, result)
+    store_weights(skin, result)
 
 
 def _influence_across(
@@ -1305,9 +1139,8 @@ def _label(wiring: Wiring, joint: Node) -> tuple[int, int, str]:
 def copy_skin_weights(
     wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
 ) -> None:
-    """Copy weights between skin clusters of meshes whose points are in the
-    same places, vertex for vertex, influences matched by name, or from one
-    side of a skin to the other."""
+    """Copy weights from the closest points of a skinned mesh to another,
+    influences matched by name, or from one side of a skin to the other."""
     handled = (
         "sourceSkin",
         "destinationSkin",
@@ -1317,6 +1150,7 @@ def copy_skin_weights(
         "surfaceAssociation",
         "influenceAssociation",
         "normalize",
+        "uvSpace",
     )
     check_flags("copySkinWeights", flags, handled)
     source, destination = _skins_named(wiring, args, flags)
@@ -1344,16 +1178,17 @@ def copy_skin_weights(
             )
     elif flags.get("mirrorMode", "XY") not in _MIRRORS:
         raise RuntimeError("Invalid mode. Valid modes are XY, YZ and XZ.")
+    uv_sets = flags.get("uvSpace")
     if surface == "rayCast":
         raise NotImplementedError("copySkinWeights by another surface association")
     if not flags.get("noMirror"):
-        if source is not destination or "mirrorMode" not in flags:
+        if source is not destination or "mirrorMode" not in flags or uv_sets:
             raise NotImplementedError("copySkinWeights mirroring to another skin")
         _mirror_weights(wiring, destination, flags)
         return
     names = wiring.names
-    sources = _sources(wiring, source, "ma")
-    targets = _sources(wiring, destination, "ma")
+    sources = influences_of(wiring, source)
+    targets = influences_of(wiring, destination)
     by_name = {names.name(node): index for index, node in targets.items()}
     mapping = {}
     for index, node in sources.items():
@@ -1363,29 +1198,87 @@ def copy_skin_weights(
                 f"copySkinWeights of {name}, no influence of the destination"
             )
         mapping[index] = by_name[name]
-    here = _world_points(wiring, source)
-    there = _world_points(wiring, destination)
-    if len(here) != len(there) or any(
-        max(abs(a - b) for a, b in zip(p, q)) > 1e-6 for p, q in zip(here, there)
-    ):
-        raise NotImplementedError("copySkinWeights between meshes whose points differ")
-    weights = _all_weights(source)
+    weights = all_weights(source)
     copied = {}
-    for vertex in range(len(there)):
-        copied[vertex] = {mapping[i]: w for i, w in weights.get(vertex, {}).items()}
-    _store(destination, copied)
+    for vertex, sampled in enumerate(
+        _samples(wiring, source, destination, surface == "closestComponent", uv_sets)
+    ):
+        mixed: Weights = {}
+        for other, share in sampled:
+            for index, weight in weights.get(other, {}).items():
+                mixed[mapping[index]] = mixed.get(mapping[index], 0.0) + share * weight
+        copied[vertex] = mixed
+    store_weights(destination, copied)
 
 
-def _world_points(wiring: Wiring, skin: Node) -> list[list[float]]:
-    """The points of the mesh a skin cluster deforms, in the world, from its
-    original shape."""
-    shape = _original(wiring, skin)
-    assert shape.parent is not None  # _original() refuses one with none
-    place = world_matrix(wiring, shape.parent, shape.parent.paths[0])
-    return [point(list(p), place) for p in points(wiring, shape, single=True)]
+def _samples(
+    wiring: Wiring, source: Node, destination: Node, whole: bool, uv_sets: Any
+) -> list[list[tuple[int, float]]]:
+    """The vertices of the source each vertex of the destination takes its
+    weights from and the share of each, by the closest point in the world or
+    in the UVs of two sets, or by the closest vertex with `whole`."""
+    shapes = [_skinned(wiring, skin) for skin in (source, destination)]
+    placed = []
+    for skin, shape in zip((source, destination), shapes):
+        placed.append(_world_points(wiring, skin, shape))
+    if not uv_sets and len(placed[0]) == len(placed[1]):
+        apart = [
+            max(abs(a - b) for a, b in zip(p, q)) for p, q in zip(placed[0], placed[1])
+        ]
+        if max(apart, default=0.0) <= 1e-6:
+            return [[(vertex, 1.0)] for vertex in range(len(placed[1]))]
+    meshes = []
+    for shape in shapes:
+        found = shaped(wiring, shape)
+        if not isinstance(found, Mesh):
+            raise NotImplementedError(f"copySkinWeights of {shape.name}, no mesh")
+        meshes.append(found)
+    if uv_sets:
+        positions = []
+        for mesh, name in zip(meshes, uv_sets):
+            held = [kept[0] for kept in mesh.uv_sets]
+            if name not in held:
+                raise NotImplementedError(f"copySkinWeights by the UV set {name}")
+            positions.append(held.index(name))
+        if whole:
+            raise NotImplementedError("copySkinWeights by the closest vertex in UVs")
+        corners, uvs = flat(meshes[0], positions[0])
+        cut = Triangles(meshes[0], uvs, corners)
+        places = uv_places(meshes[1], positions[1])
+    elif whole:
+        return [[(vertex, 1.0)] for vertex in closest_vertices(*placed)]
+    else:
+        cut, places = Triangles(meshes[0], placed[0]), placed[1]
+    return [cut.spread(cut.nearest(place)[0]) for place in places]
 
 
-def _original(wiring: Wiring, skin: Node) -> Node:
+def _skinned(wiring: Wiring, skin: Node) -> Node:
+    """The one shape a skin cluster deforms."""
+    shapes = [shape for _, shape in deformed_shapes(wiring, skin)]
+    if len(shapes) != 1:
+        raise NotImplementedError(f"copySkinWeights of {skin.name}, not on one shape")
+    return shapes[0]
+
+
+def _world_points(
+    wiring: Wiring, skin: Node, shape: Node | None = None
+) -> list[list[float]]:
+    """The points of the shape a skin cluster deforms, in the world, as it
+    deforms them, or from its original shape when not given one."""
+    original = original_of(wiring, skin)
+    assert original.parent is not None  # original_of() refuses one with none
+    place = world_matrix(wiring, original.parent, original.parent.paths[0])
+    spots = [list(p) for p in points(wiring, original, single=True)]
+    if shape is not None and shape.type == "mesh":
+        mesh = shaped_mesh(wiring, shape)
+        moved = vertex_places(mesh)
+        if moved != spots and len(deformers_of(wiring, shape)) > 1:
+            raise NotImplementedError(f"copySkinWeights of {shape.name}, deformed")
+        spots = moved
+    return [point(spot, place) for spot in spots]
+
+
+def original_of(wiring: Wiring, skin: Node) -> Node:
     """The original shape a skin cluster takes its points from."""
     for _, source, destination in wiring.entries(skin):
         if destination.node is skin and destination.attribute.startswith("ip["):

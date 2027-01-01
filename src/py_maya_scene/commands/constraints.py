@@ -8,8 +8,10 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from ..binary.scene_chunks import angles_quaternion
-from .attributes import _child, internal, resolved, three
-from .flags import check_flags, strings
+from .attributes import _child, internal, resolved, three, value_of
+from .flags import check_flags, single, strings
+from .nodes import is_a, long_name
+from .surface_constraints import FOLLOWED, shapes_of, spots, toward_shapes
 from .transforms import (
     _PIVOTS,
     IDENTITY,
@@ -18,8 +20,8 @@ from .transforms import (
     Quaternion,
     _composed,
     _matrix,
-    _transposed,
     above_node,
+    as_normal,
     cross,
     decompose,
     inverse,
@@ -34,6 +36,8 @@ from .transforms import (
     rotation,
     scaling,
     slerp,
+    turn_part,
+    unit,
     write,
     xform,
 )
@@ -52,6 +56,9 @@ KINDS = (
     "scaleConstraint",
     "poleVectorConstraint",
     "aimConstraint",
+    "normalConstraint",
+    "tangentConstraint",
+    "pointOnPolyConstraint",
 )
 # What each kind gives once no target has a weight, where it rests
 _RESTS = {
@@ -60,10 +67,124 @@ _RESTS = {
     "parentConstraint": {"ct": "rst", "cr": "rsrr"},
     "aimConstraint": {"cr": "rsrr"},
     "poleVectorConstraint": {"ct": "rst"},
+    "normalConstraint": {"cr": "rsrr"},
+    "tangentConstraint": {"cr": "rsrr"},
+    "pointOnPolyConstraint": {"ct": "rst", "cr": "rsrr"},
 }
 # The outputs of a constraint and the unit of their numbers
 _OUTPUTS = {"ct": "linear", "cr": "angle", "cs": None}
 _AXES = "xyz"
+# The flags of the constraints that aim, the vectors first
+AIM_VALUES = ("aimVector", "upVector", "worldUpVector")
+AIM_FLAGS = (*AIM_VALUES, "worldUpType", "worldUpObject")
+WORLD_UPS = ("scene", "object", "objectrotation", "vector", "none")
+
+
+def constraint_targets(wiring: Wiring, node: Node) -> dict[int, Node]:
+    """The transforms a constraint follows, by index."""
+    if node.type in FOLLOWED:
+        shapes = shapes_of(wiring, node)
+        return {i: shape.node.parent or shape.node for i, shape in shapes.items()}
+    targets = wiring.sources(node, "tg.tpm") or wiring.sources(node, "tg.tt")
+    return {index: target.node for index, target in targets.items()}
+
+
+def constraint_on(wiring: Wiring, node: Node, command: str) -> Node | None:
+    """The constraint of a type that drives a node, wherever it is in the
+    scene, blended with curves or a layer or not."""
+    for _, source, destination in wiring.entries(node):
+        if destination.node is not node:
+            continue
+        giver = source.node
+        if giver.type == command:
+            return giver
+        if giver.type == "pairBlend" or giver.type.startswith("animBlendNode"):
+            for _, behind, end in wiring.entries(giver):
+                if end.node is giver and behind.node.type == command:
+                    return behind.node
+    return None
+
+
+def constraint(
+    command: str, wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
+) -> Any:
+    """What the constraint of a node holds, by default its name, None for a
+    node with no such constraint."""
+    handled = ("query", "targetList", "weightAliasList", "maintainOffset", "offset")
+    check_flags(command, flags, (*handled, "weight", "name", *AIM_FLAGS))
+    words = strings(args)
+    if len(words) > 1 and not flags.get("weight"):
+        raise RuntimeError("Cannot specify targets for this query.")
+    word = words[-1] if len(words) > 1 else single(command, args)
+    names = wiring.names
+    name, dot, _ = word.partition(".")
+    node, _ = names.one(name)
+    if dot or not node.is_dag:
+        raise RuntimeError("Invalid Object.")
+    if flags.get("weight") and len(words) < 2:
+        raise RuntimeError("Target list was empty or contained no valid targets.")
+    if node.type != command:
+        driven = "ikHandle" if command == "poleVectorConstraint" else "transform"
+        if node._is_shape and node.parent is not None:
+            node = node.parent
+            told = node
+        else:
+            told = None if is_a(node, driven) else node
+        if told is not None:
+            raise RuntimeError(
+                f"Target {names.name(told)} not valid. Targets must be of type {driven}."
+            )
+        driver = constraint_on(wiring, node, command)
+        if driver is None:
+            return None
+        node = driver
+    targets = constraint_targets(wiring, node)
+    # A node of a reference that is not loaded is no target
+    targets = {i: target for i, target in targets.items() if target.is_dag}
+    if flags.get("weight"):
+        weights = []
+        for text in words[:-1]:
+            wanted, _ = names.one(text)
+            for index, target in targets.items():
+                if target is wanted:
+                    attribute = node.attr(f"tg[{index}].tw")
+                    weights.append(float(resolved(wiring, attribute)))
+        if len(weights) < 2:
+            return weights[0] if weights else None
+        return weights
+    for flag in AIM_FLAGS:
+        if not flags.get(flag):
+            continue
+        if flag == "worldUpType":
+            return WORLD_UPS[int(value_of(wiring, node, "wut"))]
+        if flag == "worldUpObject":
+            upper = wiring.driver(node, "wum", "worldUpMatrix")
+            return [names.name(upper.node) if upper is not None else ""]
+        return [float(value) for value in three(wiring, node, flag)]
+    if flags.get("targetList"):
+        found = []
+        for index, target in sorted(targets.items()):
+            below = any(is_a(child, "transform") for child in target.children)
+            if below and node.type in FOLLOWED:
+                # Maya then tells the shape it follows
+                target = shapes_of(wiring, node)[index].node
+            found.append(names.name(target))
+        return found or None
+    if flags.get("weightAliasList"):
+        # The weights are added attributes `w0`, `w1`, named after the
+        # targets, that drive the targets' weights
+        weights = wiring.sources(node, "tg.tw")
+        found = []
+        for index in sorted(targets):
+            weight = weights.get(index)
+            plug = f"w{index}" if weight is None else weight.attribute
+            found.append(long_name(node, plug))
+        return found or None
+    if flags.get("offset"):
+        # In centimetres and radians whatever the units of the scene
+        poly = command == "pointOnPolyConstraint"
+        return three(wiring, node, "offsetTranslate" if poly else "offset")
+    return names.name(node)
 
 
 def computes(attribute: Attribute) -> bool:
@@ -264,9 +385,7 @@ class _Target:
         if unscaled is not None:
             # Maya takes that scale out twice here, measured in Maya 2025
             own = multiply(multiply(own, unscaled), unscaled)
-        frame = multiply(own, self.frame)
-        frame[12:15] = [0.0, 0.0, 0.0]
-        return frame
+        return turn_part(multiply(own, self.frame))
 
     def scale(self) -> list[float]:
         """The scale of the target in the world, axis by axis, its own
@@ -469,6 +588,10 @@ def rests(wiring: Wiring, node: Node) -> dict[str, list[float]]:
 
 
 def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
+    if node.type == "pointOnPolyConstraint":
+        return _on_mesh(wiring, node)
+    if node.type in ("normalConstraint", "tangentConstraint"):
+        return _along_shapes(wiring, node)
     targets = list(_weighted(wiring, node))
     if not targets:
         return rests(wiring, node)
@@ -482,9 +605,7 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
         world = _mean(targets, positions, total)
         # From the start joint of the handle, in the handle's parent's axes
         start = point(three(wiring, node, "crp"), _matrix(wiring, node, "ps"))
-        axes = list(inward)
-        axes[12:15] = [0.0, 0.0, 0.0]
-        away = point([a - b for a, b in zip(world, start)], axes)
+        away = point([a - b for a, b in zip(world, start)], turn_part(inward))
         found["ct"] = [a + b for a, b in zip(away, three(wiring, node, "o"))]
     if kind in ("pointConstraint", "parentConstraint"):
         positions = []
@@ -523,6 +644,52 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
                 value *= shrink[axis]
             found["cs"].append(value)
     return found
+
+
+def _along_shapes(wiring: Wiring, node: Node) -> dict[str, list[float]]:
+    """What a constraint to the normals of meshes or the tangents of curves
+    gives, its aim vector turned to them."""
+    inward = _matrix(wiring, node, "cpim")
+    place = point(_driven_point(wiring, node), inverse(inward))
+    way = toward_shapes(wiring, node, place)
+    if way is None:
+        return rests(wiring, node)
+    toward = _unit(as_normal(way, inward))
+    return {"cr": _facing(wiring, node, toward, place, inward)}
+
+
+def _on_mesh(wiring: Wiring, node: Node) -> dict[str, list[float]]:
+    """What a constraint to the UVs of meshes gives, the place, the normal
+    and the way U grows on each by its weight. Nothing where a mesh has no
+    such UVs."""
+    found = spots(wiring, node)
+    if found is None:
+        return {"ct": [0.0, 0.0, 0.0], "cr": [0.0, 0.0, 0.0]}
+    if not found:
+        return rests(wiring, node)
+    inward = _matrix(wiring, node, "cpim")
+    total = sum(spot.weight for spot in found)
+    axes = turn_part(inward)
+    place, up, side = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    for spot in found:
+        place = [a + b * spot.weight for a, b in zip(place, spot.point)]
+        up = [a + b * spot.weight for a, b in zip(up, spot.up)]
+        side = [a + b * spot.weight for a, b in zip(side, spot.side)]
+    # Into the parent y goes as a normal and z as a direction, still square
+    front = unit(point(unit(cross(side, up)), axes))
+    up = unit(as_normal(unit(up), axes))
+    turn = [*cross(up, front), 0.0, *up, 0.0, *front, 0.0, 0.0, 0.0, 0.0, 1.0]
+    local = point([value / total for value in place], inward)
+    moved = []
+    for axis, offset in enumerate(three(wiring, node, "ot")):
+        pivot = three(wiring, node, "crp")[axis] + three(wiring, node, "crt")[axis]
+        moved.append(local[axis] - pivot + offset)
+    order = int(_number(wiring, node, "cro"))
+    angles = maya_angles(turn, order)
+    offsets = three(wiring, node, "or")
+    if any(offsets):
+        angles = _composed(offsets, angles, order)
+    return {"ct": moved, "cr": angles}
 
 
 def _rotation(
@@ -658,8 +825,7 @@ def _world_up(wiring: Wiring, node: Node, place: list[float]) -> list[float] | N
         frame = _matrix(wiring, node, "wum")
         up = [a - b for a, b in zip(frame[12:15], place)]
     elif kind == 2:
-        frame = _matrix(wiring, node, "wum")
-        frame[12:15] = [0.0, 0.0, 0.0]
+        frame = turn_part(_matrix(wiring, node, "wum"))
         up = point(three(wiring, node, "wu"), frame)
     elif kind == 3:
         up = three(wiring, node, "wu")
@@ -677,31 +843,35 @@ def aim_angles(
     total = sum(target.weight for target in targets)
     positions = [target.position() for target in targets]
     world = _mean(targets, positions, total)
-    sums = [
-        a + b + c
-        for a, b, c in zip(
-            three(wiring, node, "ct"),
-            three(wiring, node, "crp"),
-            three(wiring, node, "crt"),
-        )
-    ]
+    sums = _driven_point(wiring, node)
     local = point(world, inward)
     toward = [a - b for a, b in zip(local, sums)]
     if _number(wiring, node, "ssc"):
         toward = [a * b for a, b in zip(toward, three(wiring, node, "is"))]
-    toward = _unit(toward)
+    place = point(sums, inverse(inward))
+    return _facing(wiring, node, _unit(toward), place, inward)
+
+
+def _driven_point(wiring: Wiring, node: Node) -> list[float]:
+    """The rotate pivot of the node a constraint turns, in its parent."""
+    parts = [three(wiring, node, name) for name in ("ct", "crp", "crt")]
+    return [a + b + c for a, b, c in zip(*parts)]
+
+
+def _facing(
+    wiring: Wiring, node: Node, toward: list[float], place: list[float], inward: Matrix
+) -> list[float]:
+    """The angles that turn the aim vector of a constraint to a direction of
+    the parent's space, then its up vector to the world up. `place` is where
+    the driven node is in the world."""
     aim = _unit(three(wiring, node, "a"))
     up = _unit(three(wiring, node, "u"))
-    place = point(sums, inverse(inward))
-    # The world up comes into the parent's space as a normal does
-    normals = inverse(inward)
-    normals[12:15] = [0.0, 0.0, 0.0]
     world_up = _world_up(wiring, node, place)
     whole = _quaternion_turn(_arc(aim, toward))
     if world_up is not None:
         # With no world up the aim vector takes the shortest turn, and
         # nothing turns the node about it
-        leaning = point(world_up, _transposed(normals))
+        leaning = as_normal(world_up, inward)
         turned_up = point(up, whole)
         target_up = cross(cross(toward, leaning), toward)
         own_up = cross(cross(toward, turned_up), toward)
@@ -713,6 +883,8 @@ def aim_angles(
     whole = without_orient(wiring, node, whole)
     order = int(_number(wiring, node, "cro"))
     angles = maya_angles(whole, order)
+    if "o" not in node._specs():
+        return angles
     offset = three(wiring, node, "o")
     if any(offset):
         if _number(wiring, node, "uooc"):

@@ -172,13 +172,14 @@ def _number_compound(spec: AttributeSpec, specs: dict[str, AttributeSpec]) -> bo
 
 def _within_limits(spec: AttributeSpec, number: float) -> bool:
     """Whether `number`, in internal units, is within the attribute's hard
-    limits and enum fields."""
+    limits and enum fields. Maya holds no time to its limits."""
+    if spec.kind == "time":
+        return True
     if spec.kind in INT_KINDS or spec.kind == "bool":
         number = round(number)
-    scale = TICKS_PER_SECOND if spec.kind == "time" else 1
-    if spec.minimum is not None and number < spec.minimum * scale:
+    if spec.minimum is not None and number < spec.minimum:
         return False
-    if spec.maximum is not None and number > spec.maximum * scale:
+    if spec.maximum is not None and number > spec.maximum:
         return False
     return spec.fields is None or number in spec.fields
 

@@ -35,6 +35,8 @@ _FLAGS = (
     "fastIteration",
 )
 
+# The plugs of a DAG node that sets, display layers and render layers drive
+_MEMBERSHIPS = ("iog", "do", "rlio")
 # The members of a set among the components of a shape
 _GROUP = re.compile(r"iog(?:\[\d+\])?\.og\[(\d+)\]")
 
@@ -72,7 +74,9 @@ def _affects(node: Node, given: str, other: str) -> bool:
         return given in table.get(other, ())
     if node._added(given) or node._added(other):
         return False
-    return not (_message(node, given) or _message(node, other) or given == "iog")
+    if given in _MEMBERSHIPS:
+        return False
+    return not (_message(node, given) or _message(node, other))
 
 
 def _within(node: Node, child: str, parent: str) -> bool:

@@ -337,14 +337,17 @@ def _intermediate(node: Node) -> bool:
     return node._is_shape and bool(node.attr("intermediateObject").value)
 
 
+def shown_shapes(node: Node) -> list[Node]:
+    """The shapes of a transform that are no intermediate objects, hidden or
+    not."""
+    return [c for c in node.children if c._is_shape and not _intermediate(c)]
+
+
 def first_shape(node: Node) -> Node:
-    """The first shape of a transform that is no intermediate object, hidden
-    or not, or the node."""
-    if node.is_transform:
-        for child in node.children:
-            if child._is_shape and not _intermediate(child):
-                return child
-    return node
+    """The first shape of a transform that is no intermediate object, or the
+    node."""
+    shapes = shown_shapes(node) if node.is_transform else []
+    return shapes[0] if shapes else node
 
 
 def absent_attributes(node: Node) -> set[str]:

@@ -11,11 +11,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Sequence, Union
 from ..binary import geometry as geo
 from .components import components, holder_name, is_component
 from .curve_edits import _flat, _one_shape, _rows, check_bare
-from .edits import set_attr
 from .flags import FAILED, check_flags, check_no_history, one_string, strings
 from .geometry import _controls, points_of, stored
 from .nurbs import basis, blended, homogeneous, projected, slope_basis
-from .shape_edits import _transform_and_shape, shade
+from .shape_edits import _transform_and_shape, dress_nurbs, shade
 from .splines import (
     Spline,
     closed_through,
@@ -126,7 +125,7 @@ def _shape(wiring: Wiring, command: str, word: str, kind: str) -> _Shape:
     assert isinstance(found, (geo.NurbsCurve, geo.NurbsSurface))  # told by `kind`
     if isinstance(found, geo.NurbsSurface) and found.trim != b"N":
         raise NotImplementedError(f"{command} of {node.name}, which is trimmed")
-    points = homogeneous(_controls(node, found))
+    points = homogeneous(_controls(wiring, node, found))
     return _Shape(node, path, found, points, parent_matrix(wiring, path))
 
 
@@ -176,19 +175,6 @@ def _surface(
     )
 
 
-# What Maya sets on the shape of a new surface
-_SURFACE_VALUES: tuple[tuple[Any, ...], ...] = (
-    ("visibleInReflections", True),
-    ("visibleInRefractions", True),
-    ("collisionOffsetVelocityMultiplier[0]", 0.0, 1.0, 1),
-    ("collisionDepthVelocityMultiplier[0]", 0.0, 1.0, 1),
-    ("divisionsU", 0),
-    ("divisionsV", 0),
-    ("curvePrecision", 4),
-    ("curvePrecisionShaded", 1),
-)
-
-
 def _made(
     wiring: Wiring,
     flags: dict[str, Any],
@@ -202,11 +188,7 @@ def _made(
     placed = {} if list(matrix) == IDENTITY else split(matrix, 0)
     kind = "nurbsCurve" if isinstance(geometry, geo.NurbsCurve) else "nurbsSurface"
     holder, shape = _transform_and_shape(names, lambda: wiring, flags, default, kind)
-    name = names.name(shape)
-    set_attr(wiring, (f"{name}.visibility",), {"keyable": False})
-    if kind == "nurbsSurface":
-        for plug, *values in _SURFACE_VALUES:
-            set_attr(wiring, (f"{name}.{plug}", *values), {})
+    dress_nurbs(wiring, shape)
     shape.scene._set_geometry(shape, geometry)
     if placed:
         write(wiring, holder, placed)
@@ -748,7 +730,7 @@ def poly_to_curve(
         start, end = mesh.edges[edge * 2 : edge * 2 + 2]
         ends.append((start & ~geo.HARD, end))
     row = _row_of(ends)
-    places = points_of(node, mesh, True)
+    places = points_of(wiring, node, mesh, True)
     matrix = parent_matrix(wiring, path)
     points = [point(places[vertex], matrix) for vertex in row]
     spans = len(points) - 1

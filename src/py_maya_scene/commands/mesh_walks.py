@@ -13,7 +13,7 @@ from . import polygons
 from .component_names import ranges
 from .components import component_of, components, holder_name, is_component
 from .flags import check_flags, several, strings
-from .geometry import shaped, topology
+from .geometry import shaped_mesh, topology
 from .mesh_queries import Roots, meshes_of
 from .transforms import parent_matrix, point
 
@@ -394,8 +394,7 @@ def _net(wiring: Wiring, node: Node, placed: bool = False) -> Net:
     """The net of a mesh, `placed` when the places of its points matter."""
     if not placed:
         return wiring.once(node, "net", lambda: Net(topology(wiring, node)))
-    mesh = shaped(wiring, node)
-    assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
+    mesh = shaped_mesh(wiring, node)
     return wiring.once(node, "net placed", lambda: Net(mesh))
 
 

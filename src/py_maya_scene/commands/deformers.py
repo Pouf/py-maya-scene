@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple
 
 from ..attribute_paths import parse_path
 from ..binary.scene_chunks import angles_quaternion, float32_or_infinity
-from .attributes import resolved
+from .attributes import resolved, value_of
 from .component_names import numbers_in
 from .connections import instanced
 from .delta_mush import Mush, Settings
@@ -20,6 +20,7 @@ from .transforms import (
     Placement,
     Quaternion,
     decompose,
+    distance,
     euler,
     inverse,
     multiply,
@@ -48,10 +49,6 @@ Take = Callable[["Node"], Points]
 Weights = Dict[int, float]
 
 
-def _value(wiring: Wiring, node: Node, name: str) -> Any:
-    return resolved(wiring, node.attr(name))
-
-
 def matrix_into(wiring: Wiring, node: Node, name: str) -> Matrix:
     """The matrix a deformer reads in one of its plugs."""
     attribute = node.attr(name)
@@ -71,7 +68,7 @@ def matrix_into(wiring: Wiring, node: Node, name: str) -> Matrix:
 def _refuse(wiring: Wiring, node: Node, wanted: dict[str, Any]) -> None:
     """Refuse a deformer whose attributes are not at these values."""
     for name, value in wanted.items():
-        if has_attribute(node, name) and _value(wiring, node, name) != value:
+        if has_attribute(node, name) and value_of(wiring, node, name) != value:
             raise NotImplementedError(f"{node.name} with another {name}")
 
 
@@ -142,7 +139,7 @@ def deform(
     points it moves, None for all, `shape` is the one `points` started from,
     `sizes` how many they are along each side, `mesh` what joins them when
     they are those of a mesh."""
-    state = _value(wiring, node, "nodeState")
+    state = value_of(wiring, node, "nodeState")
     if state == 1:
         return points
     if state:
@@ -150,11 +147,11 @@ def deform(
     _refuse_driven(wiring, node, ("wf", "ewl"))
     if "ewl" in node._specs() and node.attr("ewl")._element_indices():
         raise NotImplementedError(f"{node.name} with weights of its envelope")
-    envelope = float(_value(wiring, node, "envelope"))
+    envelope = float(value_of(wiring, node, "envelope"))
     if not envelope:
         return points
     if node.type == "blendShape":
-        order = _value(wiring, node, "deformationOrder")
+        order = value_of(wiring, node, "deformationOrder")
         if order not in (0, 1):
             raise NotImplementedError(f"{node.name} with another deformationOrder")
         rest = Rest(shape, points, sizes, take)
@@ -171,6 +168,8 @@ def deform(
         moved = _mushed(wiring, node, index, points, mesh, take)
     elif node.type == "skinCluster":
         moved = _skinned(wiring, node, points)
+    elif _at_rest(wiring, node, index, points, take):
+        return points
     else:
         raise NotImplementedError(f"the points {node.type} {node.name} gives")
     result = []
@@ -178,6 +177,61 @@ def deform(
         held = inside is not None and number not in inside
         result.append(start if held else toward(start, end, envelope))
     return result
+
+
+# The values that make a non linear deformer move nothing, by handle shape
+_STILL = {
+    "deformBend": {"cur": 0},
+    "deformFlare": {"sfx": 1, "sfz": 1, "efx": 1, "efz": 1, "crv": 0},
+    "deformSine": {"amp": 0},
+    "deformSquash": {"fac": 0},
+    "deformTwist": {"sa": 0, "ea": 0},
+    "deformWave": {"amp": 0},
+}
+
+
+def _at_rest(
+    wiring: Wiring, node: Node, index: int, points: Points, take: Take
+) -> bool:
+    """Whether a deformer only Maya computes moves nothing, its handle, its
+    values or its curves still those it was made with."""
+    if node.type == "softMod":
+        moves = ("matrix", "bindPreMatrix")
+        return all(matrix_into(wiring, node, name) == IDENTITY for name in moves)
+    if node.type == "nonLinear":
+        handle = wiring.driver(node, "dd")
+        still = _STILL.get(handle.node.type) if handle is not None else None
+        if still is None:
+            return False
+        return all(value_of(wiring, node, name) == v for name, v in still.items())
+    if node.type == "wire":
+        for number in _elements(wiring, node, "dw"):
+            if value_of(wiring, node, f"scale[{number}]") != 1:
+                return False
+            places = []
+            for name in ("bw", "dw"):
+                curve = wiring.driver(node, f"{name}[{number}]")
+                if curve is None:
+                    return False
+                matrix = _place(wiring, curve.node)
+                places.append([point(place, matrix) for place in take(curve.node)])
+            if not _same(*places):
+                return False
+        return True
+    if node.type == "tension":
+        original = wiring.driver(node, f"orggeom[{index}]")
+        return original is not None and _same(points, take(original.node))
+    return False
+
+
+def _same(points: Points, others: Points) -> bool:
+    """Whether points are at the same places but for rounding."""
+    if len(points) != len(others):
+        return False
+    for start, end in zip(points, others):
+        if distance(start, end) > 1e-9:
+            return False
+    return True
 
 
 def _tweaked(wiring: Wiring, node: Node, index: int, points: Points) -> Points:
@@ -199,17 +253,17 @@ def _mushed(
 ) -> Points:
     """The points a `deltaMush` smooths, by their weights."""
     _refuse(wiring, node, {"smoothingAlgorithm": 0})
-    scale = _value(wiring, node, "scale")
+    scale = value_of(wiring, node, "scale")
     if len(set(scale)) > 1:
         raise NotImplementedError(f"{node.name} with an uneven scale")
     settings = Settings(
-        int(_value(wiring, node, "smoothingIterations")),
-        float(_value(wiring, node, "smoothingStep")),
-        bool(_value(wiring, node, "pinBorderVertices")),
-        float(_value(wiring, node, "displacement")) * scale[0],
-        float(_value(wiring, node, "distanceWeight")),
-        float(_value(wiring, node, "inwardConstraint")),
-        float(_value(wiring, node, "outwardConstraint")),
+        int(value_of(wiring, node, "smoothingIterations")),
+        float(value_of(wiring, node, "smoothingStep")),
+        bool(value_of(wiring, node, "pinBorderVertices")),
+        float(value_of(wiring, node, "displacement")) * scale[0],
+        float(value_of(wiring, node, "distanceWeight")),
+        float(value_of(wiring, node, "inwardConstraint")),
+        float(value_of(wiring, node, "outwardConstraint")),
     )
     rest = points
     original = wiring.into(node.attr(f"orggeom[{index}]"))
@@ -234,10 +288,10 @@ def _mushed(
 def _skinned(wiring: Wiring, node: Node, points: Points) -> Points:
     """The points moved by the influences of a skin cluster."""
     _refuse(wiring, node, {"useComponents": False, "relativeSpaceMode": 0})
-    method = int(_value(wiring, node, "skinningMethod"))
+    method = int(value_of(wiring, node, "skinningMethod"))
     if method:
         _refuse(wiring, node, {"dqsScale": (1.0, 1.0, 1.0)})
-    spread = int(_value(wiring, node, "normalizeWeights")) == 2
+    spread = int(value_of(wiring, node, "normalizeWeights")) == 2
     lists = node.attr("wl")._sparse_elements()
     if lists is None:
         lists = {}
@@ -288,7 +342,7 @@ class _Influence:
         self.place = matrix_into(wiring, node, f"ma[{index}]")
         self.matrix = multiply(self.bind, self.place)
         # Whether the influence scales about itself, not about the origin
-        self.own = bool(_value(wiring, node, "dqsSupportNonRigid"))
+        self.own = bool(value_of(wiring, node, "dqsSupportNonRigid"))
         self._split: tuple[Matrix, Quaternion, Quaternion] | None = None
 
     def split(self) -> tuple[Matrix, Quaternion, Quaternion]:
@@ -389,10 +443,15 @@ def _blended(
         for number, weight in _numbers(node, f"wl[{index}].w").items():
             shares[number] = shares.get(number, 1.0) * weight
     for target in _elements(wiring, node, f"it[{index}].itg"):
-        weight = float(_value(wiring, node, f"w[{target}]"))
+        weight = float(value_of(wiring, node, f"w[{target}]"))
         group = f"it[{index}].itg[{target}]"
         if not weight:
             continue
+        if points == rest.points and value_of(wiring, node, f"{group}.pdm") == 1:
+            # The tangents of a shape nothing deforms before are those at rest
+            _check_live(wiring, node, group)
+        elif value_of(wiring, node, f"{group}.pdm"):
+            raise NotImplementedError(f"{node.name} with targets after deformers")
         _check_target(wiring, node, target, group)
         shapes = {}
         for item in _elements(wiring, node, f"{group}.iti"):
@@ -423,23 +482,28 @@ def _base_weights(node: Node, index: int) -> Weights:
     return found if version == "2022" else {}
 
 
+def _check_live(wiring: Wiring, node: Node, group: str) -> None:
+    """Refuse a target stored by the tangents of the shape."""
+    for item in _elements(wiring, node, f"{group}.iti"):
+        if wiring.into(node.attr(f"{group}.iti[{item}].igt")) is None:
+            raise NotImplementedError(f"{node.name} with stored tangent targets")
+
+
 def _check_target(wiring: Wiring, node: Node, target: int, group: str) -> None:
     """Refuse a target with settings that change what its weight does."""
-    if _value(wiring, node, f"{group}.postDeformersMode"):
-        raise NotImplementedError(f"{node.name} with targets after deformers")
     if _elements(wiring, node, f"{group}.nw"):
         raise NotImplementedError(f"{node.name} with normalized targets")
     for item in _elements(wiring, node, f"ibig[{target}].ibi"):
         info = f"ibig[{target}].ibi[{item}]"
-        if not _value(wiring, node, f"{info}.ibvs"):
+        if not value_of(wiring, node, f"{info}.ibvs"):
             raise NotImplementedError(f"{node.name} with hidden targets")
-        if _value(wiring, node, f"{info}.ibtt"):
+        if value_of(wiring, node, f"{info}.ibtt"):
             taken = node.attr(f"{group}.iti[{item}].igt")
             if wiring.into(taken) is None:
                 raise NotImplementedError(f"{node.name} with stored relative targets")
     if "tgdt" in node._specs():
         for folder in _elements(wiring, node, "tgdt"):
-            if _value(wiring, node, f"tgdt[{folder}].directoryWeight") != 1:
+            if value_of(wiring, node, f"tgdt[{folder}].directoryWeight") != 1:
                 raise NotImplementedError(f"{node.name} with weights of its groups")
             for shown in ("directoryVisibility", "directoryParentVisibility"):
                 _check_shown(wiring, node, f"tgdt[{folder}].{shown}")
@@ -448,7 +512,7 @@ def _check_target(wiring: Wiring, node: Node, target: int, group: str) -> None:
 
 def target_moves(wiring: Wiring, node: Node, plug: str, rest: Rest) -> Moves:
     """How far a target is from the shape it was made of, by point."""
-    origin = int(_value(wiring, node, "origin"))
+    origin = int(value_of(wiring, node, "origin"))
     if origin not in (0, 1):
         raise NotImplementedError(f"{node.name} with another origin")
     found = wiring.into(node.attr(f"{plug}.igt"))
@@ -510,7 +574,7 @@ def _clustered(
     back = inverse(place)
     painted = _numbers(node, f"wl[{index}].w")
     before = multiply(place, matrix_into(wiring, node, "bindPreMatrix"))
-    relative = bool(_value(wiring, node, "relative"))
+    relative = bool(value_of(wiring, node, "relative"))
     handle = _handle(wiring, node)
     if handle is None:
         # Nothing tells the parts of the matrix
@@ -526,7 +590,7 @@ def _clustered(
     if relative and handle is None:
         raise NotImplementedError(f"{node.name}, relative to no handle")
     full = [float32_or_infinity(number) for number in product(before, whole, back)]
-    way = int(_value(wiring, node, "angleInterpolation"))
+    way = int(value_of(wiring, node, "angleInterpolation"))
     result = []
     for number, start in enumerate(points):
         part = envelope * painted.get(number, 1.0)
@@ -630,14 +694,14 @@ def _latticed(
     if source is None or source.node.type != "lattice":
         raise NotImplementedError(f"the lattice of {node.name}")
     lattice = source.node
-    counts = [int(_value(wiring, lattice, f"{side}Divisions")) for side in "stu"]
+    counts = [int(value_of(wiring, lattice, f"{side}Divisions")) for side in "stu"]
     reach = list(counts)
-    if _value(wiring, node, "local"):
+    if value_of(wiring, node, "local"):
         for axis, side in enumerate("STU"):
-            influence = int(_value(wiring, node, f"localInfluence{side}"))
+            influence = int(value_of(wiring, node, f"localInfluence{side}"))
             reach[axis] = min(influence, counts[axis])
-    outside = int(_value(wiring, node, "outsideLattice"))
-    falloff = float(_value(wiring, node, "outsideFalloffDist"))
+    outside = int(value_of(wiring, node, "outsideLattice"))
+    falloff = float(value_of(wiring, node, "outsideFalloffDist"))
     corners = take(lattice)
     place = _place(wiring, shape)
     base = matrix_into(wiring, node, "baseLatticeMatrix")

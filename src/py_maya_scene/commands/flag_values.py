@@ -140,6 +140,22 @@ def _is_switch(value: Any) -> bool:
     return isinstance(value, Real)
 
 
+def flag_value(units: Units, shown: str, argument: str, value: Any) -> Any:
+    """The value of a flag that takes an argument, `shown` its name as it was
+    given, which Maya's error for a value it does not take tells."""
+    if hasattr(value, "__next__"):
+        value = list(value)
+    try:
+        return _checked(units, argument, value)
+    except _Refused:
+        kinds = [_WORDS.get(kind, kind) for kind in argument.rstrip("+?").split()]
+        expected = f"( {', '.join(kinds)} )" if len(kinds) > 1 else kinds[0]
+        raise TypeError(
+            f"Invalid arguments for flag '{shown}'.  "
+            f"Expected {expected}, got {_got(value)}"
+        ) from None
+
+
 def read_flags(
     units: Units, year: int, command: str, flags: dict[str, Any]
 ) -> dict[str, Any]:
@@ -175,17 +191,7 @@ def read_flags(
             elif len(argument.split()) == 1:
                 found[flag] = True
             continue
-        if hasattr(value, "__next__"):
-            value = list(value)
-        try:
-            checked = _checked(units, argument, value)
-        except _Refused:
-            kinds = [_WORDS.get(kind, kind) for kind in argument.rstrip("+?").split()]
-            expected = f"( {', '.join(kinds)} )" if len(kinds) > 1 else kinds[0]
-            raise TypeError(
-                f"Invalid arguments for flag '{shown[flag]}'.  "
-                f"Expected {expected}, got {_got(value)}"
-            ) from None
+        checked = flag_value(units, shown[flag], argument, value)
         if "+" in argument and isinstance(checked, list) and not checked:
             continue
         found[flag] = checked

@@ -8,7 +8,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..binary import geometry as geo
-from . import primitives
+from ..resolvers.file_attributes import maya_year
+from . import primitives, round_primitives
 from .component_sets import connect
 from .edits import (
     MEL_WORDS,
@@ -166,7 +167,30 @@ _SPHERE_VALUES = {
 }
 
 
+# `polyCylinder` and `polyCone` flags and the plugs of the creator node they set
+_ROUND_VALUES = {
+    "radius": "radius",
+    "height": "height",
+    "subdivisionsX": "subdivisionsAxis",
+    "subdivisionsY": "subdivisionsHeight",
+    "subdivisionsZ": "subdivisionsCaps",
+    "subdivisionsAxis": "subdivisionsAxis",
+    "subdivisionsHeight": "subdivisionsHeight",
+    "subdivisionsCaps": "subdivisionsCaps",
+    "axis": "axis",
+    "createUVs": "createUVs",
+    "roundCap": "roundCap",
+}
+
+
 _VALUES = {
+    # Maya names the caps of a cone another way
+    "polyCone": {
+        **_ROUND_VALUES,
+        "subdivisionsZ": "subdivisionsCap",
+        "subdivisionsCaps": "subdivisionsCap",
+    },
+    "polyCylinder": _ROUND_VALUES,
     "polyPlane": _PLANE_VALUES,
     "polyCube": _CUBE_VALUES,
     "polySphere": _SPHERE_VALUES,
@@ -276,6 +300,37 @@ def shade(wiring: Wiring, shape: Node) -> None:
     connect(wiring, _member_plug(wiring, shape), target, True)
 
 
+def _poly_round(
+    command: str,
+    default: str,
+    names: Names,
+    wiring: Callable[[], Wiring],
+    flags: dict[str, Any],
+) -> tuple[Node, list[str]]:
+    """A cylinder or cone mesh as `polyCylinder` and `polyCone` make it, as
+    `polyPlane` makes a plane."""
+    check_flags(command, flags, ("name", "constructionHistory", *_ROUND_VALUES))
+    linear = names.scene.units.size("linear")
+    counts = []
+    for flag, short, count in (("Axis", "X", 20), ("Height", "Y", 1), ("Caps", "Z", 0)):
+        given = flags.get(f"subdivisions{flag}", flags.get(f"subdivisions{short}"))
+        counts.append(count if given is None else int(given))
+    mesh, tags = round_primitives.SHAPES[command](
+        _size(flags, "radius", linear),
+        float(flags["height"]) * linear if flags.get("height") is not None else 2.0,
+        (counts[0], counts[1], counts[2]),
+        bool(flags.get("roundCap")),
+        int(flags.get("createUVs", 2)),
+        _axis(flags),
+        maya_year(names.scene.version),
+    )
+    return _primitive(names, wiring, flags, command, default, mesh, tags)
+
+
+poly_cylinder = partial(_poly_round, "polyCylinder", "pCylinder")
+poly_cone = partial(_poly_round, "polyCone", "pCone")
+
+
 def _primitive(
     names: Names,
     wiring: Callable[[], Wiring],
@@ -348,28 +403,144 @@ def make_circle(
         int(flags.get("sections", 8)),
         int(flags.get("degree", 3)),
     )
+    kinds = ("makeNurbCircle", "nurbsCircle")
+    return _nurbs(names, wiring, flags, kinds, _CIRCLE_VALUES, curve)
+
+
+# `nurbsPlane` and `cylinder` flags and the plugs of the creator node they set
+_NURBS_PLANE_VALUES = {
+    "width": "width",
+    "lengthRatio": "lengthRatio",
+    "axis": "axis",
+    "pivot": "pivot",
+    "degree": "degree",
+    "patchesU": "patchesU",
+    "patchesV": "patchesV",
+}
+_CYLINDER_VALUES = {
+    "radius": "radius",
+    "heightRatio": "heightRatio",
+    "axis": "axis",
+    "pivot": "pivot",
+    "degree": "degree",
+    "sections": "sections",
+    "spans": "spans",
+}
+
+
+def nurbs_plane(
+    names: Names, wiring: Callable[[], Wiring], flags: dict[str, Any]
+) -> tuple[Node, list[str]]:
+    """A flat surface as `nurbsPlane` makes it, made by a `makeNurbPlane`
+    node with `constructionHistory`, Maya's default, stored without."""
+    known = ("name", "constructionHistory", *_NURBS_PLANE_VALUES)
+    check_flags("nurbsPlane", flags, known)
+    width = _size(flags, "width", names.scene.units.size("linear"))
+    surface = primitives.surface_plane(
+        width,
+        width * float(flags.get("lengthRatio", 1.0)),
+        (int(flags.get("patchesU", 1)), int(flags.get("patchesV", 1))),
+        _degree(flags, (1, 2, 3, 5, 7)),
+        tuple(float(v) for v in flags.get("axis", (1.0, 0.0, 0.0))),
+        _pivot(names, flags),
+    )
+    values = _NURBS_PLANE_VALUES
+    return _nurbs(
+        names, wiring, flags, ("makeNurbPlane", "nurbsPlane"), values, surface
+    )
+
+
+def cylinder(
+    names: Names, wiring: Callable[[], Wiring], flags: dict[str, Any]
+) -> tuple[Node, list[str]]:
+    """A tube of a surface as `cylinder` makes it, made by a
+    `makeNurbCylinder` node with `constructionHistory`, Maya's default,
+    stored without."""
+    known = ("name", "constructionHistory", *_CYLINDER_VALUES)
+    check_flags("cylinder", flags, known)
+    surface = primitives.surface_cylinder(
+        _size(flags, "radius", names.scene.units.size("linear")),
+        float(flags.get("heightRatio", 2.0)),
+        (int(flags.get("sections", 8)), int(flags.get("spans", 1))),
+        _degree(flags, (1, 3)),
+        tuple(float(v) for v in flags.get("axis", (1.0, 0.0, 0.0))),
+        _pivot(names, flags),
+    )
+    values = _CYLINDER_VALUES
+    return _nurbs(
+        names, wiring, flags, ("makeNurbCylinder", "nurbsCylinder"), values, surface
+    )
+
+
+def _degree(flags: dict[str, Any], known: tuple[int, ...]) -> int:
+    degree = int(flags.get("degree", 3))
+    if degree not in known:
+        raise NotImplementedError(f"a surface of degree {degree}")
+    return degree
+
+
+def _pivot(names: Names, flags: dict[str, Any]) -> tuple[float, float, float]:
+    linear = names.scene.units.size("linear")
+    x, y, z = (float(v) * linear for v in flags.get("pivot", (0.0, 0.0, 0.0)))
+    return x, y, z
+
+
+# What Maya sets on the shape of a new surface
+_SURFACE_VALUES: tuple[tuple[Any, ...], ...] = (
+    ("visibleInReflections", True),
+    ("visibleInRefractions", True),
+    ("collisionOffsetVelocityMultiplier[0]", 0.0, 1.0, 1),
+    ("collisionDepthVelocityMultiplier[0]", 0.0, 1.0, 1),
+    ("divisionsU", 0),
+    ("divisionsV", 0),
+    ("curvePrecision", 4),
+    ("curvePrecisionShaded", 1),
+)
+
+
+def dress_nurbs(wiring: Wiring, shape: Node) -> None:
+    """Set what Maya does on the shape of a new curve or surface."""
+    name = wiring.names.name(shape)
+    set_attr(wiring, (f"{name}.visibility",), {"keyable": False})
+    if shape.type == "nurbsSurface":
+        for plug, *values in _SURFACE_VALUES:
+            set_attr(wiring, (f"{name}.{plug}", *values), {})
+
+
+def _nurbs(
+    names: Names,
+    wiring: Callable[[], Wiring],
+    flags: dict[str, Any],
+    kinds: tuple[str, str],
+    values: dict[str, str],
+    geometry: geo.NurbsCurve | geo.NurbsSurface,
+) -> tuple[Node, list[str]]:
+    """The transform and the curve or surface shape a primitive command makes,
+    `kinds` its creator node and the base name of its transform. Returns the
+    transform to select and what Maya returns."""
+    kind, default = kinds
+    shape_type, output = "nurbsSurface", "outputSurface"
+    if isinstance(geometry, geo.NurbsCurve):
+        shape_type, output = "nurbsCurve", "outputCurve"
     creator = None
     if flags.get("constructionHistory", True):
         _check_name(flags)
         # Maya makes the creator node first
-        creator = create_named(
-            names, wiring, "makeNurbCircle", default_name(names, "makeNurbCircle")
-        )
-    holder, shape = _transform_and_shape(
-        names, wiring, flags, "nurbsCircle", "nurbsCurve"
-    )
-    name = names.name(shape)
-    set_attr(wiring(), (f"{name}.visibility",), {"keyable": False})
+        creator = create_named(names, wiring, kind, default_name(names, kind))
+    holder, shape = _transform_and_shape(names, wiring, flags, default, shape_type)
+    dress_nurbs(wiring(), shape)
     made = [names.name(holder)]
-    if not flags.get("constructionHistory", True):
-        scene._set_geometry(shape, curve)
-        return holder, made
-    set_attr(wiring(), (f"{name}.tweak", True), {})
-    assert creator is not None  # made above with history
-    creator_name = names.name(creator)
-    _set_given(wiring(), creator_name, flags, _CIRCLE_VALUES)
-    connect_attr(scene, wiring(), (f"{creator_name}.outputCurve", f"{name}.create"), {})
-    made.append(creator_name)
+    if creator is None:
+        names.scene._set_geometry(shape, geometry)
+    else:
+        name, creator_name = names.name(shape), names.name(creator)
+        set_attr(wiring(), (f"{name}.tweak", True), {})
+        _set_given(wiring(), creator_name, flags, values)
+        plugs = (f"{creator_name}.{output}", f"{name}.create")
+        connect_attr(names.scene, wiring(), plugs, {})
+        made.append(creator_name)
+    if shape_type == "nurbsSurface":
+        shade(wiring(), shape)
     return holder, made
 
 
@@ -394,11 +565,13 @@ def _transform_and_shape(
         raise NotImplementedError(f"the name {flags['name']}, a word of MEL")
     if flags.get("name"):
         # A name only a node under another parent has is kept
-        base = asked_name(names, str(flags["name"]))
+        given = str(flags["name"])
+        base = asked_name(names, given)
         transform = _free_name(scene, base, True, None)
         # It goes whole before `Shape`, with the number it got when it is in
-        # no namespace
-        shape_name = f"{base if ':' in transform else transform}Shape"
+        # no namespace and holds no character Maya changes
+        kept = ":" in transform or given.rpartition(":")[2] not in base
+        shape_name = f"{base if kept else transform}Shape"
     else:
         transform = next_name(scene, in_namespace(names, default))
         stem = transform.rstrip("0123456789")

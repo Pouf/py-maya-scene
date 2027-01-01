@@ -212,7 +212,7 @@ def arclen(
     assert isinstance(found, geo.NurbsCurve)  # told by the type of the shape
     matrix = parent_matrix(wiring, path)
     controls = []
-    for x, y, z, weight in _controls(shape, found):
+    for x, y, z, weight in _controls(wiring, shape, found):
         place = point((x, y, z), matrix)
         controls.append((place[0], place[1], place[2], weight))
     degree = found.degree

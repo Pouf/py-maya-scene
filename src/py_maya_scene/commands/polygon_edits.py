@@ -13,14 +13,22 @@ from ..binary import geometry as geo
 from ..binary.scene_chunks import encode_components
 from ..resolvers.file_attributes import maya_year
 from . import component_sets, extrusions, polygons, subdivisions
+from .attributes import _drivers
 from .boxes import exact_world_bounding_box
 from .component_names import ranges
 from .component_sets import put, put_rest
 from .components import component_of, is_component, sizes
 from .edits import asked_name, next_name, set_attr
 from .flags import COMMAND_ERROR, FAILED, check_flags, check_no_history, strings
-from .geometry import has_history, keep_mesh, own_tags, shaped, stored, tweaks
-from .mesh_edits import LOCKED_MESH, one_mesh
+from .geometry import (
+    has_history,
+    keep_mesh,
+    own_tags,
+    shaped_mesh,
+    stored,
+    tweaks,
+)
+from .mesh_edits import LOCKED_MESH, Left, one_mesh
 from .mesh_queries import converted, face_edges
 from .names import in_namespace
 from .node_edits import _taken, create_named
@@ -41,19 +49,6 @@ if TYPE_CHECKING:
     from .point_edits import Change
 
 _TAGGED = re.compile(r"(\w+)\[(\d+)(?::(\d+))?\]")
-
-
-class Left(NamedTuple):
-    """The components a command leaves selected."""
-
-    node: Node
-    kind: str
-    # How many the mesh had when they were named
-    count: int
-    # None for all of them, which Maya writes `[*]`
-    picked: Collection[int] | None
-    # Whether each is named alone
-    apart: bool = False
 
 
 class _Asked(NamedTuple):
@@ -88,12 +83,13 @@ def _mesh_of(wiring: Wiring, node: Node, command: str) -> geo.Mesh:
         raise NotImplementedError(f"{command} of the instanced {node.name}")
     if node.attr("pt").locked:
         raise NotImplementedError(f"{command} of {node.name}, whose tweaks are locked")
+    if _drivers(wiring, node.attr("pt")):
+        raise NotImplementedError(f"{command} of {node.name}, of connected tweaks")
     if node.locked:
         if command == "delete":
             raise RuntimeError(f"Cannot delete locked node '{node.name}'.")
         raise RuntimeError(f"{LOCKED_MESH}\n{FAILED.format(command)}")
-    mesh = shaped(wiring, node)
-    assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
+    mesh = shaped_mesh(wiring, node)
     if not mesh.faces:
         raise NotImplementedError(f"{command} of {node.name}, a mesh with no faces")
     return mesh
@@ -524,8 +520,7 @@ def normal_per_vertex(
     node, _, parts = one_mesh(wiring, args)
     if parts is None or any(part.kind not in ("vtx", "vtxFace") for part in parts):
         raise RuntimeError(COMMAND_ERROR)
-    mesh = shaped(wiring, node)
-    assert isinstance(mesh, geo.Mesh)  # told by the type of the shape
+    mesh = shaped_mesh(wiring, node)
     fans = wiring.once(node, "fans", lambda: polygons.Fans(mesh))
     corners = _corners_named(fans, parts)
     kept = wiring.once(node, "locked", lambda: polygons.locked_normals(mesh))

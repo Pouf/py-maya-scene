@@ -9,7 +9,8 @@ give are worked out by `deformers.py`.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
+from functools import partial
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple, Sequence
 
 from ..attribute_paths import parse_path, path_name, root_name
 from ..binary import geometry as geo
@@ -22,6 +23,7 @@ from ..resolvers.file_attributes import type_chain
 from .attributes import resolved
 from .component_names import numbers_in, ranges
 from .connections import instanced
+from .creators import Created, created
 from .deformers import (
     Rest,
     deform,
@@ -30,11 +32,7 @@ from .deformers import (
 )
 from .nodes import _intermediate, is_a
 from .nurbs import basis, bezier, blended, homogeneous, projected, repeats
-from .primitives import (
-    Created,
-    Tag,
-    created,
-)
+from .primitives import Tag
 from .transforms import (
     Point,
     inverse,
@@ -58,6 +56,11 @@ _INPUTS = {
 }
 # The plug a shape gives its geometry through, before its transform
 _LOCAL = {"mesh": "o", "nurbsCurve": "l", "nurbsSurface": "l", "lattice": "lo"}
+_GEOMETRY: dict[str, Any] = {
+    "mesh": geo.Mesh,
+    "nurbsCurve": geo.NurbsCurve,
+    "nurbsSurface": geo.NurbsSurface,
+}
 # What names the points of a shape, by shape type
 POINTS = {"mesh": "vtx", "nurbsCurve": "cv", "nurbsSurface": "cv", "lattice": "pt"}
 # The tweaks a shape adds to the points it stores
@@ -70,7 +73,17 @@ _KEEPING = {
     "polyTweak": ("ip", "inputPolymesh"),
 }
 # Deformers a new one can go after or before
-DEFORMERS = ("skinCluster", "blendShape", "cluster", "deltaMush", "ffd")
+DEFORMERS = (
+    "skinCluster",
+    "blendShape",
+    "cluster",
+    "deltaMush",
+    "ffd",
+    "nonLinear",
+    "softMod",
+    "tension",
+    "wire",
+)
 
 
 def _keeping(node: Node) -> tuple[str, ...]:
@@ -163,11 +176,8 @@ def history(wiring: Wiring, shape: Node) -> History | None:
         return None
     _, source = found
     made = created(wiring, source.node)
-    if made is not None:
-        if kind == "mesh" and isinstance(made.geometry, geo.Mesh):
-            return History([source.node], plug, made, source.node)
-        if kind == "nurbsCurve" and isinstance(made.geometry, geo.NurbsCurve):
-            return History([source.node], plug, made, source.node)
+    if made is not None and isinstance(made.geometry, _GEOMETRY.get(kind, ())):
+        return History([source.node], plug, made, source.node)
     makers: list[Node] = []
     current = source.node
     while _keeping(current):
@@ -282,6 +292,11 @@ def _given(wiring: Wiring, source: Plug, taker: Node) -> tuple[Geometry, Node | 
         return _moved_to(found, moved), shape
     if shape is None:
         raise NotImplementedError(f"{node.name}, which deforms no shape")
+    if node.type == "transferAttributes" and isinstance(found, geo.Mesh):
+        # It takes helpers of this module, through others
+        from .transfers import transferred
+
+        return transferred(wiring, node, found, shape), shape
     sizes, places = _places(found)
     inside = _inside(wiring, node, index, shape, found, sizes)
     moved = deform(
@@ -345,18 +360,25 @@ def shaped(wiring: Wiring, shape: Node) -> Geometry:
     return wiring.once(shape, "shape", lambda: _shaped(wiring, shape))
 
 
+def shaped_mesh(wiring: Wiring, shape: Node) -> geo.Mesh:
+    """What `shaped` gives for a shape of type `mesh`."""
+    found = shaped(wiring, shape)
+    assert isinstance(found, geo.Mesh)  # told by the type of the shape
+    return found
+
+
 def _shaped(wiring: Wiring, shape: Node) -> Geometry:
     found = stored(wiring, shape)
     numbers: list[float] = []
     if isinstance(found, geo.Lattice):
-        for place in _controls(shape, found):
+        for place in _controls(wiring, shape, found):
             numbers += place
         return found._replace(points=numbers)
     if isinstance(found, geo.Mesh):
-        for place in _controls(shape, found, True):
+        for place in _controls(wiring, shape, found, True):
             numbers += place[:3]
         return found._replace(points=numbers)
-    for place in _controls(shape, found):
+    for place in _controls(wiring, shape, found):
         numbers += place if found.rational else place[:3]
     return found._replace(points=numbers, dimension=3)
 
@@ -582,9 +604,9 @@ class Target(NamedTuple):
     moves: list[tuple[float, float, float, float]]
 
 
-def target_kept(wiring: Wiring, plug: Attribute) -> Target:
-    """What a blend shape stores of the target a shape gives it through
-    `plug`, once the shape is gone."""
+def target_rest(wiring: Wiring, plug: Attribute) -> tuple[Geometry, Rest]:
+    """The geometry the target of a blend shape that has `plug` starts
+    from."""
     node = plug.node
     index = plug._path[0][1]
     assert index is not None  # the plug of a target
@@ -595,13 +617,22 @@ def target_kept(wiring: Wiring, plug: Attribute) -> Target:
     if shape is None:
         raise NotImplementedError(f"the target {plug}, of no shape")
     sizes, places = _places(found)
-    sides = _sides(found)
 
     def take(other: Node) -> Points:
         return _places(shaped(wiring, other))[1]
 
-    rest = Rest(shape, places, sizes, take)
+    return found, Rest(shape, places, sizes, take)
+
+
+def target_kept(wiring: Wiring, plug: Attribute) -> Target:
+    """What a blend shape stores of the target a shape gives it through
+    `plug`, once the shape is gone."""
+    node = plug.node
+    found, rest = target_rest(wiring, plug)
+    sizes, sides = rest.sizes, _sides(found)
     name = path_name(plug._path[:-1])
+    if node.attr(f"{path_name(plug._path[:-2])}.postDeformersMode").value:
+        raise NotImplementedError(f"the target {plug}, by the tangents of the shape")
     moves = target_moves(wiring, node, name, rest)
     values = []
     meshed = isinstance(found, geo.Mesh)
@@ -650,9 +681,27 @@ def sets_by_name(node: Node, multi: str, leaf: str) -> dict[str, int]:
 
 
 def set_indices(node: Node, multi: str, leaf: str, names: list[str]) -> list[int]:
-    """The elements of `uvst` or `clst` that hold the sets of these names."""
+    """The elements of `uvst` or `clst` that hold the sets of these names, new
+    ones for those the node lacks."""
     held = sets_by_name(node, multi, leaf)
+    missing = [name for name in names if name not in held]
+    for name in missing:
+        held[name] = max(held.values(), default=-1) + 1
+        node.attr(f"{multi}[{held[name]}].{leaf}")._write(name)
+    if missing:
+        resize(node, multi)
     return [held[name] for name in names]
+
+
+def resize(node: Node, multi: str) -> None:
+    """Give the multi of the UV or colour sets the size Maya writes."""
+    sizes = []
+    for record, path in node.attr(multi)._records():
+        if len(path) == 1 and path[0][1] is None and record.size() is not None:
+            sizes.append(record)
+    count = len(node.attr(multi)._element_indices())
+    node.scene._remove_records(node, sizes)
+    node.scene._add_size(node, multi, count)
 
 
 # What a mesh shape stores of its mesh besides the mesh itself
@@ -665,12 +714,13 @@ def _keep_points(
     """Store in a curve, a surface or a lattice its geometry, with the tweaks
     of the shape in the points. A shape with no history tweaks no point."""
     scene = shape.scene
-    if tweaks(shape):
+    moved = tweaks(shape)
+    if moved:
         values: list[float] = []
         size, weighted = 3, True
         if not isinstance(found, geo.Lattice):
             size, weighted = found.dimension, found.rational
-        for place in _controls(shape, found):
+        for place in _tweaked(shape, found, moved):
             if size == 2 and abs(place[2]) > 1e-12:
                 raise NotImplementedError("a flat curve that leaves its plane")
             values += place[:size]
@@ -760,6 +810,10 @@ def topology(wiring: Wiring, node: Node) -> geo.Mesh:
             raise NotImplementedError(
                 f"the topology of {node.name}, which {source.type} {source.name} makes"
             )
+        if source.type == "transferAttributes":
+            given = [resolved(wiring, source.attr(name)) for name in ("uvs", "col")]
+            if any(given):
+                return shaped_mesh(wiring, current)
         before = geometry_into(wiring, plug)
         plug = None if before is None else before[1]
     found = wiring.kept(current, "geometry", lambda: _held(current))
@@ -777,12 +831,80 @@ def tweaks(node: Node) -> dict[int, Point]:
     return found
 
 
+def _driven_tweaks(wiring: Wiring, node: Node) -> dict[int, list[float | None]]:
+    """What connections give the tweaks of a shape, by index, None for an axis
+    they leave."""
+    return wiring.once(node, "driven tweaks", partial(_read_driven, wiring, node))
+
+
+def _read_driven(wiring: Wiring, node: Node) -> dict[int, list[float | None]]:
+    multi = TWEAKS[_shape_type(node)]
+    driven = []
+    for _, _, destination in wiring.entries(node):
+        if destination.node is node and destination.attribute.startswith(f"{multi}["):
+            driven.append(node.attr(instanced(destination)))
+    found: dict[int, list[float | None]] = {}
+    for plug in driven:
+        given = resolved(wiring, plug)
+        (_, index), *child = plug._path
+        assert index is not None  # the connection goes into an element
+        if child:
+            # One axis, `px` of a mesh and `xv` of the others
+            place = found.setdefault(index[0], [None, None, None])
+            place["xyz".index(child[0][0].strip("pv"))] = given
+        else:
+            found[index[0]] = list(given)
+    return found
+
+
+def _changed(
+    place: Sequence[float], given: list[float | None], size: float = 1.0
+) -> Point:
+    """A place with the numbers given, None leaving those it has."""
+    x, y, z = [a if b is None else b * size for a, b in zip(place, given)]
+    return x, y, z
+
+
+def shown_tweaks(wiring: Wiring, node: Node) -> dict[int, Point]:
+    """`tweaks` with what connections give in place of what the shape keeps."""
+    found = tweaks(node)
+    for index, given in _driven_tweaks(wiring, node).items():
+        found[index] = _changed(found.get(index, (0.0, 0.0, 0.0)), given)
+    return found
+
+
 def _controls(
-    node: Node, found: Geometry, single: bool = False
+    wiring: Wiring, node: Node, found: Geometry, single: bool = False
 ) -> list[tuple[float, float, float, float]]:
     """The points of a shape in its own space with their weights, in
     centimetres, tweaks added, with `single` as Maya adds them, in 32 bit
-    floats."""
+    floats. What connections give a curve, a surface or a lattice with no
+    history is the place of its points."""
+    if isinstance(found, geo.Mesh) or has_history(wiring, node):
+        return _tweaked(node, found, shown_tweaks(wiring, node), single)
+    result = _tweaked(node, found, tweaks(node), single)
+    size = node.scene.units.size("linear")
+    for index, given in _driven_tweaks(wiring, node).items():
+        for place in _with_repeats(found, index):
+            if place < len(result):
+                x, y, z, weight = result[place]
+                result[place] = (*_changed((x, y, z), given, size), weight)
+    return result
+
+
+def _with_repeats(found: Geometry, index: int) -> list[int]:
+    """The points that go with one, those a closed shape repeats too, none for
+    one that goes with an earlier one."""
+    if not isinstance(found, (geo.NurbsCurve, geo.NurbsSurface)):
+        return [index]
+    places = list(repeats(found, index))
+    return places if index == places[0] else []
+
+
+def _tweaked(
+    node: Node, found: Geometry, moved: dict[int, Point], single: bool = False
+) -> list[tuple[float, float, float, float]]:
+    """`_controls` with the tweaks given."""
     rounded = float32_or_infinity if single else float
     if isinstance(found, geo.Mesh):
         dimension, size = 3, 3
@@ -798,15 +920,10 @@ def _controls(
         weight = numbers[start + dimension] if size > dimension else 1.0
         result.append((x, y, z, weight))
     linear = node.scene.units.size("linear")
-    moved = tweaks(node)
-    if isinstance(found, (geo.NurbsCurve, geo.NurbsSurface)):
-        # The points a closed shape repeats go with the first ones
-        given, moved = moved, {}
-        for index, tweak in given.items():
-            places = repeats(found, index)
-            if index == places[0]:
-                moved.update(dict.fromkeys(places, tweak))
-    for index, (x, y, z) in moved.items():
+    added: dict[int, Point] = {}
+    for index, tweak in moved.items():
+        added.update(dict.fromkeys(_with_repeats(found, index), tweak))
+    for index, (x, y, z) in added.items():
         if index >= len(result):
             continue
         px, py, pz, weight = result[index]
@@ -824,12 +941,14 @@ def _controls(
 def points(wiring: Wiring, node: Node, single: bool = False) -> list[Point]:
     """The points of a shape in its own space, in centimetres, tweaks added,
     with `single` in 32 bit floats as Maya holds them."""
-    return points_of(node, stored(wiring, node), single)
+    return points_of(wiring, node, stored(wiring, node), single)
 
 
-def points_of(node: Node, found: Geometry, single: bool = False) -> list[Point]:
+def points_of(
+    wiring: Wiring, node: Node, found: Geometry, single: bool = False
+) -> list[Point]:
     """`points` of a shape whose geometry was read before."""
-    return [(x, y, z) for x, y, z, _ in _controls(node, found, single)]
+    return [(x, y, z) for x, y, z, _ in _controls(wiring, node, found, single)]
 
 
 def _shape_named(names: Names, word: str) -> tuple[Node, str]:
@@ -860,10 +979,10 @@ def _placed(position: Point, matrix: list[float]) -> Point:
     return x, y, z
 
 
-def point_at(node: Node, found: Geometry, values: list[float]) -> Point:
+def point_at(wiring: Wiring, node: Node, found: Geometry, values: list[float]) -> Point:
     """Where a curve or a surface is at a parameter, or at two, in its own
     space, in centimetres."""
-    controls = homogeneous(_controls(node, found))
+    controls = homogeneous(_controls(wiring, node, found))
     if isinstance(found, geo.NurbsCurve) and len(values) == 1:
         shares = basis(found.knots, found.degree, len(controls), values[0])
         place = blended(controls, *shares)
@@ -880,10 +999,12 @@ def point_at(node: Node, found: Geometry, values: list[float]) -> Point:
     return projected([place])[0]
 
 
-def edit_points(node: Node, found: geo.NurbsCurve) -> list[Point]:
+def edit_points(wiring: Wiring, node: Node, found: geo.NurbsCurve) -> list[Point]:
     """Where a curve is at the ends of its spans, in its own space, in
     centimetres. The end of a closed curve is its start."""
-    ends = bezier(found.knots, homogeneous(_controls(node, found)), found.degree)
+    ends = bezier(
+        found.knots, homogeneous(_controls(wiring, node, found)), found.degree
+    )
     ends = ends[:: found.degree]
     if len(ends) != found.spans + 1:
         raise NotImplementedError(f"the edit points of {node.name}, knots repeated")
@@ -899,6 +1020,8 @@ def shown(wiring: Wiring, node: Node) -> bool:
 
 
 def _uv_set(mesh: geo.Mesh, name: str | None) -> tuple[list[float], list[int]]:
+    """The UVs of a set and those of each corner, of the current set for none
+    or a name the mesh lacks."""
     if not mesh.uv_sets:
         return [], []
     if name is None:
@@ -907,4 +1030,4 @@ def _uv_set(mesh: geo.Mesh, name: str | None) -> tuple[list[float], list[int]]:
     for set_name, uvs, ids in mesh.uv_sets:
         if set_name == name:
             return uvs, ids
-    raise RuntimeError(f"UV set {name} does not exist")
+    return _uv_set(mesh, None)

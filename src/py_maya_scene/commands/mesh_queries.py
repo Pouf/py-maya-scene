@@ -22,7 +22,6 @@ from .geometry import (
     _shape_named,
     _uv_set,
     points,
-    points_of,
     topology,
 )
 from .nodes import _intermediate, plug_owners
@@ -92,7 +91,7 @@ def vertices_joined(mesh: geo.Mesh, faces: list[list[list[int]]]) -> Roots:
 def _uvs_of_faces(mesh: geo.Mesh, ids: list[int]) -> list[list[int]]:
     """The UVs at the corners of each face, none for a corner with no UV."""
     found = []
-    for corners in _face_corners(mesh):
+    for corners in geo.corners_of(mesh):
         found.append([ids[c] for c in corners if ids and ids[c] >= 0])
     return found
 
@@ -216,7 +215,7 @@ def poly_info(
     faces = wiring.once(node, "faces", lambda: geo.faces_of(mesh))
     told = []
     if asked == ["faceNormals"]:
-        places = points_of(node, mesh, True)
+        places = points(wiring, node, True)
         for number in numbers or range(len(faces)):
             if len(faces[number]) != 1:
                 raise NotImplementedError("polyInfo faceNormals of a face with holes")
@@ -373,17 +372,6 @@ def poly_evaluate(
         found = [_placed(p, matrix) for p in found]
     # Areas in square centimetres, as Maya gives them
     return sum((_area(found, loops) for loops in faces), 0.0)
-
-
-def _face_corners(mesh: geo.Mesh) -> list[list[int]]:
-    """The face-vertex indices of each face, which UV and colour ids follow."""
-    found = []
-    corner = 0
-    for loops in geo.faces_of(mesh):
-        size = sum(len(loop) for loop in loops)
-        found.append(list(range(corner, corner + size)))
-        corner += size
-    return found
 
 
 def _uv_box(found: list[list[float]]) -> list[list[float]]:

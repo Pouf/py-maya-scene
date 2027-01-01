@@ -303,13 +303,9 @@ def _locked(mesh: geo.Mesh, ids: list[int]) -> list[list[float] | None]:
 
 def unchanged(mesh: geo.Mesh) -> Edited:
     """A mesh whose vertices, edges and faces stay."""
-    draft = Draft(mesh)
-    origins = {
-        "vtx": draft.vertices,
-        "e": [edge.source for edge in draft.edges],
-        "f": [face.source for face in draft.faces],
-    }
-    return Edited(mesh, origins)
+    faces = sum(1 for word in mesh.faces if word & geo.FACE_END)
+    counts = {"vtx": len(mesh.points) // 3, "e": len(mesh.edges) // 2, "f": faces}
+    return Edited(mesh, {kind: list(range(count)) for kind, count in counts.items()})
 
 
 def keep_faces(mesh: geo.Mesh, kept: Iterable[int]) -> Edited:

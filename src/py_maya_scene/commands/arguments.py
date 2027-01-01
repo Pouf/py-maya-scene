@@ -23,13 +23,14 @@ _NOTHING_SELECTED = "Error retrieving default arguments"
 _NEEDING = frozenset(
     """aimConstraint attachCurve bakeResults closeCurve copyKey cutKey duplicateCurve
     editDisplayLayerMembers exactWorldBoundingBox fitBspline instance keyframe
-    listAttr loft makeIdentity objectCenter orientConstraint parent
-    parentConstraint pasteKey pointConstraint pointPosition poleVectorConstraint
+    listAttr loft makeIdentity normalConstraint objectCenter orientConstraint
+    parent parentConstraint pasteKey pointConstraint pointOnPolyConstraint
+    pointPosition poleVectorConstraint
     polyDelFacet polyExtrudeEdge polyExtrudeFacet polyMergeUV polyMergeVertex
     polyMoveVertex polyNormal polySmooth polySoftEdge polyToCurve polyTriangulate
     rebuildCurve rebuildSurface reorder reverseCurve reverseSurface
     scaleConstraint scaleKey selectKey setDrivenKeyframe setInfinity setKeyframe
-    transformLimits""".split()
+    tangentConstraint transformLimits""".split()
 )
 
 # The commands that read the selection themselves, whether they are given an
@@ -43,8 +44,10 @@ _READING_SELECTION = frozenset(
 
 # The commands that take the DAG nodes selected and pass over the rest
 ON_DAG = frozenset(
-    """exactWorldBoundingBox instance makeIdentity objectCenter parent reorder
-    transformLimits""".split()
+    """aimConstraint exactWorldBoundingBox instance makeIdentity normalConstraint
+    objectCenter orientConstraint parent parentConstraint pointConstraint
+    pointOnPolyConstraint poleVectorConstraint reorder scaleConstraint
+    tangentConstraint transformLimits""".split()
 )
 
 # Those of them that take a single node

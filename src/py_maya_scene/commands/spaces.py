@@ -264,11 +264,11 @@ def _move(scene: Scene, names: Names, flags: dict[str, Any]) -> str:
     given, asked = (str(word) for word in flags["moveNamespace"])
     index = names.scene._names()
     source, target = _absolute(names, given), _absolute(names, asked)
+    if target and not index.is_space(target):
+        raise RuntimeError("No namespace matches name: ''.")
     if source and not index.is_space(source):
         # Maya names the other one
         raise RuntimeError(f"No namespace matches name: '{asked}'.")
-    if target and not index.is_space(target):
-        raise RuntimeError("No namespace matches name: ''.")
     if source == target:
         log.warning("The source and the destination namespaces are the same.")
         return source

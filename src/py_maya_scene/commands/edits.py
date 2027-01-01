@@ -55,6 +55,7 @@ from .attributes import (
     within_limits,
 )
 from .connections import CONVERSIONS, Plug, instanced, plug_at
+from .creators import Created
 from .flags import COMMAND_ERROR, check_flags, no_more, several, strings
 from .names import in_namespace
 from .nodes import (
@@ -74,7 +75,6 @@ from .nodes import (
     spread,
     unaliased,
 )
-from .primitives import Created
 
 if TYPE_CHECKING:
     from ..binary.scene_chunks import Attr
@@ -120,6 +120,9 @@ def _number(plug: Attribute, name: str, value: Any, clamp: bool) -> Any:
     number = float(value)
     limits = _limits(plug)
     low, high = limits.get("minimum"), limits.get("maximum")
+    if kind == "time":
+        # Maya holds no time to its limits
+        low = high = None
     if kind == "bool":
         low, high = [0.0], [1.0]
     if low is not None and number < low[0]:
@@ -451,6 +454,12 @@ def set_free(
         set_free(wiring, node, child, value, bounded=bounded)
 
 
+def set_plug(wiring: Wiring, node: Node, attribute: str, *values: Any) -> None:
+    """Set a plug of a node, a text as a string."""
+    flags = {"type": "string"} if isinstance(values[0], str) else {}
+    set_attr(wiring, (f"{wiring.names.name(node)}.{attribute}", *values), flags)
+
+
 def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> None:
     sized = "size" in flags
     check_flags("setAttr", flags, _SET_FLAGS)
@@ -518,6 +527,8 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
         )
     if values:
         _set_value(wiring, attribute, name, values, flags)
+        if attribute.name == "ufe" and attribute.node.type == "imagePlane":
+            _follow_time(wiring, attribute.node)
     # The plug a proxy stands for holds the lock of both. From Maya 2023 on
     # the two share whether they are keyable and in the channel box too
     stood = stands_for(wiring, attribute)
@@ -539,6 +550,24 @@ def set_attr(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> No
     if "keyable" in flags:
         for one in shown:
             _keep_keyable(one, bool(flags["keyable"]))
+
+
+def _follow_time(wiring: Wiring, node: Node) -> None:
+    """Connect the time to the frame of an image plane that shows a sequence,
+    and disconnect it from one that no longer does."""
+    scene = node.scene
+    time, frame = ":time1.outTime", f"{wiring.names.name(node)}.frameExtension"
+    sequence = bool(resolved(wiring, node.attr("useFrameExtension")))
+    driver = wiring.driver(node, "fe")
+    if sequence and driver is None:
+        connect_attr(scene, wiring, (time, frame), {})
+    elif not sequence and driver is not None:
+        through = driver.node
+        if through.type == "timeToUnitConversion":
+            made = wiring.names.name(through)
+            disconnect_attr(scene, wiring, (f"{made}.output", frame), {})
+            disconnect_attr(scene, wiring, (time, f"{made}.input"), {})
+            scene._remove_nodes([through])
 
 
 def _check_shown(attribute: Attribute, name: str) -> None:
@@ -1569,7 +1598,7 @@ def _add_alias(scene: Scene, names: Names, node: Node, alias: str, target: str) 
         )
     aliases = {name: aliased for name, aliased in aliases.items() if aliased != target}
     aliases[alias] = target
-    _store_aliases(scene, names, node, aliases)
+    store_aliases(scene, names, node, aliases)
 
 
 def _remove_alias(scene: Scene, wiring: Wiring, plug: str) -> None:
@@ -1590,7 +1619,7 @@ def drop_alias(wiring: Wiring, node: Node, plug: str) -> None:
     scene = node.scene
     aliases = {name: held for name, held in node.aliases().items() if held != plug}
     if aliases:
-        _store_aliases(scene, wiring.names, node, aliases)
+        store_aliases(scene, wiring.names, node, aliases)
         return
     scene._set_aliases(node, [])
     if not node.locked:
@@ -1624,9 +1653,10 @@ ALIAS_FLAGS = {
 }
 
 
-def _store_aliases(
+def store_aliases(
     scene: Scene, names: Names, node: Node, aliases: dict[str, str]
 ) -> None:
+    """Store the aliases of a node, in the attribute that holds them."""
     if "aal" not in node._added_names.values():
         add_attr(scene, names, {}, (names.name(node),), ALIAS_FLAGS)
     pairs = []

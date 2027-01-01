@@ -733,7 +733,9 @@ class Scene:
             node.rename(name, shapes=False)
             return node
         self._before_edit()
-        stored = None if parent is None else self._stored_name(parent, parent.path)
+        stored = None
+        if parent is not None:
+            stored = self._parent_name(parent)
         transform = "transform" in type_chain(node_type, self.version)
         uid = str(uuid.uuid4()).upper()
         record = self._storage.add_node(node_type, name, stored, uid, transform, shared)
@@ -837,7 +839,7 @@ class Scene:
         child._own()
         parent._own()
         self._before_edit()
-        stored = self._stored_name(parent, parent.path)
+        stored = self._parent_name(parent)
         anchor = parent if after is None else after
         self._storage.add_instance(child.path, stored, anchor._record)
         self._extra_parents = None
@@ -900,7 +902,7 @@ class Scene:
             if self._find(record.child, primary=True) is not child:
                 continue
             if self._find(record.parent) is old:
-                record.set_names(record.child, self._stored_name(new, new.path))
+                record.set_names(record.child, self._parent_name(new))
                 storage.move_instances_last([record])
         self._attachments += 1
         self._attached[id(child), id(new)] = self._attachments
@@ -999,6 +1001,16 @@ class Scene:
             self._order = {id(node): index for index, node in enumerate(nodes)}
             self._next_order = len(nodes)
         return self._maya_nodes
+
+    def _list_in_turn(self, nodes: list[Node]) -> None:
+        """List nodes in the order given, in the places they have."""
+        listed = self._all_nodes()
+        known = {id(node) for node in nodes}
+        places = [at for at, node in enumerate(listed) if id(node) in known]
+        ranks = sorted(self._order[id(node)] for node in nodes)
+        for node, place, rank in zip(nodes, places, ranks):
+            listed[place] = node
+            self._order[id(node)] = rank
 
     def _type_node(self, type_name: str) -> Node:
         """A node of a type, in no list of the scene, to ask its attributes."""
@@ -1452,14 +1464,21 @@ class Scene:
     def _stored_name(self, node: Node, path: str) -> str:
         """The name files give a node in a connection. Its own when no other
         node has it, else its path, which also tells an instance, and the
-        root namespace for a default node."""
-        if node.is_default:
+        root namespace for a node Maya has in every scene."""
+        if node.is_default or node._record.shared:
             return f":{node.name}"
         if node.is_dag and len(self._names().get(node.name, ())) > 1:
             return path
         if node.is_dag and len(node.paths) > 1:
             return path
         return node.name
+
+    def _parent_name(self, node: Node) -> str:
+        """The name files give a node above another, with no root namespace for
+        one Maya has in every scene."""
+        if len(self._names().get(node.name, ())) > 1:
+            return node.path
+        return self._stored_name(node, node.path).lstrip(":")
 
     def _connect(
         self, source: Plug, destination: Plug, next_available: bool

@@ -425,6 +425,32 @@ class Wiring:
                 return position, source
         return None
 
+    def sources(self, node: Node, attribute: str) -> dict[int, Plug]:
+        """The plugs connected into the elements of a multi, by index, or into
+        a plug, at index 0. `attribute` is the short name of the multi, then
+        of the child of each that is connected, `tg.tpm`."""
+        multi, _, child = attribute.partition(".")
+        found = {}
+        for _, source, destination in self.entries(node):
+            if destination.node is not node:
+                continue
+            head, bracket, rest = instanced(destination).partition("[")
+            if head != multi:
+                continue
+            index, _, tail = rest.partition("]")
+            if not bracket:
+                found[0] = source
+            elif tail.lstrip(".") == child:
+                found[int(index)] = source
+        return found
+
+    def taker(self, node: Node, kind: str) -> Node | None:
+        """The first node of a type that a plug of `node` is connected into."""
+        for _, source, destination in self.entries(node):
+            if source.node is node and destination.node.type == kind:
+                return destination.node
+        return None
+
     def record(self, position: int) -> ConnectionRecord | None:
         """The record of the connection at `position`, None for one Maya
         makes itself and for a relationship."""
@@ -453,6 +479,12 @@ class Wiring:
             if not (has_attribute(node, attribute) and indexed(node, attribute)):
                 raise ValueError(f"No object matches name: {text}")
         short = node._short_name(attribute)
+        *parents, leaf = short.split(".")
+        if parents:
+            # Connections go by the path files write (`t.tx` > `tx`)
+            specs = node._specs()
+            kept = [p for p in parents if "[" in p or specs[p].multi]
+            short = ".".join((*kept, leaf))
         return plug_at(node, path, short)
 
     def name(self, plug: Plug, indexed: bool = False, full: bool = False) -> str:

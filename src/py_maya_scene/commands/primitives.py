@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, List, NamedTuple, Tuple
+from typing import List, Tuple
 
 from ..ascii.values import face_words
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.scene_chunks import float32_or_infinity as single
 from .component_names import ranges
-
-if TYPE_CHECKING:
-    from ..models.node import Node
-    from ..storage.base import Geometry
-    from .connections import Wiring
 
 # A component tag, its name, then the components as `.ma` writes them
 Tag = Tuple[str, List[str]]
@@ -44,9 +39,13 @@ def plain_mesh(
     faces: list[int],
     spread: list[float],
     ids: list[int],
-    sections: bytes = b"",
+    tags: list[Tag] | None = None,
 ) -> geo.Mesh:
-    """A mesh with one UV set, `map1`."""
+    """A mesh with one UV set, `map1`, and its component tags."""
+    sections = b""
+    if tags:
+        packed = [(name, sc.encode_components(texts, True)) for name, texts in tags]
+        sections = geo.encode_tags(packed)
     return geo.Mesh(
         points,
         edges,
@@ -143,10 +142,7 @@ def plane(
     rim_edges = sorted(index for _, found in named for index in found)
     named.append(("rim", rim_edges))
     listed = [(name, ranges("e", found)) for name, found in sorted(named)]
-    sections = geo.encode_tags(
-        [(name, sc.encode_components(texts, True)) for name, texts in listed]
-    )
-    return plain_mesh(points, edges, faces, spread, ids, sections), listed
+    return plain_mesh(points, edges, faces, spread, ids, listed), listed
 
 
 def direction(vector: tuple[float, ...]) -> tuple[float, float, float]:
@@ -158,11 +154,15 @@ def direction(vector: tuple[float, ...]) -> tuple[float, float, float]:
     return vector[0] / length, vector[1] / length, vector[2] / length
 
 
-class Created(NamedTuple):
-    """The geometry nodes give a shape, and the component tags of a mesh."""
-
-    geometry: Geometry
-    tags: list[Tag]
+def _between(degree: int, spans: int) -> tuple[list[float], list[float]]:
+    """The knots from 0 to 1 of a clamped row of points, and where its points
+    stand so that it runs evenly."""
+    inner = [index / spans for index in range(1, spans)]
+    knots = [0.0] * degree + inner + [1.0] * degree
+    stands = [
+        sum(knots[start : start + degree]) / degree for start in range(spans + degree)
+    ]
+    return knots, stands
 
 
 def surface_plane(
@@ -170,28 +170,23 @@ def surface_plane(
     height: float,
     patches: tuple[int, int],
     degree: int,
-    sides: tuple[_Direction, _Direction],
+    axis: tuple[float, ...],
     pivot: _Direction,
 ) -> geo.NurbsSurface:
-    """The surface of `nurbsPlane`, `sides` the directions of u and v."""
+    """The surface of `nurbsPlane`, sizes in centimetres."""
+    sides = _plane_sides(axis)
     knots = []
     places = []
     for count, length in zip(patches, (width, height)):
-        inner = [index / count for index in range(1, count)]
-        line = [0.0] * degree + inner + [1.0] * degree
+        line, stands = _between(degree, count)
         knots.append(line)
-        places.append(
-            [
-                length * (sum(line[start : start + degree]) / degree - 0.5)
-                for start in range(count + degree)
-            ]
-        )
+        places.append([length * (stand - 0.5) for stand in stands])
     points: list[float] = []
     for across in places[0]:
         for along in places[1]:
-            for axis in range(3):
-                move = across * sides[0][axis] + along * sides[1][axis]
-                points.append(pivot[axis] + move)
+            for column in range(3):
+                move = across * sides[0][column] + along * sides[1][column]
+                points.append(pivot[column] + move)
     u, v = patches
     return geo.NurbsSurface(
         degree, degree, u, v, 0, 0, False, 3, knots[0], knots[1], points, b"N"
@@ -210,77 +205,6 @@ def _plane_sides(axis: tuple[float, ...]) -> tuple[_Direction, _Direction]:
         1 - y * y * share,
         -y,
     )
-
-
-def created(wiring: Wiring, node: Node) -> Created | None:
-    """What a creator node with nothing connected into it gives, None for
-    one this library cannot make."""
-    if any(d.node is node for _, _, d in wiring.entries(node)):
-        return None
-    linear = node.scene.units.size("linear")
-    if node.type == "makeNurbCircle":
-        sweep = node.attr("sweep").value * node.scene.units.size("angle")
-        if abs(sweep - 2 * math.pi) > 1e-9 or node.attr("useTolerance").value:
-            return None
-        normal = node.attr("normal").value
-        center = node.attr("center").value
-        curve = circle(
-            node.attr("radius").value * linear,
-            direction(normal),
-            (center[0] * linear, center[1] * linear, center[2] * linear),
-            node.attr("sections").value,
-            node.attr("degree").value,
-        )
-        return Created(curve, [])
-    if node.type == "makeNurbPlane":
-        width = node.attr("width").value * linear
-        x, y, z = node.attr("pivot").value
-        flat_surface = surface_plane(
-            width,
-            width * node.attr("lengthRatio").value,
-            (node.attr("patchesU").value, node.attr("patchesV").value),
-            node.attr("degree").value,
-            _plane_sides(node.attr("axis").value),
-            (x * linear, y * linear, z * linear),
-        )
-        return Created(flat_surface, [])
-    if node.type not in ("polyCube", "polyPlane", "polySphere"):
-        return None
-    axis = direction(node.attr("axis").value)
-    if node.type == "polySphere":
-        if node.attr("createUVs").value not in (0, 1, 2):
-            return None
-        ball = sphere(
-            node.attr("radius").value * linear,
-            node.attr("subdivisionsAxis").value,
-            node.attr("subdivisionsHeight").value,
-            axis,
-            node.attr("createUVs").value,
-        )
-        return Created(ball, [])
-    if node.type == "polyCube":
-        box = cube(
-            node.attr("width").value * linear,
-            node.attr("height").value * linear,
-            node.attr("depth").value * linear,
-            (
-                node.attr("subdivisionsWidth").value,
-                node.attr("subdivisionsHeight").value,
-                node.attr("subdivisionsDepth").value,
-            ),
-            axis,
-            node.attr("createUVs").value,
-        )
-        return Created(*box)
-    flat = plane(
-        node.attr("width").value * linear,
-        node.attr("height").value * linear,
-        node.attr("subdivisionsWidth").value,
-        node.attr("subdivisionsHeight").value,
-        axis,
-        node.attr("createUVs").value,
-    )
-    return Created(*flat)
 
 
 # Where the UVs of a cube start and end across it, where those of its right and
@@ -398,10 +322,7 @@ def cube(
         listed.append((name, ranges("f", list(range(first, first + high * deep)))))
         first += high * deep
     listed.sort()
-    sections = geo.encode_tags(
-        [(name, sc.encode_components(texts, True)) for name, texts in listed]
-    )
-    return plain_mesh(points, edges, faces, spread, ids, sections), listed
+    return plain_mesh(points, edges, faces, spread, ids, listed), listed
 
 
 def _cube_uvs(counts: tuple[int, int, int], uvs: int) -> tuple[list[float], list[int]]:
@@ -485,7 +406,8 @@ def _turned(places: list[_Direction], axis: _Direction) -> list[float]:
     if (x, y, z) == (0.0, 1.0, 0.0) or not (x or y or z):
         return [value for place in places for value in place]
     if y < -1 + 1e-9:
-        frame = ((-1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0))
+        left = math.sin(math.pi)
+        frame = ((-1.0, left, 0.0), (-left, -1.0, 0.0), (0.0, 0.0, 1.0))
     else:
         share = 1 / (1 + y)
         frame = (
@@ -496,7 +418,8 @@ def _turned(places: list[_Direction], axis: _Direction) -> list[float]:
     points: list[float] = []
     for place in places:
         for column in range(3):
-            points.append(single(sum(v * row[column] for v, row in zip(place, frame))))
+            moved = [single(v * row[column]) for v, row in zip(place, frame)]
+            points.append(single(single(moved[0] + moved[1]) + moved[2]))
     return points
 
 
@@ -512,8 +435,9 @@ def circle(
     it, of degree 1 an open polygon on it with knots at its corners'
     distances along one of radius 1."""
     side, up = _plane_sides(normal)
-    if degree not in (1, 3) or sections < 3:
-        raise NotImplementedError(f"circle of degree {degree} with {sections} sections")
+    if degree not in (1, 3):
+        raise NotImplementedError(f"circle of degree {degree}")
+    sections = max(sections, 4 if degree == 3 else 3)
     step = 2 * math.pi / sections
     corners = []
     if degree == 3:
@@ -546,6 +470,46 @@ def circle(
         across, along = end[0] - start[0], end[1] - start[1]
         knots.append(knots[-1] + math.sqrt(across * across + along * along))
     return geo.NurbsCurve(1, sections, 0, False, 3, knots, points)
+
+
+def surface_cylinder(
+    radius: float,
+    ratio: float,
+    counts: tuple[int, int],
+    degree: int,
+    axis: tuple[float, ...],
+    pivot: _Direction,
+) -> geo.NurbsSurface:
+    """The surface of `cylinder`, sizes in centimetres, `ratio` its height
+    over its radius and `counts` its sections around and its spans along."""
+    sections, spans = counts
+    ring = circle(radius, (0.0, 0.0, 1.0), (0.0, 0.0, 0.0), sections, degree)
+    up, side = _plane_sides(axis)
+    along = direction(axis)
+    knots, stands = _between(degree, spans)
+    points: list[float] = []
+    for stand in stands:
+        out = ratio * radius * (stand - 0.5)
+        for start in range(0, len(ring.points), 3):
+            x, y = ring.points[start], ring.points[start + 1]
+            for column in range(3):
+                move = out * along[column] + x * side[column] + y * up[column]
+                points.append(pivot[column] + move)
+    return geo.NurbsSurface(
+        degree,
+        degree,
+        spans,
+        ring.spans,
+        0,
+        # Maya closes a tube of straight sides, which a circle is not
+        1 if degree == 1 else ring.form,
+        False,
+        3,
+        [ratio * knot for knot in knots],
+        ring.knots,
+        points,
+        b"N",
+    )
 
 
 def sphere(

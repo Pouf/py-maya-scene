@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections import Counter
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -897,6 +898,64 @@ def scale_key(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> i
     for keys in scaled:
         keys.write(wiring)
     return len(scaled)
+
+
+_SNAP_FLAGS = (
+    "time",
+    "float",
+    "index",
+    "attribute",
+    "timeMultiple",
+    "valueMultiple",
+    "selected",
+    "shape",
+)
+_SKIPPED = (
+    "Had to skip snapping on some keys since multiple keys existed between the "
+    "snap multiple. Command result indicates number of skipped keys."
+)
+
+
+def snap_key(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> int:
+    """Move the keys picked to the nearest multiple of `timeMultiple`, 1 by
+    default, or their values to one of `valueMultiple`. Keys that would meet
+    stay where they are. Returns how many were in the way."""
+    check_flags("snapKey", flags, _SNAP_FLAGS)
+    times = flags.get("timeMultiple", None if "valueMultiple" in flags else 1.0)
+    values = flags.get("valueMultiple")
+    if times == 0 or values == 0:
+        raise RuntimeError("Snap multiple cannot be 0.0.")
+    skipped = 0
+    snapped = []
+    for curve in _own_curves("snapKey", wiring, args, flags):
+        keys = Keys(curve.node)
+        picked = keys.picked(flags)
+        if not picked:
+            continue
+        keys.touch(picked)
+        before = list(keys.inputs)
+        if values is not None:
+            for index in picked:
+                keys.values[index] = (
+                    round_half_away(keys.values[index] / values) * values
+                )
+        if times is not None:
+            goals = list(keys.inputs)
+            for index in picked:
+                goals[index] = round_half_away(goals[index] / times) * times
+            uses = Counter(goals)
+            for index in picked:
+                if uses[goals[index]] == 1:
+                    keys.inputs[index] = goals[index]
+            skipped += len(goals) - len(uses)
+            keys.follow(picked, before)
+            keys.sort()
+        snapped.append(keys)
+    for keys in snapped:
+        keys.write(wiring)
+    if skipped:
+        log.warning(_SKIPPED)
+    return skipped
 
 
 _TANGENT_EDITS = (

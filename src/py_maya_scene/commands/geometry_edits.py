@@ -21,7 +21,7 @@ from .geometry import (
     geometry_input,
     has_history,
     points_of,
-    shaped,
+    shaped_mesh,
     stored,
     tweaks,
 )
@@ -34,7 +34,6 @@ from .transforms import (
     PLACING,
     Placement,
     _children,
-    _rotation_part,
     above_node,
     check_driven,
     decompose,
@@ -47,6 +46,7 @@ from .transforms import (
     rotation,
     scaling,
     translation,
+    turn_part,
     world_matrix,
     write,
 )
@@ -132,14 +132,11 @@ def _written(wiring: Wiring, node: Node, values: dict[str, list[float]]) -> Chan
 def _check_skinned(wiring: Wiring, node: Node) -> None:
     """Refuse a node with a joint of a skin cluster in it, as Maya."""
     for below in node.scene._subtree(node):
-        if below.type != "joint":
-            continue
-        for _, source, destination in wiring.entries(below):
-            if source.node is below and destination.node.type == "skinCluster":
-                raise RuntimeError(
-                    "Freeze Transform or Reset Transform was not applied because "
-                    f"node {wiring.names.name(below)} is a joint and has skin attached."
-                )
+        if below.type == "joint" and wiring.taker(below, "skinCluster") is not None:
+            raise RuntimeError(
+                "Freeze Transform or Reset Transform was not applied because "
+                f"node {wiring.names.name(below)} is a joint and has skin attached."
+            )
 
 
 def _check_limits(wiring: Wiring, node: Node) -> None:
@@ -392,15 +389,14 @@ def _shape_frozen(
     normals: list[float] = []
     mesh = isinstance(geometry, geo.Mesh)
     if isinstance(geometry, geo.Mesh):
-        tweaked = shaped(wiring, shape)
-        assert isinstance(tweaked, geo.Mesh)  # told by the type of the shape
+        tweaked = shaped_mesh(wiring, shape)
         normals = polygons.frozen_normals(tweaked, through, normal)
         if normals and keeps:
             raise NotImplementedError(f"{name}, mirrored with its normals frozen")
     elif not isinstance(geometry, geo.Lattice) and geometry.dimension != 3:
         raise NotImplementedError(f"{name}, a {shape.type}")
     moves = {}
-    for index, place in enumerate(points_of(shape, geometry, mesh)):
+    for index, place in enumerate(points_of(wiring, shape, geometry, mesh)):
         moves[index] = point(place, through)
     put = points_stored(wiring, shape, geometry, moves, name)
 
@@ -533,7 +529,7 @@ def _points_change(
         if flags.get("localSpace") and not in_world:
             # By an offset in the space the transform is in
             above = parent_matrix(wiring, holder.path)
-            offset = point(offset, _rotation_part(above))
+            offset = point(offset, turn_part(above))
         # By an offset in the world
         return product(world, translation(*offset), back)
     pivot = flags.get("pivot")
@@ -556,7 +552,7 @@ def _points_change(
     if in_world:
         # Maya reads the angles from the turn as the transform's matrix
         # gives it, scale and shear left in
-        frame = _rotation_part(world)
+        frame = turn_part(world)
         angles = maya_angles(product(frame, rotation(angles), inverse(frame)), 0)
     # A turn about the axes of the transform that keeps lengths in the world
     turned = decompose(world)[2]
@@ -603,7 +599,7 @@ def transform_points(
                 moves[index] = place
         else:
             change = _points_change(command, wiring, holder, world, numbers, flags)
-            found = points_of(shape, geometry, isinstance(geometry, geo.Mesh))
+            found = points_of(wiring, shape, geometry, isinstance(geometry, geo.Mesh))
             for index in order:
                 moves[index] = point(found[index], change)
         changes.append(points_stored(wiring, shape, geometry, moves, name, to_place))
@@ -664,7 +660,7 @@ def _scaled_under(
         change = product(world, whole, inverse(world))
         geometry = stored(wiring, shape)
         moves = {}
-        found = points_of(shape, geometry, isinstance(geometry, geo.Mesh))
+        found = points_of(wiring, shape, geometry, isinstance(geometry, geo.Mesh))
         for index, place in enumerate(found):
             moves[index] = point(place, change)
         changes.append(points_stored(wiring, shape, geometry, moves, name))

@@ -6,16 +6,14 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..binary import geometry as geo
-from ..binary.scene_chunks import float32_or_infinity
 from ..binary.scene_chunks import float32_or_infinity as rounded
 from .component_sets import check_groups, groups_of, renew
 from .components import (
     component_of,
     components,
-    holder_name,
     is_component,
     point_numbers,
     points_named,
@@ -33,6 +31,7 @@ from .geometry import (
     _shape_named,
     keep_colours,
     points_of,
+    resize,
     set_indices,
     sets_by_name,
     stored,
@@ -56,6 +55,19 @@ LOCKED_MESH = (
     "set to false"
 )
 _WRONG_TYPE = "Current selection doesn't match required selection type."
+
+
+class Left(NamedTuple):
+    """The components a command leaves selected."""
+
+    node: Node
+    kind: str
+    # How many the mesh had when they were named
+    count: int
+    # None for all of them, which Maya writes `[*]`
+    picked: Collection[int] | None
+    # Whether each is named alone
+    apart: bool = False
 
 
 def uvs_named(
@@ -205,15 +217,12 @@ def one_mesh(
     return node, path, parts
 
 
-def move_vertex(
-    wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]
-) -> tuple[Node, list[str]]:
+def move_vertex(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) -> Left:
     """Move vertices of a mesh with no history along their normals in the
-    world, the tweaks of the mesh put into its points. Returns the mesh and
-    the names of the vertices, which Maya selects in place of its other
-    components."""
-    check_no_history("polyMoveVertex", flags, ("localTranslateZ",))
-    names = wiring.names
+    world, or scale them in the world from the origin of the mesh or the
+    `pivot`, the tweaks of the mesh put into its points."""
+    handled = ("localTranslateZ", "pivot", "scale", "scaleX", "scaleY", "scaleZ")
+    check_no_history("polyMoveVertex", flags, handled)
     _, path, parts = one_mesh(wiring, args)
     node = _mesh_with_sets(wiring, path, "polyMoveVertex")
     if node.locked:
@@ -227,7 +236,7 @@ def move_vertex(
         raise NotImplementedError(
             f"polyMoveVertex of {node.name}, whose tweaks are locked"
         )
-    found = [list(place) for place in points_of(node, mesh, True)]
+    found = [list(place) for place in points_of(wiring, node, mesh, True)]
     picked = range(len(found)) if parts is None else sorted(vertices)
     distance = float(flags.get("localTranslateZ") or 0.0)
     if distance:
@@ -245,6 +254,24 @@ def move_vertex(
             for number, slope in zip(world[index], normals[index]):
                 moved.append(rounded(number + slope * distance))
             found[index] = [rounded(number) for number in point(moved, back)]
+    scales = [float(number) for number in flags.get("scale") or (1, 1, 1)]
+    for way, flag in enumerate(("scaleX", "scaleY", "scaleZ")):
+        if flags.get(flag) is not None:
+            scales[way] = float(flags[flag])
+    if scales != [1, 1, 1]:
+        if distance:
+            raise NotImplementedError("polyMoveVertex -localTranslateZ -scale")
+        matrix = parent_matrix(wiring, path)
+        back = inverse(matrix)
+        pivot = matrix[12:15]
+        if flags.get("pivot") is not None:
+            size = node.scene.units.size("linear")
+            pivot = [float(number) * size for number in flags["pivot"]]
+        for index in picked:
+            place = point(found[index], matrix)
+            for way, scale in enumerate(scales):
+                place[way] = pivot[way] + scale * (place[way] - pivot[way])
+            found[index] = [rounded(number) for number in point(place, back)]
     numbers = []
     for place in found:
         numbers += place
@@ -261,10 +288,7 @@ def move_vertex(
         [colour.indices[kept[0]] for kept in mesh.colour_sets],
     )
     renew(wiring, node, groups, [group.picked or None for group in groups])
-    holder = holder_name(names, node, path)
-    if parts is None:
-        return node, [f"{holder}.vtx[*]"]
-    return node, [f"{holder}.vtx[{index}]" for index in picked]
+    return Left(node, "vtx", len(found), None if parts is None else picked)
 
 
 def _normals(draft: Draft, picked: Collection[int]) -> dict[int, list[float]]:
@@ -323,17 +347,6 @@ class _Sets:
             if path == wanted:
                 records.append(record)
         node.scene._remove_records(node, records)
-
-    def resize(self) -> None:
-        """Give the multi of the sets the size Maya writes."""
-        node = self.node
-        sizes = []
-        for record, path in node.attr(self.multi)._records():
-            if len(path) == 1 and path[0][1] is None and record.size() is not None:
-                sizes.append(record)
-        count = len(node.attr(self.multi)._element_indices())
-        node.scene._remove_records(node, sizes)
-        node.scene._add_size(node, self.multi, count)
 
     def current_name(self) -> str | None:
         attribute = self.node.attr(self.current)
@@ -405,7 +418,7 @@ def color_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
         sets.set_text(f"clst[{index}].clsn", name)
         if representation != 4:
             set_attr(wiring, (sets.plug(f"clst[{index}].rprt"), representation), {})
-        sets.resize()
+        resize(node, sets.multi)
         sets.set_text("ccls", name)
         listed.append((name, representation, [], []))
         sets.write(listed, len(listed) - 1)
@@ -437,7 +450,7 @@ def color_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any])
         sets.set_text(f"clst[{target}].clsn", new)
         if representation != 4:
             set_attr(wiring, (sets.plug(f"clst[{target}].rprt"), representation), {})
-        sets.resize()
+        resize(node, sets.multi)
         listed.append((new, representation, [], list(ids)))
         sets.write(listed, sets.mesh.current_colour)
         return [new]
@@ -493,7 +506,7 @@ def uv_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
         name = free
         index = max(sets.indices.values(), default=-1) + 1
         sets.set_text(f"uvst[{index}].uvsn", name)
-        sets.resize()
+        resize(node, sets.multi)
         listed.append((name, [], [-1] * corners))
         sets.write(listed, sets.mesh.current_uv)
         return [name]
@@ -537,7 +550,7 @@ def uv_set_edit(wiring: Wiring, args: tuple[Any, ...], flags: dict[str, Any]) ->
             if record.name.startswith(prefix):
                 renamed = f"uvst[{target}].uvsp" + record.name[len(prefix) :]
                 node.scene._copy_record(node, record, renamed)
-        sets.resize()
+        resize(node, sets.multi)
         sets.write(listed, sets.mesh.current_uv)
         return [new]
     if flags.get("delete"):
@@ -577,7 +590,7 @@ def _mean_colour(held: list[list[float]], word: str) -> list[float]:
     colour = [0.0, 0.0, 0.0, 0.0]
     if not held:
         return colour
-    found = [[float32_or_infinity(v) for v in one] for one in held]
+    found = [[rounded(v) for v in one] for one in held]
     if any(other != found[0] for other in found):
         raise NotImplementedError(
             f"polyColorPerVertex query of {word}, its corners differ"
@@ -585,8 +598,8 @@ def _mean_colour(held: list[list[float]], word: str) -> list[float]:
     for axis in range(4):
         total = 0.0
         for other in found:
-            total = float32_or_infinity(total + other[axis])
-        colour[axis] = float32_or_infinity(total / len(found))
+            total = rounded(total + other[axis])
+        colour[axis] = rounded(total / len(found))
     return colour
 
 
@@ -679,7 +692,7 @@ def _colour(
         name = "colorSet1"
         index = max(sets.indices.values(), default=-1) + 1
         sets.set_text(f"clst[{index}].clsn", name)
-        sets.resize()
+        resize(sets.node, sets.multi)
         sets.set_text("ccls", name)
         listed.append((name, 4, [], []))
         current = 0

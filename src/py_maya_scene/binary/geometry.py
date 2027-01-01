@@ -216,6 +216,17 @@ def faces_of(mesh: Mesh) -> list[list[list[int]]]:
     return faces
 
 
+def corners_of(mesh: Mesh) -> list[list[int]]:
+    """The corners of each face, which UV and colour ids follow."""
+    found = []
+    corner = 0
+    for loops in faces_of(mesh):
+        size = sum(len(loop) for loop in loops)
+        found.append(list(range(corner, corner + size)))
+        corner += size
+    return found
+
+
 def border_edges(mesh: Mesh) -> set[int]:
     """The edges a single face walks, and once."""
     uses = Counter(word & EDGE_INDEX for word in mesh.faces)

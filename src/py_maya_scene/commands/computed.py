@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..resolvers.attribute_specs import NUMBER_KINDS
 from ..units import frames_per_second
-from . import blends, constraints, expressions, layers, utilities
+from . import blends, constraints, expressions, image_planes, layers, utilities
 from .attributes import _drivers, resolved
 from .boxes import plug_box
 from .curves import curve_read
-from .transforms import plug_matrix
+from .transforms import plug_matrix, plug_world_position
 
 if TYPE_CHECKING:
     from ..models.attribute import Attribute
@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 # The matrices a DAG node computes, by short name
 _MATRICES = frozenset(("m", "im", "xm", "wm", "wim", "pm", "pim"))
+# Where a locator is, by short name
+_PLACES = frozenset(("wp", "wpx", "wpy", "wpz"))
 # What a DAG node tells of its box, by short name
 _BOXES = frozenset(
     "bbmn bbnx bbny bbnz bbmx bbxx bbxy bbxz bbsi bbsx bbsy bbsz c bcx bcy bcz".split()
@@ -37,7 +39,7 @@ def worker(
         return partial(_curve_value, seen=seen) if attribute.name == "o" else None
     if blends.computes(attribute):
         return partial(blends.output, seen=seen)
-    for module in (layers, constraints, expressions, utilities):
+    for module in (layers, constraints, expressions, image_planes, utilities):
         if module.computes(attribute):
             return module.output
     spec = attribute.spec
@@ -45,6 +47,8 @@ def worker(
         return None
     if spec.short_name in _MATRICES:
         return plug_matrix
+    if node.type == "locator" and spec.short_name in _PLACES:
+        return plug_world_position
     return plug_box if spec.short_name in _BOXES else None
 
 

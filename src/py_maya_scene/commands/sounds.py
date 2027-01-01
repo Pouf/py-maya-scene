@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..binary.wave import wave_seconds
 from ..models.loading import expanded
 from ..units import frames_per_second
-from .edits import named, rename, set_attr
+from .edits import named, rename, set_attr, set_plug
 from .flags import check_flags, single
 from .node_edits import create_named
 
@@ -42,6 +42,14 @@ def _duration(scene: Scene, path: str) -> float:
     return seconds * frames_per_second(scene.units.time)
 
 
+def length(node: Node) -> float:
+    """How many frames the file of a sound lasts, 0 for one not there."""
+    path = str(node.attr("filename").value or "")
+    if not Path(expanded(path)).is_file():
+        return 0.0
+    return _duration(node.scene, path)
+
+
 def _make(
     names: Names,
     wiring: Callable[[], Wiring],
@@ -69,7 +77,7 @@ def _make(
         set_attr(wiring(), (f"{name}.offset", offset), {})
         set_attr(wiring(), (f"{name}.endFrame", offset), {})
     if path is not None:
-        set_attr(wiring(), (f"{name}.filename", str(path)), {"type": "string"})
+        set_plug(wiring(), node, "filename", str(path))
     return name
 
 
@@ -82,6 +90,11 @@ def _edit(
 ) -> str:
     handled = ("edit", "file", "offset", "sourceStart", "sourceEnd", "endTime")
     check_flags("sound", flags, handled + ("mute", "name"))
+    if {"offset", "sourceStart", "sourceEnd"} & set(flags):
+        if wiring().taker(node, "shot") is not None:
+            raise NotImplementedError(
+                "sound -edit of the times of a sound a shot plays"
+            )
     if flags.get("file") is not None:
         _duration(names.scene, str(flags["file"]))
         set_attr(

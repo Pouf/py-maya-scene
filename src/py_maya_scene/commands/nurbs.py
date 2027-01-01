@@ -127,7 +127,10 @@ def slope_basis(
     return first, found
 
 
-def blended(rows: list[list[float]], first: int, shares: list[float]) -> list[float]:
+def blended(
+    rows: Sequence[Sequence[float]], first: int, shares: Sequence[float]
+) -> list[float]:
+    """The sum of rows from the first on, each times its share."""
     found = [0.0] * len(rows[first])
     for row, share in zip(rows[first:], shares):
         for axis, number in enumerate(row):
