@@ -1176,6 +1176,83 @@ def test_commands_follow_edits_of_the_model(tmp_path: Path) -> None:
         assert got == getattr(again.cmds, command)(*args, **flags), command
 
 
+def _keyed() -> py_maya_scene.Scene:
+    """A scene whose node `n` has keys on `tx` and `ty`."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / "units.ma")
+    scene.cmds.createNode("transform", name="n")
+    for plug in ("n.tx", "n.ty"):
+        scene.cmds.setKeyframe(plug, time=1, value=1)
+        scene.cmds.setKeyframe(plug, time=10, value=5)
+    return scene
+
+
+def test_a_curve_read_follows_its_edits() -> None:
+    cmds = _keyed().cmds
+    assert cmds.getAttr("n.tx", time=10) == 5.0
+    assert cmds.getAttr("n.tx", time=1) == 1.0
+    cmds.setKeyframe("n.tx", time=10, value=7)
+    assert cmds.getAttr("n.tx", time=10) == 7.0
+    cmds.cutKey("n.tx", time=(10, 10))
+    assert cmds.getAttr("n.tx", time=10) == 1.0
+
+
+def test_a_refused_key_command_sets_no_key() -> None:
+    """The value of a plug whose curve has a driven time is refused, before
+    the keys of the plugs named with it."""
+    cmds = _keyed().cmds
+    cmds.connectAttr("n.tz", "n_translateX.input")
+    with pytest.raises(NotImplementedError):
+        cmds.setKeyframe(["n.ty", "n.tx"], time=(3, 4, 5), value=9)
+    for plug in ("n.tx", "n.ty"):
+        assert cmds.keyframe(plug, query=True, timeChange=True) == [1.0, 10.0]
+
+
+def test_a_key_that_is_no_number_sets_no_key() -> None:
+    cmds = _keyed().cmds
+    for plug in ("n.tx", "n.tz"):
+        with pytest.raises(ValueError, match="nan"):
+            cmds.setKeyframe(plug, time=(3, 4, 5), value=(1, float("nan"), 2))
+    assert cmds.keyframe("n.tx", query=True, timeChange=True) == [1.0, 10.0]
+    assert cmds.keyframe("n.tz", query=True, timeChange=True) is None
+
+
+# Numbers of no unit connected to distances, in a scene in metres
+UNITS = b"""//Maya ASCII 2025 scene
+requires maya "2025";
+currentUnit -l meter -a degree -t film;
+createNode transform -n "from";
+\taddAttr -ci true -sn "free" -ln "free" -at "double3" -nc 3;
+\taddAttr -ci true -sn "freeX" -ln "freeX" -at "double" -p "free";
+\taddAttr -ci true -sn "freeY" -ln "freeY" -at "double" -p "free";
+\taddAttr -ci true -sn "freeZ" -ln "freeZ" -at "double" -p "free";
+\tsetAttr ".free" -type "double3" 1 2 3 ;
+createNode transform -n "to";
+connectAttr "from.free" "to.t";
+"""
+
+
+def test_numbers_come_as_centimetres(tmp_path: Path) -> None:
+    """As Maya answers, for the compound and for each of its children."""
+    path = tmp_path / "units.ma"
+    path.write_bytes(UNITS)
+    cmds = py_maya_scene.parse(path).cmds
+    assert cmds.getAttr("to.translate") == [pytest.approx((0.01, 0.02, 0.03))]
+    assert cmds.getAttr("to.translateY") == pytest.approx(0.02)
+    assert cmds.xform("to", query=True, translation=True) == pytest.approx(
+        [0.01, 0.02, 0.03]
+    )
+
+
+def test_a_scale_of_two_targets_is_their_mean() -> None:
+    cmds = _keyed().cmds
+    for name, size in (("one", 2), ("two", 4), ("held", 1)):
+        cmds.createNode("transform", name=name)
+        cmds.setAttr(f"{name}.scale", size, size, size)
+    cmds.scaleConstraint("one", "two", "held")
+    (shown,) = cmds.getAttr("held.scale")
+    assert shown == pytest.approx((8**0.5,) * 3)
+
+
 def test_moved_nodes_keep_their_paths_listed(tmp_path: Path) -> None:
     """A `.ma` whose nodes holding paths were moved saves, and its
     externalContentTable lists the paths of the moved nodes."""

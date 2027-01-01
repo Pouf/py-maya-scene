@@ -6,7 +6,16 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Mapping, NamedTuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Mapping,
+    NamedTuple,
+    Sequence,
+)
 
 from ..binary.scene_chunks import Xform
 from ..resolvers.file_attributes import maya_year
@@ -607,7 +616,7 @@ def _member(wiring: Wiring, pose: Node, joint: Node) -> int | None:
     return None
 
 
-def _quaternion(angles: tuple[float, float, float]) -> tuple[float, ...]:
+def _quaternion(angles: Sequence[float]) -> tuple[float, ...]:
     """A rotation in x, y, z order as a quaternion, x y z w."""
     m = rotation(angles)
     trace = m[0] + m[5] + m[10]

@@ -17,7 +17,7 @@ from .connections import (
     instanced,
     key_plug,
 )
-from .curves import Curve
+from .curves import curve_read
 from .edits import (
     _conversion,
     add_attr,
@@ -87,7 +87,7 @@ def takes_keys(wiring: Wiring, plug: Attribute, timed: bool) -> bool:
     source = found[1].node
     if is_a(source, "animCurve"):
         # Driven keys take no key over time
-        return Curve(source).timed or not timed
+        return curve_read(wiring, source).timed or not timed
     if adder(wiring, plug) is not None:
         return not timed
     if is_a(source, "animBlendNodeBase"):

@@ -257,6 +257,28 @@ def internal(wiring: Wiring, attribute: Attribute, seen: Seen = frozenset()) -> 
     return float(value) * node.scene.units.size(spec.kind)
 
 
+def three(wiring: Wiring, node: Node, name: str) -> list[float]:
+    """The numbers of a compound of three, in the units connections pass."""
+    compound = node.attr(name)
+    assert compound.spec is not None
+    kind = node._specs()[compound.spec.children[0]].kind
+    size = node.scene.units.size(kind)
+    return [float(number) * size for number in resolved(wiring, compound)]
+
+
+def _alike(attribute: Attribute, driver: Attribute) -> bool:
+    """Whether two plugs hold numbers of the same units."""
+    spec, other = attribute.spec, driver.spec
+    if spec is None or other is None or spec.kind != other.kind:
+        return False
+    if not spec.children or attribute._is_array():
+        return True
+    for name, source in zip(spec.children, other.children):
+        if not _alike(_child(attribute, name), _child(driver, source)):
+            return False
+    return True
+
+
 def _stands_in(attribute: Attribute) -> bool:
     """Whether a plug is a placeholder of a reference node."""
     return (
@@ -336,7 +358,7 @@ def _given(wiring: Wiring, attribute: Attribute, driver: Attribute, seen: Seen) 
     told = _converts(driver) or worker(driver, seen) is not None
     if other is None or not (other.storable or told):
         raise NotImplementedError(f"{driver} drives {attribute}, Maya computes it")
-    if spec is not None and spec.kind == other.kind and not _converts(driver):
+    if not _converts(driver) and _alike(attribute, driver):
         return resolved(wiring, driver, seen)
     if spec is not None and spec.children and _converts(driver):
         numbers = _conversion_numbers(wiring, driver, seen)
@@ -349,7 +371,7 @@ def _given(wiring: Wiring, attribute: Attribute, driver: Attribute, seen: Seen) 
             values.append(child._convert(number, kind, True))
         return tuple(values)
     if spec is not None and spec.children and len(other.children) == len(spec.children):
-        # Compounds of other kinds of number, `double3` into `float3`
+        # Compounds of other numbers, `double3` into `float3` or a distance
         values = []
         for name, source in zip(spec.children, other.children):
             child = _child(attribute, name)

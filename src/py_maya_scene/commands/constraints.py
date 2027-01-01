@@ -8,7 +8,7 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from ..binary.scene_chunks import angles_quaternion
-from .attributes import _child, internal, resolved
+from .attributes import _child, internal, resolved, three
 from .flags import check_flags, strings
 from .transforms import (
     _PIVOTS,
@@ -92,13 +92,6 @@ def output(wiring: Wiring, attribute: Attribute) -> Any:
     return tuple(shown)
 
 
-def _three(wiring: Wiring, node: Node, name: str) -> list[float]:
-    found = []
-    for axis in _AXES:
-        found.append(internal(wiring, node.attr(name + axis)))
-    return found
-
-
 def _number(wiring: Wiring, node: Node, name: str) -> float:
     return float(resolved(wiring, node.attr(name)))
 
@@ -159,7 +152,7 @@ def _blend(wiring: Wiring, node: Node, turns: list[tuple[float, Quaternion]]) ->
         found = _walked(turns, -1)
     elif how == 0:
         # No flip takes the way nearer the rotation the constraint gave last
-        last = _pointing(angles_quaternion(_three(wiring, node, "lr"), 0))
+        last = _pointing(angles_quaternion(three(wiring, node, "lr"), 0))
         found = _walked(turns, -1)
         short = _walked(turns, 0)
         if _apart(_pointing(short), last) < _apart(_pointing(found), last):
@@ -194,7 +187,7 @@ class _Target:
     def three(self, attribute: str) -> list[float]:
         if attribute not in self._read:
             plug = f"{self.name}.{attribute}"
-            self._read[attribute] = _three(self.wiring, self.node, plug)
+            self._read[attribute] = three(self.wiring, self.node, plug)
         return self._read[attribute]
 
     def position(self) -> list[float]:
@@ -231,7 +224,7 @@ class _Target:
             found = multiply(unscaled, found)
         node = self.node
         if node.type == "orientConstraint" and _number(self.wiring, node, "ssc"):
-            found = multiply(found, scaling(*_three(self.wiring, node, "is")))
+            found = multiply(found, scaling(*three(self.wiring, node, "is")))
         return found
 
     def oriented(self) -> bool:
@@ -316,7 +309,7 @@ class _Followed(_Target):
         if self.driven.joint:
             # Followed with `segmentScaleCompensate` or not
             joint = self.driven
-            shrunk = _three(joint.wiring, joint.node, "is")
+            shrunk = three(joint.wiring, joint.node, "is")
             if not all(shrunk):
                 raise NotImplementedError(f"the rotation of {joint.node.name}")
             found = multiply(found, scaling(*[1.0 / value for value in shrunk]))
@@ -488,11 +481,11 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
         positions = [target.position() for target in targets]
         world = _mean(targets, positions, total)
         # From the start joint of the handle, in the handle's parent's axes
-        start = point(_three(wiring, node, "crp"), _matrix(wiring, node, "ps"))
+        start = point(three(wiring, node, "crp"), _matrix(wiring, node, "ps"))
         axes = list(inward)
         axes[12:15] = [0.0, 0.0, 0.0]
         away = point([a - b for a, b in zip(world, start)], axes)
-        found["ct"] = [a + b for a, b in zip(away, _three(wiring, node, "o"))]
+        found["ct"] = [a + b for a, b in zip(away, three(wiring, node, "o"))]
     if kind in ("pointConstraint", "parentConstraint"):
         positions = []
         for target in targets:
@@ -502,16 +495,16 @@ def _evaluate(wiring: Wiring, node: Node) -> dict[str, list[float]]:
         world = _mean(targets, positions, total)
         local = point(world, inward)
         if kind == "pointConstraint":
-            local = [a + b for a, b in zip(local, _three(wiring, node, "o"))]
-        pivot = _three(wiring, node, "crp")
-        moved = _three(wiring, node, "crt")
+            local = [a + b for a, b in zip(local, three(wiring, node, "o"))]
+        pivot = three(wiring, node, "crp")
+        moved = three(wiring, node, "crt")
         found["ct"] = [local[axis] - pivot[axis] - moved[axis] for axis in range(3)]
     if kind in ("orientConstraint", "parentConstraint"):
         found["cr"] = _rotation(wiring, node, targets, inward)
     if kind == "aimConstraint":
         found["cr"] = aim_angles(wiring, node, targets, inward)
     if kind == "scaleConstraint":
-        offset = _three(wiring, node, "o")
+        offset = three(wiring, node, "o")
         if len(_targets(wiring, node)) > 1 and offset != [1.0, 1.0, 1.0]:
             # Maya then keeps an offset per target that the node does not show
             raise NotImplementedError(f"{node.name} with an offset and several targets")
@@ -558,7 +551,7 @@ def _rotation(
     else:
         angles = maya_angles(local, order)
     if not parent:
-        offset = _three(wiring, node, "o")
+        offset = three(wiring, node, "o")
         if _number(wiring, node, "uooc"):
             angles = [a + b for a, b in zip(angles, offset)]
         elif any(offset):
@@ -602,7 +595,7 @@ def without_orient(wiring: Wiring, node: Node, turn: Matrix) -> Matrix:
     rotation `turn` of its targets, the joint orient taken out."""
     if "cjo" not in node._specs():
         return turn
-    return multiply(turn, inverse(rotation(_three(wiring, node, "cjo"))))
+    return multiply(turn, inverse(rotation(three(wiring, node, "cjo"))))
 
 
 def _unit(vector: list[float]) -> list[float]:
@@ -667,9 +660,9 @@ def _world_up(wiring: Wiring, node: Node, place: list[float]) -> list[float] | N
     elif kind == 2:
         frame = _matrix(wiring, node, "wum")
         frame[12:15] = [0.0, 0.0, 0.0]
-        up = point(_three(wiring, node, "wu"), frame)
+        up = point(three(wiring, node, "wu"), frame)
     elif kind == 3:
-        up = _three(wiring, node, "wu")
+        up = three(wiring, node, "wu")
     else:
         raise NotImplementedError(f"{node.name} with world up type {kind}")
     return _unit(up)
@@ -687,18 +680,18 @@ def aim_angles(
     sums = [
         a + b + c
         for a, b, c in zip(
-            _three(wiring, node, "ct"),
-            _three(wiring, node, "crp"),
-            _three(wiring, node, "crt"),
+            three(wiring, node, "ct"),
+            three(wiring, node, "crp"),
+            three(wiring, node, "crt"),
         )
     ]
     local = point(world, inward)
     toward = [a - b for a, b in zip(local, sums)]
     if _number(wiring, node, "ssc"):
-        toward = [a * b for a, b in zip(toward, _three(wiring, node, "is"))]
+        toward = [a * b for a, b in zip(toward, three(wiring, node, "is"))]
     toward = _unit(toward)
-    aim = _unit(_three(wiring, node, "a"))
-    up = _unit(_three(wiring, node, "u"))
+    aim = _unit(three(wiring, node, "a"))
+    up = _unit(three(wiring, node, "u"))
     place = point(sums, inverse(inward))
     # The world up comes into the parent's space as a normal does
     normals = inverse(inward)
@@ -720,7 +713,7 @@ def aim_angles(
     whole = without_orient(wiring, node, whole)
     order = int(_number(wiring, node, "cro"))
     angles = maya_angles(whole, order)
-    offset = _three(wiring, node, "o")
+    offset = three(wiring, node, "o")
     if any(offset):
         if _number(wiring, node, "uooc"):
             return [a + b for a, b in zip(angles, offset)]

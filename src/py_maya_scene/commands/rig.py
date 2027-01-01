@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 from ..models.name_index import joined
 from ..models.rename import taken_elsewhere
 from ..resolvers.file_attributes import maya_year
-from .attributes import get_attr, internal
+from .attributes import get_attr, internal, three
 from .components import component_of, is_component, points_named
 from .connections import instanced
 from .edits import (
@@ -358,7 +358,7 @@ def constraint(
         return found or None
     if flags.get("offset"):
         # In centimetres and radians whatever the units of the scene
-        return [internal(wiring, node.attr(f"offset{axis}")) for axis in "XYZ"]
+        return three(wiring, node, "offset")
     return names.name(node)
 
 

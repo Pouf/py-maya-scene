@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..attribute_paths import leaf_name
 from ..binary.scene_chunks import angles_quaternion
-from .attributes import get_attr, internal, resolved
+from .attributes import get_attr, internal, resolved, three
 from .connections import Plug, instanced
 from .flags import check_flags, single, strings
 from .nodes import long_name
@@ -316,9 +316,7 @@ def _turned(wiring: Wiring, node: Node, first: float, second: float) -> list[flo
     """The angles of a blend of rotations in radians, axis by axis, one
     whole turn after the other, or from one turn to the other in an override
     layer."""
-    sides = []
-    for name in ("ia", "ib"):
-        sides.append([internal(wiring, node.attr(name + axis)) for axis in "xyz"])
+    sides = [three(wiring, node, name) for name in ("ia", "ib")]
     mode = resolved(wiring, node.attr("acm"))
     if mode == _ROTATIONS_APART:
         return [a * first + b * second for a, b in zip(*sides)]

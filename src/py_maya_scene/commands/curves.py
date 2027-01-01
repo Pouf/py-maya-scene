@@ -15,7 +15,6 @@ from copy import copy
 from typing import TYPE_CHECKING, Any
 
 from ..binary.scene_chunks import float32
-from ..resolvers.attribute_specs import NUMBER_KINDS
 from ..resolvers.file_attributes import maya_year
 from ..resolvers.type_details import attribute_order
 from ..units import frames_per_second, round_half_away, scene_value
@@ -117,7 +116,7 @@ class Curve:
         default = node.attr("tan").value
         stored = {}
         for name in ("kit", "kot", "kix", "kiy", "kox", "koy", "ktl", "kwl", "kbd"):
-            stored[name] = _elements(node, name)
+            stored[name] = node.attr(name)._element_values()
         self.types: list[tuple[str, str]] = []
         self._stored: list[tuple[tuple[float, float], tuple[float, float]]] = []
         self._given: list[tuple[bool, bool]] = []
@@ -142,6 +141,7 @@ class Curve:
             index: bool(value) for index, value in stored["kwl"].items()
         }
         self.breakdowns = {index: bool(value) for index, value in stored["kbd"].items()}
+        self._keys: list[Key] | None = None
 
     def on_tick(self, given: float) -> float:
         """An input as Maya holds it, the time of a key in whole ticks."""
@@ -180,6 +180,7 @@ class Curve:
         curve.types = types
         curve._stored = tangents
         curve._given = [(given, given)] * len(inputs)
+        curve._keys = None
         return curve
 
     def tangents(self, index: int) -> tuple[float, float, float, float]:
@@ -305,33 +306,18 @@ class Curve:
         Maya holds the input of a curve of no time as a 32 bit float."""
         if not self.timed:
             given = float32(given)
-        value = evaluate(given, self.keys(), self.pre, self.post, self.weighted)
+        if self._keys is None:
+            self._keys = self.keys()
+        value = evaluate(given, self._keys, self.pre, self.post, self.weighted)
         if self.of_time:
             # A time comes out in whole ticks
             return float(math.floor(value))
         return value
 
 
-def _elements(node: Node, name: str) -> dict[int, Any]:
-    """The elements a node stores of a multi of numbers, by index. Its
-    records are read once for all of them."""
-    multi = node.attr(name)
-    spec = multi.spec
-    kind = spec.kind if spec is not None and spec.storable else None
-    leaves = {}
-    if kind in NUMBER_KINDS and len(multi._path) == 1:
-        leaves = multi._number_leaves()
-    internal = node._record.internal_units
-    found = {}
-    for index in multi._element_indices():
-        element = node.attr(f"{name}[{index}]")
-        sources = leaves.get((index,))
-        if sources is None:
-            # No record holds a number for it
-            found[index] = element.value
-        else:
-            found[index] = element._convert(sources[-1][2], kind, internal)
-    return found
+def curve_read(wiring: Wiring, node: Node) -> Curve:
+    """The curve of a node, to read only."""
+    return wiring.kept(node, "curve", lambda: Curve(node))
 
 
 def _slope(time: float, value: float, neighbour: tuple[float, float]) -> float:
@@ -509,7 +495,7 @@ def curves_of(
         if dot:
             node = owner(names, node_name, asked)[0]
         elif is_a(node, "animCurve"):
-            found.append(Curve(node))
+            found.append(curve_read(wiring, node))
             continue
         wanted = set()
         if dot:
@@ -541,7 +527,7 @@ def curves_of(
                 else:
                     driving = _by_compound(wiring, holder, driving)
             for _, curve_node in driving:
-                found.append(Curve(curve_node))
+                found.append(curve_read(wiring, curve_node))
     # A curve named twice, or with the node it drives, counts once
     once: dict[int, Curve] = {}
     for curve in found:

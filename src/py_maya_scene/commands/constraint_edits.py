@@ -6,12 +6,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from .attributes import locked, settable
+from .attributes import locked, settable, three
 from .blend_edits import Blended, blend_constraint, unblend
 from .constraints import (
     _number,
     _Target,
-    _three,
     evaluate,
     orientation,
     rests,
@@ -299,7 +298,7 @@ def _build(
     pole: list[float] = []
     if command == "poleVectorConstraint":
         _start_of(wiring(), driven)
-        pole = _three(wiring(), driven, "pv")
+        pole = three(wiring(), driven, "pv")
     # Maya gives a constraint its name once it is connected
     default = f"{_leaf(driven_name)}_{command}"
     called = named(names, {}, default, _new_name)

@@ -11,7 +11,7 @@ from ..units import frames_per_second
 from . import blends, constraints, expressions, layers, utilities
 from .attributes import _drivers, resolved
 from .boxes import plug_box
-from .curves import Curve
+from .curves import curve_read
 from .transforms import plug_matrix
 
 if TYPE_CHECKING:
@@ -53,7 +53,7 @@ def _curve_value(wiring: Wiring, output: Attribute, seen: Seen) -> Any:
     else at the time the file was saved at, or for a curve of no time at
     the value its input gets."""
     node = output.node
-    curve = Curve(node)
+    curve = curve_read(wiring, node)
     given = node.attr("i")
     if curve.timed:
         if _drivers(wiring, given):

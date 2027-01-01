@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Sequence, Tuple
 from ..binary import scene_chunks as sc
 from ..dag_paths import parent_path
 from ..units import scene_value
-from .attributes import _drivers, holds, internal, resolved
+from .attributes import _drivers, holds, resolved, three
 from .edits import set_attr
 from .flags import check_flags, strings
 
@@ -373,29 +373,23 @@ class Placement:
         self.joint = node.type == "joint"
         self.values = {}
         for name in PLACING:
-            self.values[name] = self._three(name)
+            self.values[name] = three(wiring, node, name)
         self.values["scale"] = _sized(self.values["scale"])
         self.order = int(resolved(wiring, node.attr("rotateOrder")))
         # What undoes the scale of a joint's parent
         self.unscale = [1.0, 1.0, 1.0]
         if self.joint:
-            self.values["jointOrient"] = self._three("jointOrient")
+            self.values["jointOrient"] = three(wiring, node, "jointOrient")
             compensates = resolved(wiring, node.attr("segmentScaleCompensate"))
             inverse_scale = (1.0, 1.0, 1.0)
             if compensates:
-                inverse_scale = _sized(self._three("inverseScale"))
+                inverse_scale = _sized(three(wiring, node, "inverseScale"))
             self.values["inverseScale"] = inverse_scale
             self.unscale = [1.0 / value for value in inverse_scale]
         self.inherits = bool(resolved(wiring, node.attr("inheritsTransform")))
         self.offset = list(IDENTITY)
         if "opm" in node._specs():
             self.offset = _matrix(wiring, node, "offsetParentMatrix")
-
-    def _three(self, name: str) -> tuple[float, float, float]:
-        found = []
-        for child in _children(name):
-            found.append(internal(self.wiring, self.node.attr(child)))
-        return found[0], found[1], found[2]
 
     def check_joint(self) -> None:
         """Refuse to place again a joint that has shear."""

@@ -136,6 +136,9 @@ class Wiring:
         self._worked: dict[tuple[Any, ...], Any] = {}
         self._worked_at: tuple[int, int, int, float | None] = (0, 0, 0, None)
         self._changes = 0
+        # What was read of the records of nodes since the last edit
+        self._kept: dict[tuple[int, str], Any] = {}
+        self._kept_at = 0
         self.links: list[tuple[Plug, Plug]] = []
         self._by_node: dict[int, list[int]] = {}
         # The records of the connections the file stores, by place in `links`
@@ -317,6 +320,18 @@ class Wiring:
             source, destination = self.links[position]
             found.append((position, source, destination))
         return found
+
+    def kept(self, node: Node, part: str, work: Callable[[], Any]) -> Any:
+        """What `work` reads of the records of a node alone, kept until the
+        next edit whatever the time asked."""
+        edits = self.names.scene._edits
+        if edits != self._kept_at:
+            self._kept.clear()
+            self._kept_at = edits
+        key = (id(node), part)
+        if key not in self._kept:
+            self._kept[key] = work()
+        return self._kept[key]
 
     def once(self, node: Node, part: str, work: Callable[[], Any]) -> Any:
         """What `work` gives for a part of a node, worked out once until
@@ -588,6 +603,11 @@ def _listed(wiring: Wiring, plug: Plug, full: bool = False) -> str:
 
 def connected_plugs(wiring: Wiring, node: Node) -> list[str]:
     """The connected plugs of a node in the order Maya lists them."""
+    found: list[str] = wiring.once(node, "plugs", lambda: _in_turn(wiring, node))
+    return found
+
+
+def _in_turn(wiring: Wiring, node: Node) -> list[str]:
     found = []
     for position, source, destination in wiring.entries(node):
         record = wiring.record(position)

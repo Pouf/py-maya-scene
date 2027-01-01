@@ -233,7 +233,7 @@ def stored(wiring: Wiring, node: Node) -> Geometry:
     if source is not None:
         given = source
         return wiring.once(node, "stored", lambda: _given(wiring, given, node)[0])
-    found = wiring.once(node, "held", lambda: _held(node))
+    found = wiring.kept(node, "geometry", lambda: _held(node))
     if found is None:
         raise NotImplementedError(f"the geometry of {node.name}, which the file lacks")
     return found
@@ -763,7 +763,7 @@ def topology(wiring: Wiring, node: Node) -> geo.Mesh:
             )
         before = geometry_into(wiring, plug)
         plug = None if before is None else before[1]
-    found = wiring.once(current, "held", lambda: _held(current))
+    found = wiring.kept(current, "geometry", lambda: _held(current))
     if not isinstance(found, geo.Mesh):
         raise NotImplementedError(f"the topology of {node.name}, which the file lacks")
     return found
