@@ -3542,8 +3542,24 @@ Measured in Maya 2022 and 2025 on `rig`.
 Measured in Maya 2022 and 2025 on the fixture `flags`, whose cases have the
 answers.
 
+- `shot` makes `sequencer1` with the first shot, and a `trackInfoManager` with
+  one element per track, both connected to `sequenceManager1`. A shot holds its
+  camera range (`startFrame`, `endFrame`), its first frame in the sequence and a
+  `scale` that gives the last one. It goes to the first track free at its time,
+  from its own up. The sequencer keeps the range of its shots.
+- `shot -linkAudio` trims the sound to the shot. Its `offset` is the first frame
+  in the sequence, its `endFrame` the one after the last, its `sourceStart` 0
+  and its `sourceEnd` the number of frames. Later edits keep `sourceStart`, and
+  `sourceEnd` then goes no further than the end of the file or its own value,
+  the larger. A shot made with `linkAudio` only takes the sound when
+  `currentCamera` is given too.
 - A shot made with no name keeps the one it got in `shotName`, which a rename
   leaves. A `scale` of 0 or less changes nothing.
+- `uvLink` puts a `uvChooser` between a mesh and the placement of a texture,
+  `uvSets[n]` taking the name of the set of each mesh.
+- `createRenderLayer` numbers the layer through `renderLayerManager.rlmi[n]`,
+  and connects `renderInfo` to the `renderLayerInfo` of its nodes. It takes the
+  nodes under the ones named too.
 - `dagPose -save` stores the world and local matrices of the nodes and connects
   them as the bind pose of a skin does. It takes the whole hierarchy the node
   is in, from its root and depth first, or with `-selection` the nodes named
@@ -3576,6 +3592,12 @@ answers.
   A mesh given for a curve takes an index and bends nothing. An edit of a wire
   makes the base wires of the new curves, then stops with no error at a value
   asked that is locked or connected, before the curves are connected.
+- `gravity` of a mesh makes a `geoConnector` that gives the field its points.
+- `cacheFile -attachFile` makes a `cacheFile` node named after the cache,
+  played by `time1`, whose `isHistoricallyInteresting` goes to 0, with the
+  folder in `cachePath`. `cacheFileCombine` puts a
+  `cacheBlend` between it and what it drives, one weight per cache, named
+  after it. Connecting a cache to a blend plays it alone.
 - `transferAttributes` goes after the deformers of the target. The meshes it
   reads are in `source`, the last named first, and the original shape of the
   target stays as `<shape>Orig`.
@@ -3603,6 +3625,8 @@ answers.
 - A constraint to transforms passes over what is not in the DAG, and raises
   "Target c not valid. Targets must be of type transform." when the node to
   constrain is a shape or components of `c`.
+- `shot` trims its sound each time one of its times changes. The sound starts
+  and ends with the shot in the sequence, within what its file lasts.
 - A shot with no `sequenceStartTime` starts at the first frame of 24 frames per
   second, 1.25 in a scene of 30. A `sequenceEndTime` before the start in the
   sequence changes nothing.

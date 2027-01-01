@@ -15,6 +15,8 @@ from . import (
     attributes,
     blend_targets,
     boxes,
+    cache_files,
+    channels,
     component_sets,
     components,
     connections,
@@ -29,6 +31,7 @@ from . import (
     edit_removal,
     edits,
     expressions,
+    fields,
     file_paths,
     geometry_edits,
     handle_deformers,
@@ -52,16 +55,20 @@ from . import (
     poses,
     reference_files,
     references,
+    render_layers,
     rig,
     scenes,
+    script_nodes,
     selection,
     session,
     set_edits,
     shape_edits,
+    shots,
     skin_edits,
     sounds,
     spaces,
     transfers,
+    uv_links,
     weight_files,
 )
 from .deformer_making import NOTHING
@@ -1572,6 +1579,15 @@ class Commands:
         self._selection.take(handle)
         return made
 
+    def gravity(self, *args: Any, **flags: Any) -> list[str]:
+        """A gravity field, selected, at a `position` or under an object."""
+        args, flags = self._read("gravity", args, flags)
+        names = self._node_names()
+        objects = args or tuple(self._selection.texts(names, in_dag=True))
+        node, made = fields.gravity(names, self._connections, objects, flags)
+        self._selection.take(node)
+        return made
+
     def imagePlane(self, *args: Any, **flags: Any) -> list[str]:  # noqa: N802
         """A plane that shows an image, selected, under a `camera` or on its
         own."""
@@ -1580,6 +1596,22 @@ class Commands:
         made = image_planes.image_plane(names, self._connections, args, flags)
         self._selection.take(made[0])
         return [node.name for node in made]
+
+    def cacheFile(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Make the node that plays the files of a geometry cache, with
+        `createCacheNode` or `attachFile`, or query one. Writes no cache."""
+        args, flags = self._read_selected("cacheFile", args, flags)
+        names = self._node_names()
+        return cache_files.cache_file(names, self._connections, args, flags)
+
+    def cacheFileCombine(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Make the blend that combines the caches of objects, connect one
+        more to it with `connectCache`, or with `query` name it."""
+        args, flags = self._read_selected("cacheFileCombine", args, flags)
+        names = self._node_names()
+        return cache_files.cache_file_combine(
+            names, self._connections, args, flags, self._selection.take
+        )
 
     def nonLinear(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """A bend, flare, sine, squash, twist or wave of shapes, its handle
@@ -1963,12 +1995,49 @@ class Commands:
         `evaluate`."""
         return session.file_rules(args, self._flags("colorManagementFileRules", flags))
 
+    def scriptNode(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Make a script node from `beforeScript`, `afterScript`,
+        `scriptType` and `sourceType`, or with `edit` and `query` change or
+        tell what one holds. Scripts are never run."""
+        flags = self._flags("scriptNode", flags)
+        names = self._node_names()
+        return script_nodes.script_node(names, self._connections, args, flags)
+
+    def shot(self, *args: Any, **flags: Any) -> Any:
+        """Make a shot of the camera sequencer, over the playback range with
+        no `startTime` and no `endTime`, or with `edit` and `query` change
+        or tell its times, `track`, `shotName`, `currentCamera` and sound."""
+        flags = self._flags("shot", flags)
+
+        def playback() -> tuple[float, float]:
+            return (
+                self.playbackOptions(query=True, minTime=True),
+                self.playbackOptions(query=True, maxTime=True),
+            )
+
+        names = self._node_names()
+        return shots.shot(names, self._connections, args, flags, playback)
+
     def sculptTarget(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
         """Set the `target` of a blend shape that moved points go to, or
         with `regenerate` make the mesh of one that has none again."""
         args, flags = self._read_selected("sculptTarget", args, flags)
         names = self._node_names()
         return blend_targets.sculpt_target(names, self._connections, args, flags)
+
+    def uvLink(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
+        """Link a `texture` to a `uvSet` of a mesh, or with `query` the sets
+        it takes from the meshes it shades."""
+        flags = self._flags("uvLink", flags)
+        return uv_links.uv_link(self._connections(), args, flags)
+
+    def createRenderLayer(self, *args: Any, **flags: Any) -> str:  # noqa: N802
+        """A legacy render layer of the nodes and what is under them, unless
+        `noRecurse` or `empty`."""
+        args, flags = self._read_selected("createRenderLayer", args, flags)
+        names = self._node_names()
+        layer = render_layers.create_render_layer(names, self._connections, args, flags)
+        return self._node_names().name(layer)
 
     def dagPose(self, *args: Any, **flags: Any) -> Any:  # noqa: N802
         """Save where nodes stand in a pose with `save`, or with `query` the
@@ -1991,6 +2060,17 @@ class Commands:
         `query`."""
         args, flags = self._read_selected("polyOptions", args, flags)
         return display.poly_options(self._connections(), args, flags)
+
+    def mute(self, *args: Any, **flags: Any) -> bool | None:
+        """With `query`, whether the animation of a plug is muted."""
+        args, flags = self._read_selected("mute", args, flags)
+        return channels.mute(self._connections(), args, flags)
+
+    def listAnimatable(self, *args: Any, **flags: Any) -> list[str] | None:  # noqa: N802
+        """The keyable, unlocked plugs of nodes and of their shapes, by
+        attribute name, or with `type` the types that have some."""
+        args, flags = self._read_selected("listAnimatable", args, flags)
+        return channels.list_animatable(self._connections(), args, flags)
 
     def snapKey(self, *args: Any, **flags: Any) -> int:  # noqa: N802
         """Move keys to the nearest multiple of `timeMultiple`, 1 by

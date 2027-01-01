@@ -43,12 +43,18 @@ scene.save_as("edited.ma")
 | `polyEditUV` | `query` with `uValue`, `vValue` |
 | `arclen` | `constructionHistory` off |
 | `convertUnit` | `fromUnit`, `toUnit` |
+| `listAnimatable` | `type` |
+| `mute` | `query` |
 | `dagPose` | `query` with `bindPose`, `members`, `name` |
+| `shot` | `query` with `startTime`, `endTime`, `sequenceStartTime`, `sequenceEndTime`, `scale`, `track`, `shotName`, `currentCamera` |
+| `uvLink` | `query` with `texture` |
 | `unknownPlugin` | `query` with `list`, `version`, `nodeTypes`, `dataTypes`, and `remove` |
 | `unknownNode` | `query` with `plugin`, `realClassName`, `realClassTag` |
 | `allNodeTypes` | |
 | `colorManagementFileRules` | `evaluate`, `listRules`, and `restoreDefaults` |
 | `deformerWeights` | `export` of a skin cluster with `path`, `deformer`, `weightPrecision`, `weightTolerance`, `defaultValue` |
+| `cacheFile` | `query` with `fileName`, `descriptionFileName`, `channelName`, `geometry`, `cacheInfo` |
+| `cacheFileCombine` | `query` with `layerNode`, `nextAvailable` |
 | `polyCompare` | `vertices`, `edges`, `faceDesc`, `uvSets`, `uvSetIndices`, `colorSets`, `colorSetIndices`, `userNormals` |
 | `polyHole` | `query` of `assignHole` |
 | `sound` | `query` with one of `offset`, `file`, `mute`, `sourceStart`, `sourceEnd`, `endTime`, `length`, `name` |
@@ -193,6 +199,7 @@ scene.save_as("edited.ma")
 | `wire` | `wire`, `name`, `dropoffDistance`, `crossingEffect`, `localInfluence`, `envelope`, `groupWithBase` off, `wireCount`, and `edit` or `query` with some of them |
 | `deformerWeights` | `import` of a skin cluster with `path`, `deformer`, `method` index |
 | `copyDeformerWeights` | `sourceDeformer`, `destinationDeformer`, `sourceShape`, `destinationShape`, `mirrorMode`, `mirrorInverse`, `noMirror`, `surfaceAssociation` |
+| `gravity` | `name`, `position`, `magnitude`, `attenuation`, `directionX`, `directionY`, `directionZ` |
 | `deformer` | `type` deltaMush on what `deltaMush` takes, with `name` `ignoreSelected` and the flags of `deltaMush`, and `edit` with `geometry` and `remove`, `query` with `geometry` and `geometryIndices` |
 | `copySkinWeights` | `sourceSkin` and `destinationSkin` or two meshes, `noMirror`, or one skin with `mirrorMode` and `mirrorInverse`, `surfaceAssociation` closestPoint or closestComponent, `influenceAssociation`, `normalize`, `uvSpace` |
 | `polyColorPerVertex` | `colorRGB`, `alpha`, `remove`, `notUndoable`, on a mesh with no history or some of its vertices |
@@ -249,7 +256,13 @@ scene.save_as("edited.ma")
 | `aimConstraint`, `normalConstraint`, `tangentConstraint` | also `aimVector`, `upVector`, `worldUpVector`, `worldUpType`, `worldUpObject` |
 | `camera` | `name`, `edit`, `filmFit`, `overscan`, `horizontalFilmOffset`, `verticalFilmOffset`, `lockTransform`, `cameraScale`, `focalLength`, `horizontalFilmAperture`, `verticalFilmAperture`, `nearClipPlane`, `farClipPlane`, `orthographic`, `orthographicWidth`, `centerOfInterest`, `lensSqueezeRatio`, `motionBlur`, `shutterAngle`, `panZoomEnabled`, `horizontalPan`, `verticalPan`, `zoom`, `horizontalShake`, `verticalShake`, `filmTranslateH`, `filmTranslateV`, `filmRollValue`, `displayFilmGate`, `displayResolution`, `displayGateMask`, `displaySafeAction` |
 | `imagePlane` | `name`, `camera`, `fileName`, `width`, `height`, `lookThrough`, `showInAllViews` |
+| `shot` | `shotName`, `startTime`, `endTime`, `sequenceStartTime`, `sequenceEndTime`, `scale`, `track`, `currentCamera`, `linkAudio`, `unlinkAudio`, and `edit` with those |
+| `scriptNode` | `name`, `beforeScript`, `afterScript`, `scriptType`, `sourceType`, `ignoreReferenceEdits`, and `edit` or `query` with those |
+| `createRenderLayer` | `name`, `empty`, `global`, `makeCurrent`, `noRecurse`, `number` |
 | `dagPose` | `save` with `name`, `bindPose`, `selection` |
+| `uvLink` | `make` with `uvSet`, `texture` |
+| `cacheFile` | `createCacheNode` or `attachFile` with `fileName`, `directory`, `channelName`, `inAttr` |
+| `cacheFileCombine` | shapes or a node, and `edit` with `connectCache` |
 | `polyOptions` | `colorShadedDisplay`, `colorMaterialChannel`, `materialBlend`, and their `query` |
 | `toggle` | `template`, `localAxis`, `controlVertex`, `editPoint`, `hull`, `state`, and `query` |
 | `jointDisplayScale` | a number, `absolute`, and `query` |

@@ -376,6 +376,8 @@ everything Maya knows is in a file:
   points of the mesh had moved, or before `delete` took some of its faces.
   There, `polyHole` of a mesh whose points have moved selects the faces one
   command later.
+- `listAnimatable` leaves out the elements a node makes for itself before any
+  is set, such as the two first colors and values of a `remapValue`.
 - Adding components to a set whose object group on that mesh was left empty is
   refused. `sets -clear` drops such a group, where Maya keeps it.
 - `polyToCurve` knows the degrees 1 and 3, and refuses a mesh shown smooth
@@ -561,6 +563,11 @@ was passed until the file is read again, the plug is not stored.
   with two sides that differ. `mirrorTarget` is not handled. A flip goes by the
   shape as computed, where Maya flips nothing of a shape its session has not
   computed yet.
+- `cacheFile` attaches caches that exist and tells what they hold. It writes
+  none, and refuses a path with no extension and a plug with no channel.
+  `cacheFileCombine` refuses `object`, `keepWeights` and a blend of several
+  channels. Maya also writes a list of the files a cache reads in the scene,
+  and hides `time1` in the history, which files it reads back do without.
 - `normalConstraint`, `tangentConstraint` and `pointOnPolyConstraint` refuse a
   place as near several points, on a hard edge or on a seam, and the vertices
   of faces that are no quads or triangles. A `pointOnPolyConstraint` goes by
@@ -603,11 +610,26 @@ was passed until the file is read again, the plug is not stored.
 - `loadPlugin` marks a plugin loaded for `pluginInfo` without looking for
   it, and its node types come from `add_node_types`. `pluginInfo` has no
   `path`, nor `internalVar` a `mayaInstallDir`, which a file does not tell.
+- `shot` refuses a scene with several sequencers and the edits of `mute` and
+  `lock`. It leaves the current time, which Maya moves to the shot its
+  sequencer is in each time shots are made or changed. `sound`
+  refuses to change the offset and the trim of a sound a shot plays, and `shot`
+  the edits of a sound several shots play.
 - `setKeyframe` with no value keys what the plug gives now, where Maya keys
   what it gave when its session last read it.
+- `uvLink` refuses `break`, `isValid`, a query by UV set and a texture with a
+  placement of another kind. The order of its answers is that of the file, Maya
+  gives its session's.
 - `imagePlane` reads the size of PNG, JPEG and EXR files. It refuses a name that
   ends with a digit, edits and queries. `gravity` refuses several objects, a
   curve or a surface, edits and queries.
+- `mute` only answers queries. `dagPose` saves a pose and tells its members,
+  it does not restore one. A bind to joints whose bind pose no skin cluster
+  uses is refused when that pose is locked, and one to joints in two bind poses
+  when a skin cluster uses only one of them, as Maya takes either. `scriptNode`
+  refuses the type that holds the interface. `createRenderLayer` leaves the
+  default layer the current one, and makes no `renderSetup` node, which Maya
+  makes for its interface.
 - `allNodeTypes` lists every type Maya 2022 and 2025 know with their plugins,
   where a session only has those of the plugins it loaded.
 - Plugin commands are not handled, `cvWrap` and `nearestPointOnMesh` among
