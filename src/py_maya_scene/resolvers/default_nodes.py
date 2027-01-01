@@ -64,21 +64,22 @@ def default_node_names(version: str) -> list[str]:
     return names
 
 
-# The connections Maya makes between its default nodes, as `listConnections`
-# names their plugs, source then destination. Measured on Maya 2019
+# The connections Maya makes between its default nodes in the order
+# `listConnections` tells, source then destination. Measured on Maya 2019,
+# the order on Maya 2022 and 2025
 _CONNECTIONS = (
     ("defaultRenderGlobals.message", "renderGlobalsList1.renderGlobals[0]"),
-    ("defaultRenderQuality.message", "defaultRenderGlobals.quality"),
     ("defaultRenderQuality.message", "renderGlobalsList1.renderQualities[0]"),
-    ("defaultResolution.message", "defaultRenderGlobals.resolution"),
+    ("defaultRenderQuality.message", "defaultRenderGlobals.quality"),
     ("defaultResolution.message", "renderGlobalsList1.renderResolutions[0]"),
+    ("defaultResolution.message", "defaultRenderGlobals.resolution"),
     ("dof1.message", "postProcessList1.postProcesses[1]"),
+    ("lambert1.outColor", "initialShadingGroup.surfaceShader"),
+    ("lambert1.outColor", "initialParticleSE.surfaceShader"),
     ("initialParticleSE.partition", "renderPartition.sets[1]"),
     ("initialShadingGroup.message", "initialMaterialInfo.shadingGroup"),
     ("initialShadingGroup.partition", "renderPartition.sets[0]"),
     ("lambert1.message", "defaultShaderList1.shaders[0]"),
-    ("lambert1.outColor", "initialParticleSE.surfaceShader"),
-    ("lambert1.outColor", "initialShadingGroup.surfaceShader"),
     ("particleCloud1.message", "defaultShaderList1.shaders[1]"),
     ("particleCloud1.outColor", "initialParticleSE.volumeShader"),
     ("shaderGlow1.message", "postProcessList1.postProcesses[0]"),

@@ -1511,9 +1511,12 @@ class Scene:
         self, node: Node, connected: list[tuple[ConnectionRecord | None, str]]
     ) -> list[str]:
         """The connected plugs of a node in the order Maya lists them, given
-        with their connections. A plug keeps the place of the connections of a
-        referenced file it lost."""
+        with their connections. Those with a state of their own come first. A
+        plug keeps the place of the connections of a referenced file it
+        lost."""
         found = [attribute for _, attribute in connected]
+        there = set(found)
+        stated = node._stated_plugs() if len(there) > 1 else []
         cuts = []
         family = [] if node._reference is None else list(node._reference.top.family())
         for rank, one in enumerate(family):
@@ -1533,10 +1536,9 @@ class Scene:
                     place = (0, rank, family[rank].place_of(record))
                 placed.append((place, attribute))
             placed = sorted(placed + cuts, key=lambda one: one[0])
-            listed = in_first_order([one[1] for one in placed], node._specs())
-            there = set(found)
-            return [attribute for attribute in listed if attribute in there]
-        return in_first_order(found, node._specs())
+            found = [attribute for _, attribute in placed]
+        listed = in_first_order([*stated, *found], node._specs())
+        return [attribute for attribute in listed if attribute in there]
 
     def _is_filed(self, record: ConnectionRecord) -> bool:
         """Whether a connection is one of a referenced file."""

@@ -249,6 +249,11 @@ class Document:
         self._anchors[added] = anchor
         return added
 
+    def place(self, index: int) -> int:
+        """The index of the parsed statement an added one comes after, or that
+        of a parsed statement itself."""
+        return self._anchors.get(index, index)
+
     def insert_first(self, text: str) -> int:
         """Add the statement `text`, with the whitespace before it, before
         the first statement, after the comments the document opens with and

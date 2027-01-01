@@ -161,6 +161,12 @@ class Assembly(SceneStorage):
             found += storage.relationships()
         return found
 
+    def links(self) -> list[ConnectionRecord | RelationshipRecord]:
+        found = []
+        for storage in [*self.parts, self.main]:
+            found += storage.links()
+        return found
+
     def add_relationship(
         self, kind: str, node: str, plugs: Sequence[str]
     ) -> RelationshipRecord:

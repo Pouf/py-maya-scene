@@ -2470,16 +2470,26 @@ last bit when it gets Maya's tangents.
 - `connectionInfo` names a plug by its alias, `listConnections` too but
   for the plugs of DAG nodes, `ls` never.
 - Maya lists the connections of a node plug by plug, those from a plug
-  before the one into it, the plugs in the order they were first connected, the plugs of one attribute together where
+  before the one into it. The plugs locked, or whose keyable or channel box
+  state is not that of their attribute, come first, then the others in the
+  order they were first connected, the plugs of one attribute together where
   the first of them came. A `translateY` connected after `visibility`
   comes right after a `translateX` connected before it. A connection the
   flags leave out counts too, a `translateY` that drives another node
   puts the curves into `translateX` and `translateZ` before the one into
   `visibility` with `-destination` off. The elements of a multi come by
   index. In Maya a plug disconnected and connected again keeps its place,
-  a plug whose lock or keyable state was set has one from then on, and
-  the destinations of one plug come in an order that was not found. None
-  of the three is followed.
+  so does one whose state was set back, and a state set once the plug is
+  connected does not move it until the file is opened again. None of the
+  three is followed.
+- The connections of a plug come in the order they were made, but for the
+  second one, listed before the first. A plug connected to `a`, `b`, `c` then
+  `d` lists `b`, `a`, `c`, `d`. What drives the plug counts as one of them,
+  so a driven plug lists `a`, `b`, `c`, `d`. One cut and made again, or
+  forced again, counts as made last. Those of a file count in file order,
+  light links among them. `listConnections -skipConversionNodes` and the
+  nodes put in a display layer together come in an order that follows no
+  rule found.
 - The message of a blend node into `blendNodes` makes it a member of its
   animation layer for `listSets -object`. A plug in the `dagSetMembers`
   of a layer does not make its node one. `listSets -allSets` lists the

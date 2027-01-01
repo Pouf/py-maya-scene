@@ -542,7 +542,7 @@ def _by_compound(
     connected in, those of the children of one compound together where its
     first connection came, from the node or to it."""
     first: dict[str, int] = {}
-    for place, source, destination in wiring.entries(node):
+    for place, source, destination in sorted(wiring.entries(node)):
         for plug in (source, destination):
             if plug.node is not node:
                 continue

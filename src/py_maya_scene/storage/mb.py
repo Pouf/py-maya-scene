@@ -1113,6 +1113,17 @@ class MbScene(SceneStorage):
             ]
         return self._relationship_records
 
+    def links(self) -> list[ConnectionRecord | RelationshipRecord]:
+        connections = iter(self.connections())
+        relationships = iter(self.relationships())
+        found: list[ConnectionRecord | RelationshipRecord] = []
+        for chunk in self._links:
+            if chunk.tag == b"CWFL":
+                found.append(next(connections))
+            elif chunk.tag == b"RELA":
+                found.append(next(relationships))
+        return found
+
     def add_relationship(
         self, kind: str, node: str, plugs: Sequence[str]
     ) -> RelationshipRecord:

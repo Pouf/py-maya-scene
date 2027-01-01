@@ -131,12 +131,12 @@ def _outputs(wiring: Wiring, node: Node, reached: str | None) -> list[Plug]:
     through affects."""
     places = {key: place for place, key in enumerate(connected_plugs(wiring, node))}
     driven = []
-    for position, source, destination in wiring.entries(node):
+    for _, source, destination in wiring.entries(node):
         if source.node is not node:
             continue
         if reached is not None and not _affects(node, reached, _reached(source)):
             continue
-        driven.append(((places[plug_key(source)], position), destination))
+        driven.append((places[plug_key(source)], destination))
     return [plug for _, plug in sorted(driven, key=lambda item: item[0])]
 
 

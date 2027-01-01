@@ -962,14 +962,17 @@ def bind(
     for joint in joints:
         if joint.attr("lockInfluenceWeights").spec is None:
             _lockable(wiring(), joint)
+    posed = (f"{names.name(pose)}.message", f"{name}.bindPose")
+    if plan.pose is None:
+        # Maya connects a pose it makes first, one the joints had last
+        connect_attr(scene, wiring(), posed, {})
     # Maya connects each plug of every influence in turn
     for multi, plug in _DRIVEN:
         for index, joint in enumerate(joints):
             plugs = (f"{names.name(joint)}.{plug}", f"{name}.{multi}[{index}]")
             connect_attr(scene, wiring(), plugs, {})
-    connect_attr(
-        scene, wiring(), (f"{names.name(pose)}.message", f"{name}.bindPose"), {}
-    )
+    if plan.pose is not None:
+        connect_attr(scene, wiring(), posed, {})
     return joints[0], [name]
 
 

@@ -1971,6 +1971,15 @@ class MaScene(SceneStorage):
     def relationships(self) -> list[RelationshipRecord]:
         return [MaRelationship(self._document, i) for i in self._relationships]
 
+    def links(self) -> list[ConnectionRecord | RelationshipRecord]:
+        place = self._document.place
+        placed: list[tuple[int, ConnectionRecord | RelationshipRecord]] = []
+        for connection in cast(List[MaConnection], self.connections()):
+            placed.append((place(connection._index), connection))
+        for index in self._relationships:
+            placed.append((place(index), MaRelationship(self._document, index)))
+        return [record for _, record in sorted(placed, key=lambda item: item[0])]
+
     def add_relationship(
         self, kind: str, node: str, plugs: Sequence[str]
     ) -> RelationshipRecord:

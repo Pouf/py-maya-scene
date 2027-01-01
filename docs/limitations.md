@@ -77,8 +77,11 @@ everything Maya knows is in a file:
   listed.
 - A wildcard does not find the nodes Maya hides from a plain `ls`, its object
   filters, neither in `ls` nor in `select` or any other command.
-- `listConnections` and `connectionInfo` give the connections plug by plug in
-  file order. Maya orders the connections of one plug its own way.
+- `listConnections` and `connectionInfo` list the connections as Maya does
+  for a file just opened, but for `-skipConversionNodes` and the plugs of
+  `defaultColorMgtGlobals`, in an order of their own in Maya. After edits the
+  order can differ, in animation layers, deformers put in front of others,
+  united meshes and references.
 - `getAttr` gives the value the file stores. A connected plug gives the
   value of the plug that drives it, through `unitConversion`, `pairBlend`
   and `blendWeighted` nodes too, or what an animation curve, a constraint,
@@ -157,11 +160,10 @@ everything Maya knows is in a file:
   different times.
 - `listHistory` follows connections through what Maya says affects what
   for common node types, measured with `cmds.affects`, and through any
-  connection of no message for the others. It lists the nodes past the first
-  in an order that may differ from Maya's. That order follows the session for
-  what one plug drives, so `-levels` with `-future` or `-allConnections` may
-  stop at another of those nodes. It refuses `-levels` with
-  `-allConnections` through animation layers.
+  connection of no message for the others. With `-allConnections`, and after
+  edits, it may list the nodes in another order than Maya, so that `-levels`
+  may stop at another of them. It refuses `-levels` with `-allConnections`
+  through animation layers.
 - `duplicate` and `delete -constructionHistory` keep what a history gives
   when it is made of a creator node this library computes (a `polyCube`,
   `polyPlane`, `polySphere` or `makeNurbCircle` with nothing connected into

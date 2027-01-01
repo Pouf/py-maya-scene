@@ -23,6 +23,7 @@ from py_maya_scene.metadata import ContentTable, path_crc
 from py_maya_scene.models import Dependency, Scene
 from py_maya_scene.resolvers.attribute_names import short_attribute_name
 from py_maya_scene.storage.base import file_type_for
+from py_maya_scene.storage.mb import MbScene
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
 SCENE_FILES = sorted(SAMPLES.glob("*/*.m[ab]"))
@@ -849,3 +850,12 @@ def test_paths_under_a_shape(tmp_path: Path) -> None:
     assert [n.path for n in scene.nodes if n.name == "x"] == ["|f|x", "|f|x->|x"]
     # Under a root transform named like a shape elsewhere
     assert scene.node("z").path == "|y|z"
+
+
+def test_links_pass_over_unknown_chunks() -> None:
+    storage = py_maya_scene.parse(SAMPLES / "maya2025" / "names.mb")._storage
+    assert isinstance(storage, MbScene)
+    before = len(storage.links())
+    assert before == len(storage.connections()) + len(storage.relationships())
+    storage._links.insert(0, Chunk(b"ZZZZ", b""))
+    assert len(storage.links()) == before

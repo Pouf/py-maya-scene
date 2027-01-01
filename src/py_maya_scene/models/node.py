@@ -167,6 +167,25 @@ class Node:
         node is a child of each of its parents."""
         return self.scene._child_nodes(self)
 
+    def _stated_plugs(self) -> list[str]:
+        """The plugs locked, or with a keyable or channel box state other than
+        that of their attribute, in the order of the file."""
+        found: list[str] = []
+        if self.type == "reference":
+            # It has none, and its edits are long to split
+            return found
+        for record in self._record.attributes():
+            flags = record.flags
+            stated = bool(flags.locked)
+            if not stated and (flags.keyable, flags.channel_box) != (None, None):
+                spec = self.attr(record.name).spec
+                if spec is not None:
+                    stated = flags.keyable not in (None, spec.keyable)
+                    stated |= flags.channel_box not in (None, spec.channel_box)
+            if stated:
+                found.append(record.name)
+        return found
+
     @property
     def locked(self) -> bool:
         """Whether `lockNode` locked the node. Maya does not store the

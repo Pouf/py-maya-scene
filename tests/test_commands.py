@@ -30,8 +30,8 @@ PLUGIN_NODES = re.compile(r"defaultArnold(RenderOptions|Filter|Driver|DisplayDri
 SESSION_PLUG = re.compile(r"defaultShaderList1\.shaders\[[0-9]+\]")
 # The flags of `referenceQuery` that list the edits of a reference
 LISTED_EDITS = ("editStrings", "editNodes", "editAttrs")
-# Maya lists the connections of a plug, and so the members of a set, in an
-# order files do not give. It lists files in one of its own
+# Maya lists the members of a set in an order files do not give, and files in
+# one of its own. The connections an edit makes have the order of the session
 UNORDERED = (
     "listConnections",
     "connectionInfo",
@@ -293,6 +293,18 @@ SAMPLES_VARIABLE = "$PY_MAYA_SAMPLES"
 TOLD_IN_PART = ("Syntax error: ", " is not a display layer.")
 
 
+def _any_order(call: dict[str, Any]) -> bool:
+    """Whether Maya answers in an order of its own for a file just read."""
+    if call["command"] == "listHistory":
+        return bool(call["flags"].get("allConnections"))
+    if "defaultColorMgtGlobals" in json.dumps(call["args"]):
+        # Maya connects the textures to it itself
+        return True
+    if call["command"] in ("listConnections", "connectionInfo"):
+        return bool(call["flags"].get("skipConversionNodes"))
+    return call["command"] in ("sets", "filePathEditor")
+
+
 def _agrees(
     call: dict[str, Any],
     kind: str,
@@ -300,6 +312,7 @@ def _agrees(
     folder: str,
     unordered: bool = False,
     close: float = 0.0,
+    edited: bool = True,
 ) -> bool:
     if "error" in call:
         wanted = [call["error"][0], call["error"][1].replace(SAMPLES_VARIABLE, folder)]
@@ -331,11 +344,9 @@ def _agrees(
         # Maya goes by the first connection each plug had in the session
         unordered = any(call["flags"].get(flag) for flag in LISTED_EDITS)
     paired = call["flags"].get("connections") or call["flags"].get("withAttribute")
-    if (
-        (unordered or call["command"] in UNORDERED)
-        and isinstance(want, list)
-        and isinstance(got, list)
-    ):
+    if call["command"] in UNORDERED:
+        unordered = unordered or edited or _any_order(call)
+    if unordered and isinstance(want, list) and isinstance(got, list):
         size = 2 if paired else 1
         return _groups(got, size) == _groups(want, size)
     if close or _computed(call):
@@ -413,7 +424,13 @@ def _replay_calls(
         if kind == "todo":
             counts["todo"] += 1
         elif _agrees(
-            call, kind, got, folder, _of_set(scene, call), _given(call, constrained)
+            call,
+            kind,
+            got,
+            folder,
+            _of_set(scene, call),
+            _given(call, constrained),
+            edited=False,
         ):
             counts["same"] += 1
         else:
@@ -1533,6 +1550,66 @@ def test_relative_rotate_follows_the_rotate_order() -> None:
     found = cmds.xform("values", query=True, worldSpace=True, rotation=True)
     wanted = (21.441865139277024, 2.713189674401091, 19.103353930331206)
     assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(found, wanted))
+
+
+def _taken_by(cmds: Any, plug: str) -> list[str]:
+    found = cmds.listConnections(plug, source=False, destination=True) or []
+    return [str(name) for name in found]
+
+
+@pytest.mark.parametrize("extension", FORMATS)
+def test_second_connection_of_a_plug_comes_first(
+    extension: str, tmp_path: Path
+) -> None:
+    """Measured in Maya 2022 and 2025, a file too is read in its order."""
+    source = SAMPLES / "maya2025" / f"names.{extension}"
+    scene = py_maya_scene.parse(source)
+    cmds = scene.cmds
+    for name in "sabcd":
+        cmds.createNode("transform", name=f"{name}_")
+    for name in "abcd":
+        cmds.connectAttr("s_.translateX", f"{name}_.translateX")
+    assert _taken_by(cmds, "s_.translateX") == ["b_", "a_", "c_", "d_"]
+    saved = tmp_path / f"saved.{extension}"
+    scene.save_as(saved)
+    again = py_maya_scene.parse(saved).cmds
+    assert _taken_by(again, "s_.translateX") == ["b_", "a_", "c_", "d_"]
+
+    for name in "bcd":
+        cmds.disconnectAttr("s_.translateX", f"{name}_.translateX")
+    cmds.connectAttr("s_.translateX", "d_.translateX")
+    assert _taken_by(cmds, "s_.translateX") == ["d_", "a_"]
+    # Forced again, it comes last
+    cmds.connectAttr("s_.translateX", "b_.translateX")
+    cmds.connectAttr("s_.translateX", "d_.translateX", force=True)
+    assert _taken_by(cmds, "s_.translateX") == ["a_", "b_", "d_"]
+
+
+def test_what_drives_a_plug_counts_in_its_order() -> None:
+    """Measured in Maya 2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    for name in ("s", "driver", "a", "b", "c"):
+        cmds.createNode("transform", name=f"{name}_")
+    cmds.connectAttr("driver_.translateX", "s_.translateX")
+    for name in "abc":
+        cmds.connectAttr("s_.translateX", f"{name}_.translateX")
+    assert _taken_by(cmds, "s_.translateX") == ["a_", "b_", "c_"]
+
+
+def test_plugs_with_a_state_come_first() -> None:
+    """Those locked or hidden before anything was connected. Measured in Maya
+    2022 and 2025."""
+    cmds = py_maya_scene.parse(SAMPLES / "maya2025" / "names.ma").cmds
+    cmds.createNode("transform", name="from_")
+    cmds.createNode("transform", name="to_")
+    cmds.setAttr("from_.rotateY", lock=True)
+    cmds.setAttr("from_.scaleX", keyable=False)
+    cmds.setAttr("from_.translateX", keyable=True)
+    for channel in ("visibility", "translateX", "scaleX", "rotateY"):
+        cmds.connectAttr(f"from_.{channel}", f"to_.{channel}")
+    found = cmds.listConnections("from_", connections=True, plugs=True)
+    listed = [str(plug).partition(".")[2] for plug in found[::2]]
+    assert listed == ["rotateY", "scaleX", "visibility", "translateX"]
 
 
 def test_shape_in_a_namespace_keeps_its_name() -> None:

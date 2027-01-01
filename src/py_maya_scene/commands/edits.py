@@ -1118,6 +1118,7 @@ def connect_attr(
             log.warning("%s is already connected to %s.", *ends)
             if not flags.get("force"):
                 raise RuntimeError(COMMAND_ERROR)
+            wiring.redrive(position, driver)
             return told
         if not flags.get("force"):
             record = wiring.record(position)

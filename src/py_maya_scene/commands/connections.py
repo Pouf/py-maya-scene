@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
-from bisect import insort
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 from ..attribute_paths import leaf_name, path_name
 from ..dag_paths import parent_path
 from ..resolvers.default_nodes import default_connections
 from ..resolvers.type_details import attribute_details
+from ..storage.base import RelationshipRecord
 from .flags import check_flags, one_string, strings
 from .held import (
     HeldValues,
@@ -31,7 +31,7 @@ from .nodes import (
 if TYPE_CHECKING:
     from ..models.attribute import Attribute
     from ..models.node import Node
-    from ..storage.base import ConnectionRecord, RelationshipRecord
+    from ..storage.base import ConnectionRecord
     from .names import Named, Names
 
 
@@ -140,7 +140,10 @@ class Wiring:
         self._kept: dict[tuple[int, str], Any] = {}
         self._kept_at = 0
         self.links: list[tuple[Plug, Plug]] = []
+        # The places in `links` of the connections of each node and of each
+        # plug, those of one plug in Maya's order
         self._by_node: dict[int, list[int]] = {}
+        self._by_plug: dict[tuple[int, int, str], list[int]] = {}
         # The records of the connections the file stores, by place in `links`
         self._records: dict[int, ConnectionRecord] = {}
         # Elements taken in each multi and the highest one, for the next one
@@ -162,7 +165,10 @@ class Wiring:
         named: dict[str, Named | None] = {}
         records = []
         stored = set()
-        for record in scene._storage.connections():
+        links = scene._storage.links()
+        for record in links:
+            if isinstance(record, RelationshipRecord):
+                continue
             source_name, destination_name = record.source, record.destination
             records.append((record, source_name, destination_name))
             stored.add((source_name.lstrip(":"), destination_name.lstrip(":")))
@@ -175,7 +181,7 @@ class Wiring:
             )
             if stored_names not in stored:
                 self._add(source, destination, False)
-        found = []
+        found: dict[int, tuple[Plug, Plug, bool]] = {}
         for record, source_name, destination_name in records:
             source = self._plug(source_name, named)
             destination = self._plug(destination_name, named)
@@ -186,11 +192,12 @@ class Wiring:
                     self._take_named(destination.node, number)
                     destination = destination._replace(attribute=number)
                     next_available = False
-                found.append((record, source, destination, next_available))
-        for record, source, destination, next_available in found:
-            self._records[self._add(source, destination, next_available)] = record
-        for relationship in scene._storage.relationships():
-            self.relate(relationship, named)
+                found[id(record)] = (source, destination, next_available)
+        for record in links:
+            if isinstance(record, RelationshipRecord):
+                self.relate(record, named)
+            elif id(record) in found:
+                self._records[self._add(*found[id(record)])] = record
         self.held.check(self)
 
     def relate(
@@ -258,10 +265,33 @@ class Wiring:
                 self.groups[key] = max(number, self.groups.get(key, number))
         position = len(self.links)
         self.links.append((source, destination))
-        self._by_node.setdefault(id(source.node), []).append(position)
-        if destination.node is not source.node:
-            self._by_node.setdefault(id(destination.node), []).append(position)
+        self._list(source, position)
+        self._list(destination, position, source.node is destination.node)
         return position
+
+    def _list(self, plug: Plug, position: int, there: bool = False) -> None:
+        """List a connection among those of a plug, and of its node unless it
+        is there. Maya lists the second one of a plug before the first,
+        whichever way they go, the next ones after both."""
+        key = (id(plug.node), plug.instance, plug.attribute)
+        others = self._by_plug.setdefault(key, [])
+        listed = self._by_node.setdefault(id(plug.node), [])
+        if len(others) == 1:
+            if not there:
+                listed.insert(listed.index(others[0]), position)
+            others.insert(0, position)
+        else:
+            if not there:
+                listed.append(position)
+            others.append(position)
+
+    def _unlist(self, plug: Plug, position: int, there: bool = False) -> None:
+        """Take a connection out of those of a plug, and of its node unless it
+        stays there."""
+        key = (id(plug.node), plug.instance, plug.attribute)
+        self._by_plug[key].remove(position)
+        if not there:
+            self._by_node[id(plug.node)].remove(position)
 
     def connect(
         self, source: Plug, destination: Plug, next_available: bool = False
@@ -274,9 +304,8 @@ class Wiring:
     def drop(self, position: int) -> None:
         """Leave out the connection at `position`, which the file lost."""
         source, destination = self.links[position]
-        self._by_node[id(source.node)].remove(position)
-        if destination.node is not source.node:
-            self._by_node[id(destination.node)].remove(position)
+        self._unlist(source, position)
+        self._unlist(destination, position, source.node is destination.node)
         self._records.pop(position, None)
         element = destination.attribute
         if element.partition("[")[0] in _LINK_MULTIS:
@@ -299,13 +328,12 @@ class Wiring:
         self.names.scene._disconnect_all(records)
 
     def redrive(self, position: int, source: Plug) -> None:
-        """Take in another source of the connection at `position`."""
+        """Take in the source of the connection at `position`, connected again
+        or another one."""
         old, destination = self.links[position]
         self.links[position] = (source, destination)
-        if old.node is not destination.node:
-            self._by_node[id(old.node)].remove(position)
-        if source.node is not destination.node:
-            insort(self._by_node.setdefault(id(source.node), []), position)
+        self._unlist(old, position, old.node is destination.node)
+        self._list(source, position, source.node is destination.node)
         self._changed(destination)
 
     def _changed(self, destination: Plug) -> None:
@@ -314,7 +342,8 @@ class Wiring:
         self.held.rewired(destination.node, destination.attribute)
 
     def entries(self, node: Node) -> list[tuple[int, Plug, Plug]]:
-        """The connections from or to `node` with their place, in file order."""
+        """The connections from or to `node` with their place, in file order
+        but for those of one plug, which come in Maya's."""
         found = []
         for position in self._by_node.get(id(node), []):
             source, destination = self.links[position]
@@ -609,7 +638,7 @@ def connected_plugs(wiring: Wiring, node: Node) -> list[str]:
 
 def _in_turn(wiring: Wiring, node: Node) -> list[str]:
     found = []
-    for position, source, destination in wiring.entries(node):
+    for position, source, destination in sorted(wiring.entries(node)):
         record = wiring.record(position)
         if source.node is node:
             found.append((record, plug_key(source)))

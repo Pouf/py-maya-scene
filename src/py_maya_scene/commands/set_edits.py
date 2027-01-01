@@ -368,8 +368,8 @@ def light_group(wiring: Wiring, holder: Node, info: Node) -> None:
     # In Maya's order, which `listConnections` shows
     links = [f"{name}.message", ":defaultLightSet.message"]
     relate = wiring.names.scene._relate
-    wiring.relate(relate("link", ":lightLinker1", links), {})
     connect(wiring, f"{name}.message", f"{info.name}.shadingGroup", False)
+    wiring.relate(relate("link", ":lightLinker1", links), {})
     wiring.relate(relate("shadowLink", ":lightLinker1", links), {})
 
 
@@ -593,15 +593,15 @@ def _sets_of(
     names = wiring.names
     found: list[str] = []
     members = []
-    for position, source, destination in wiring.entries(node):
+    for _, source, destination in wiring.entries(node):
         if source.node is not node:
             continue
         if makes_member(source, destination) or _blended_in(source, destination):
             index = source.attribute.rpartition(".og[")[2].rstrip("]")
             # The number of the object group, 0 for the whole node
             group = int(index) + 1 if index.isdigit() else 0
-            members.append((group, position, destination))
-    for group, _, destination in sorted(members, key=lambda member: member[:2]):
+            members.append((group, destination))
+    for group, destination in sorted(members, key=lambda member: member[0]):
         holder = destination.node
         if kind == 1 and not is_a(holder, "shadingEngine"):
             continue

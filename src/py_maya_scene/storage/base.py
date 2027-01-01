@@ -867,6 +867,10 @@ class SceneStorage(ABC):
     def relationships(self) -> list[RelationshipRecord]: ...
 
     @abstractmethod
+    def links(self) -> list[ConnectionRecord | RelationshipRecord]:
+        """The connections and the relationships in file order."""
+
+    @abstractmethod
     def add_relationship(
         self, kind: str, node: str, plugs: Sequence[str]
     ) -> RelationshipRecord:

@@ -328,8 +328,7 @@ def deformed_shapes(wiring: Wiring, node: Node) -> list[tuple[int, Node]]:
             takers.setdefault(index, []).append(taker)
     found = []
     for index, plugs in takers.items():
-        # Maya lists the second shape that shares an output before the first
-        for plug in plugs[1::-1] + plugs[2:]:
+        for plug in plugs:
             if plug.node.type not in DEFORMERS:
                 found.append((index, plug.node))
                 continue
