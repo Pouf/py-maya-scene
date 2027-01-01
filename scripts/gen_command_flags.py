@@ -40,8 +40,17 @@ KINDS = {
 }
 
 
-# Flags Maya takes that its help does not list
-UNLISTED = {"help": ("popupDelay",)}
+# What Maya takes that its help does not tell, by flag
+UNLISTED = {
+    "help": {"popupDelay": ""},
+    "polyOptions": {
+        "colorMaterialChannel": "string",
+        "colorShadedDisplay": "bool",
+        "materialBlend": "string",
+        "query": "",
+    },
+    "uvLink": {"texture": "name?", "uvSet": "name?"},
+}
 
 
 def argument(kinds: list[str], multi: bool, asked: bool) -> str:
@@ -85,8 +94,10 @@ def main(paths: list[str]) -> None:
                     names[other] = other
                 names[short] = long_name
                 taken[long_name] = argument(kinds, multi, asked)
-            for flag in UNLISTED.get(command, ()):
-                names[flag] = flag
+            for flag, kind in UNLISTED.get(command, {}).items():
+                if flag not in names.values():
+                    names[flag] = flag
+                taken[flag] = kind
             arguments.setdefault(command, {}).update(taken)
     older: dict[str, dict[str, str]] = {}
     for command, taken in dumps[0].items():
