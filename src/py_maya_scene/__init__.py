@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .collector import no_collection
 from .models import Scene
 from .resolvers.schema import add_node_types
 from .storage import read_storage
@@ -22,6 +23,7 @@ except importlib_metadata.PackageNotFoundError:
 __all__ = ["Scene", "add_node_types", "parse"]
 
 
+@no_collection()
 def parse(path: str | Path, load_references: bool = True) -> Scene:
     """Parse a Maya scene file, `.mb` or `.ma` (told apart by content, not extension).
 

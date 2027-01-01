@@ -16,9 +16,9 @@ def test_round_trip_keeps_every_byte() -> None:
 
 def test_split_strings_are_one_token() -> None:
     document = Document(SPLIT)
-    assert document.tokens(0)[-1].text == '"abcd"'
-    assert document.tokens(1)[-1].text == '" -s 2 0 1"'
-    assert [t.text for t in document.tokens(1)][4:7] == ['"RN"', '"RN"', "1"]
+    assert document.tokens(0)[-1] == '"abcd"'
+    assert document.tokens(1)[-1] == '" -s 2 0 1"'
+    assert document.tokens(1)[4:7] == ['"RN"', '"RN"', "1"]
 
 
 def test_replacing_a_split_string_replaces_all_its_parts() -> None:
@@ -38,6 +38,6 @@ def test_code_page() -> None:
     assert codeset_encoding(b"//Codeset: 65001\n") == "utf-8"
     assert codeset_encoding(b'requires maya "2024";\n') == "cp1252"
     document = Document('setAttr ".ftn" -type "string" "démo";\n'.encode("cp1252"))
-    raw = document.tokens(0)[-1].text
+    raw = document.tokens(0)[-1]
     assert document.decode(raw) == '"démo"'
     assert document.encode('"étoile"').encode("latin-1") == '"étoile"'.encode("cp1252")

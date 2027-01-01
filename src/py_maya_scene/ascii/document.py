@@ -44,7 +44,7 @@ _TOKENS_CACHED = 65536
 _FIRST = -1
 
 
-class Token(NamedTuple):
+class _Token(NamedTuple):
     """A word or string literal of a statement, with its offsets in the statement."""
 
     text: str
@@ -104,7 +104,7 @@ class Document:
         self._edited: dict[int, str] = {}
         # Tokens of the statements read last, since plugs read a statement's
         # name, flags and values separately
-        self._tokens_cache: OrderedDict[int, list[Token]] = OrderedDict()
+        self._tokens_cache: OrderedDict[int, list[str]] = OrderedDict()
         self._tokens_cached = 0
         self.parsed = len(self._ends)
         """Number of statements read from the file. Added ones are numbered after."""
@@ -138,19 +138,24 @@ class Document:
         start = self._ends[index - 1] if index else 0
         return self.text.find(text, start, self._ends[index]) != -1
 
-    def tokens(self, index: int) -> list[Token]:
+    def tokens(self, index: int) -> list[str]:
         """Words and string literals of statement `index`, the command first.
 
         Maya splits long string literals into MEL concatenations, across
         lines and in reference edits within parentheses (`("part" + "part")`):
-        such a run is one token, spanning all its parts, whose text is the
-        joined literal.
+        such a run is one token, the joined literal.
         """
         cached = self._tokens_cache.get(index)
         if cached is not None:
             self._tokens_cache.move_to_end(index)
             return cached
-        tokens = self._tokenize(index)
+        text = self.statement(index)
+        tokens = _TOKEN.findall(text)
+        if "+" in tokens or "(" in tokens:
+            # There may be string literals to join
+            tokens = [token.text for token in self._located(index)]
+        elif "//" in text:
+            tokens = [word for word in tokens if not word.startswith("//")]
         self._tokens_cache[index] = tokens
         self._tokens_cached += len(tokens)
         # The statement read last stays, however long
@@ -159,16 +164,16 @@ class Document:
             self._tokens_cached -= len(dropped)
         return tokens
 
-    def _tokenize(self, index: int) -> list[Token]:
+    def _located(self, index: int) -> list[_Token]:
+        """The tokens of a statement with their offsets, which only an edit
+        needs and which take several times longer to find. A run of joined
+        literals spans all its parts."""
         text = self.statement(index)
         found = []
         for match in _TOKEN.finditer(text):
             word = match.group()
             if not word.startswith("//"):
-                found.append(Token(word, match.start(), match.end()))
-        if "+" not in text and "(" not in text:
-            # No string literals to join
-            return found
+                found.append(_Token(word, match.start(), match.end()))
 
         def is_string(position: int) -> bool:
             return position < len(found) and found[position][0].startswith('"')
@@ -198,18 +203,26 @@ class Document:
                     position += 1
                     end = found[position][2]
                 token = '"' + "".join(parts) + '"'
-            tokens.append(Token(token, start, end))
+            tokens.append(_Token(token, start, end))
             position += 1
         return tokens
 
     def replace_tokens(self, index: int, replacements: dict[int, str]) -> None:
         """Replace tokens of statement `index` (by token position) with new text."""
         text = self.statement(index)
-        tokens = self.tokens(index)
+        tokens = self._located(index)
         for position in sorted(replacements, reverse=True):
             token = tokens[position]
             text = text[: token.start] + replacements[position] + text[token.end :]
         self.replace(index, text)
+
+    def replace_run(self, index: int, first: int, last: int, text: str) -> None:
+        """Write `text` in place of the tokens `first` to `last` of a
+        statement, -1 for its last one."""
+        tokens = self._located(index)
+        before = self.statement(index)
+        after = before[: tokens[first].start] + text + before[tokens[last].end :]
+        self.replace(index, after)
 
     def insert_after(self, index: int, text: str) -> int:
         """Add the statement `text`, with the whitespace before it, right after
@@ -248,7 +261,7 @@ class Document:
         statement."""
         if self._header is None:
             first = self.statement(0)
-            start = self.tokens(0)[0].start
+            start = self._located(0)[0].start
             self._header = first[:start].rstrip()
             self.replace(0, self.newline + first[start:])
 
@@ -274,7 +287,7 @@ class Document:
         """Drop the tokens `first` to `last` of statement `index`, with the
         whitespace before them."""
         text = self.statement(index)
-        tokens = self.tokens(index)
+        tokens = self._located(index)
         text = text[: tokens[first - 1].end] + text[tokens[last].end :]
         self.replace(index, text)
 

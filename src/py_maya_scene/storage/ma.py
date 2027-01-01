@@ -10,7 +10,7 @@ import re
 from collections import Counter
 from typing import Any, Callable, Collection, List, Sequence, cast
 
-from ..ascii import Document, Token
+from ..ascii import Document
 from ..ascii.values import (
     array_words,
     curve_words,
@@ -178,12 +178,12 @@ _BOOLEAN_WORDS = ("true", "false", "on", "off", "yes", "no", "1", "0")
 _ADDED_KINDS = dict(ADDED_TYPES.values())
 
 
-def _is_flag(token: Token, flag: str) -> bool:
+def _is_flag(token: str, flag: str) -> bool:
     """Whether `token` is `flag`, in its short or long spelling."""
-    return token.text == flag or token.text in _LONG_FLAGS[flag]
+    return token == flag or token in _LONG_FLAGS[flag]
 
 
-def _flag_value(tokens: list[Token], flag: str) -> int | None:
+def _flag_value(tokens: list[str], flag: str) -> int | None:
     """Position of the token after `flag`, or None."""
     for position, token in enumerate(tokens[:-1]):
         if _is_flag(token, flag):
@@ -191,10 +191,10 @@ def _flag_value(tokens: list[Token], flag: str) -> int | None:
     return None
 
 
-def _flag_text(document: Document, tokens: list[Token], flag: str) -> str | None:
+def _flag_text(document: Document, tokens: list[str], flag: str) -> str | None:
     """The text of the value after `flag`, or None."""
     position = _flag_value(tokens, flag)
-    return None if position is None else document.read(tokens[position].text)
+    return None if position is None else document.read(tokens[position])
 
 
 def _has_flag(document: Document, index: int, flag: str) -> bool:
@@ -236,7 +236,7 @@ class SetAttr:
     value, or of the flag itself for `-av`, and `unknown` the other words
     there."""
 
-    def __init__(self, document: Document, tokens: list[Token]) -> None:
+    def __init__(self, document: Document, tokens: list[str]) -> None:
         self._document = document
         self.tokens = tokens
         self.flags: dict[str, int] = {}
@@ -244,8 +244,8 @@ class SetAttr:
         # Maya writes the type after the attribute, scripts may write it before
         self._type_position: int | None = None
         position = 1
-        while position < len(tokens) and not tokens[position].text.startswith('"'):
-            text = tokens[position].text
+        while position < len(tokens) and not tokens[position].startswith('"'):
+            text = tokens[position]
             flag = _short_flag(text, _SETATTR_FLAGS)
             if text in _TYPE_FLAG and position + 1 < len(tokens):
                 self._type_position = position + 1
@@ -256,7 +256,7 @@ class SetAttr:
             elif (
                 flag is not None
                 and position + 1 < len(tokens)
-                and not tokens[position + 1].text.startswith('"')
+                and not tokens[position + 1].startswith('"')
             ):
                 position += 1
                 self.flags[flag] = position
@@ -267,7 +267,7 @@ class SetAttr:
             raise ValueError("setAttr with no attribute")
         self.name_position = position
         """Position of the attribute, the first string."""
-        text = document.read(tokens[position].text)
+        text = document.read(tokens[position])
         if not text.startswith("."):
             raise ValueError(f"setAttr {text!r} names no attribute of its node")
         self.name = text[1:]
@@ -276,7 +276,7 @@ class SetAttr:
     def state(self, flag: str) -> bool | None:
         """The on or off state of `-l`, `-k` or `-cb`, None when not stated."""
         position = self.flags.get(flag)
-        return None if position is None else bool(number(self.tokens[position].text))
+        return None if position is None else bool(number(self.tokens[position]))
 
     @property
     def flags_only(self) -> bool:
@@ -290,20 +290,22 @@ class SetAttr:
         position = self._type_position
         if position is None:
             for at in range(self.name_position + 1, len(self.tokens) - 1):
-                if self.tokens[at].text in _TYPE_FLAG:
+                if self.tokens[at] in _TYPE_FLAG:
                     position = at + 1
                     break
         if position is None:
             return None
-        return self._document.read(self.tokens[position].text)
+        return self._document.read(self.tokens[position])
 
     def value(self) -> tuple[str | None, list[int]]:
         """The `-type` of the value and the positions of its tokens."""
         tokens = self.tokens
-        positions = []
         position = self.name_position + 1
+        if "-type" not in tokens and "-typ" not in tokens:
+            return None, list(range(position, len(tokens)))
+        positions = []
         while position < len(tokens):
-            if tokens[position].text in _TYPE_FLAG and position + 1 < len(tokens):
+            if tokens[position] in _TYPE_FLAG and position + 1 < len(tokens):
                 position += 2
                 continue
             positions.append(position)
@@ -316,19 +318,17 @@ class AddAttr:
     texts that follow it, an empty text when none does. `unknown` holds the
     words that are not `addAttr` flags."""
 
-    def __init__(self, document: Document, tokens: list[Token]) -> None:
+    def __init__(self, document: Document, tokens: list[str]) -> None:
         self.values: dict[str, list[str]] = {}
         self.unknown: list[str] = []
         position = 1
         while position < len(tokens):
-            flag = _short_flag(tokens[position].text, _ADDATTR_FLAGS)
+            flag = _short_flag(tokens[position], _ADDATTR_FLAGS)
             if flag is None:
-                self.unknown.append(tokens[position].text)
+                self.unknown.append(tokens[position])
                 position += 1
                 continue
-            following = (
-                tokens[position + 1].text if position + 1 < len(tokens) else None
-            )
+            following = tokens[position + 1] if position + 1 < len(tokens) else None
             if (
                 following is None
                 or following.startswith("-")
@@ -555,6 +555,10 @@ def attr_from_addattr(arguments: AddAttr) -> Attr:
     )
 
 
+# What `-lock`, `-keyable` and `-channelBox` start with, short or long
+_STATES = ("-l", "-k", "-c")
+
+
 class MaAttribute(AttributeRecord):
     """A `setAttr` statement."""
 
@@ -578,12 +582,12 @@ class MaAttribute(AttributeRecord):
         position = parts.flags.get("-s")
         if position is None or not parts.flags_only:
             return None
-        return int(number(parts.tokens[position].text))
+        return int(number(parts.tokens[position]))
 
     def sparse(self) -> list[list[tuple[int, float]]]:
         parts = self._parts()
         _, positions = parts.value()
-        return read_sparse([parts.tokens[p].text for p in positions])
+        return read_sparse([parts.tokens[p] for p in positions])
 
     def get_value(self) -> AttributeValue:
         parts = self._parts()
@@ -595,11 +599,11 @@ class MaAttribute(AttributeRecord):
         if value_type in ("STR", "STR#") and not positions:
             raise ValueError(f"no value in setAttr {parts.name}")
         if value_type == "STR":
-            return self._document.read(tokens[positions[0]].text)
+            return self._document.read(tokens[positions[0]])
         if value_type == "STR#":
-            return read_strings(self._document, [tokens[p].text for p in positions])
+            return read_strings(self._document, [tokens[p] for p in positions])
         if value_type == "REFE":
-            return read_edits(self._document, [tokens[p].text for p in positions])[0]
+            return read_edits(self._document, [tokens[p] for p in positions])[0]
         raise NotImplementedError(f"{value_type} values are not decoded yet")
 
     def set_value(self, value: AttributeValue) -> None:
@@ -612,7 +616,7 @@ class MaAttribute(AttributeRecord):
                 self._index, {positions[0]: _literal(self._document, value)}
             )
         elif record_type == "STR#" and isinstance(value, list):
-            count = int(tokens[positions[0]].text)
+            count = int(tokens[positions[0]])
             replacements = {positions[0]: str(len(value))}
             string_slots = positions[1 : 1 + count]
             for slot, text in zip(string_slots, value):
@@ -625,7 +629,7 @@ class MaAttribute(AttributeRecord):
                 replacements[last] = f"{replacements[last]} {extra}"
             self._document.replace_tokens(self._index, replacements)
         elif record_type == "REFE" and isinstance(value, ReferenceEdits):
-            edit_texts = [tokens[p].text for p in positions]
+            edit_texts = [tokens[p] for p in positions]
             current, slots = read_edits(self._document, edit_texts)
             before, after = current.strings(), value.strings()
             if _edits_layout(current) != _edits_layout(value):
@@ -635,10 +639,9 @@ class MaAttribute(AttributeRecord):
                 bare = any(not quoted for _, quoted in slots)
                 words = edits_words(value, "2022" if bare else "2024")
                 words = self._document.encode(words)
-                text = self._document.statement(self._index)
-                first, last = tokens[positions[0]], tokens[positions[-1]]
-                rewritten = text[: first.start] + words + text[last.end :]
-                self._document.replace(self._index, rewritten)
+                self._document.replace_run(
+                    self._index, positions[0], positions[-1], words
+                )
                 return
             self._document.replace_tokens(
                 self._index,
@@ -658,17 +661,21 @@ class MaAttribute(AttributeRecord):
         value_type, positions = parts.value()
         if value_type is not None or len(positions) != 1:
             raise NotImplementedError("only single values are decoded")
-        return number(parts.tokens[positions[0]].text)
+        return number(parts.tokens[positions[0]])
 
     @property
     def flags(self) -> RecordFlags:
+        document = self._document
+        if not any(document.contains(self._index, flag) for flag in _STATES):
+            # The numbers of a mesh are long to split
+            return RecordFlags(None, None, None)
         parts = self._parts()
         return RecordFlags(parts.state("-l"), parts.state("-k"), parts.state("-cb"))
 
     def set_flags(self, flags: RecordFlags) -> None:
         parts = self._parts()
         replacements = {}
-        command = parts.tokens[0].text
+        command = parts.tokens[0]
         # Maya keeps a lock off a size-only statement, in a statement of its own
         size_only = "-s" in parts.flags and parts.flags_only
         for flag, state in (
@@ -684,7 +691,7 @@ class MaAttribute(AttributeRecord):
                 command += f" {flag} {text}"
             else:
                 replacements[position] = text
-        if command != parts.tokens[0].text:
+        if command != parts.tokens[0]:
             replacements[0] = command
         if replacements:
             self._document.replace_tokens(self._index, replacements)
@@ -699,7 +706,7 @@ class MaAttribute(AttributeRecord):
         found = []
         for i, position in enumerate(positions):
             try:
-                values.append(number(tokens[position].text))
+                values.append(number(tokens[position]))
             except ValueError:
                 return None
             found.append(kinds[i % len(kinds)] if kinds else None)
@@ -714,7 +721,7 @@ class MaAttribute(AttributeRecord):
         parts = self._parts()
         value_type, positions = parts.value()
         tokens = parts.tokens
-        texts = [tokens[p].text for p in positions]
+        texts = [tokens[p] for p in positions]
         if value_type == "matrix":
             return read_matrix(texts)
         if value_type not in sc.ARRAY_SIZES:
@@ -730,7 +737,7 @@ class MaAttribute(AttributeRecord):
         value_type, positions = parts.value()
         if value_type != "componentList":
             return None
-        texts = [parts.tokens[p].text for p in positions]
+        texts = [parts.tokens[p] for p in positions]
         return read_strings(self._document, texts)
 
     def mentions(self, text: str) -> bool:
@@ -764,7 +771,7 @@ class MaNode(NodeRecord):
         # added or moved
         self._body = body
         self._storage = storage
-        self._tokens_cache: list[Token] | None = None
+        self._tokens_cache: list[str] | None = None
         # addAttr statements added to the node, after its other ones
         self._attributes: list[int] = []
         # setAttr statements added to the node, after its last one
@@ -772,7 +779,7 @@ class MaNode(NodeRecord):
         # A lockNode statement added to the node, which stays its last one
         self._lock: int | None = None
 
-    def _tokens(self) -> list[Token]:
+    def _tokens(self) -> list[str]:
         if self._tokens_cache is None:
             self._tokens_cache = self._document.tokens(self._index)
         return self._tokens_cache
@@ -807,7 +814,7 @@ class MaNode(NodeRecord):
     def name(self) -> str:
         if self.is_default:
             # `select -ne :time1;`
-            return self._tokens()[-1].text.lstrip(":")
+            return self._tokens()[-1].lstrip(":")
         name = self._flag("-n")
         return name if name is not None else ""
 
@@ -831,7 +838,7 @@ class MaNode(NodeRecord):
             named = _flag_value(self._tokens(), "-n")
             if named is None:
                 raise ValueError("createNode with no name")
-            name = self._tokens()[named].text
+            name = self._tokens()[named]
             parent = _literal(document, value)
             document.replace_tokens(self._index, {named: f"{name} -p {parent}"})
         else:
@@ -845,7 +852,7 @@ class MaNode(NodeRecord):
         tokens = self._tokens()
         if len(tokens) < 2:
             raise ValueError("createNode with no node type")
-        return tokens[1].text
+        return tokens[1]
 
     @property
     def type_id(self) -> int | None:
@@ -858,7 +865,7 @@ class MaNode(NodeRecord):
                 tokens = self._document.tokens(index)
                 position = _flag_value(tokens, "-uid")
                 if position is not None:
-                    return self._document.read(tokens[position].text)
+                    return self._document.read(tokens[position])
         return None
 
     @property
@@ -969,7 +976,7 @@ class MaNode(NodeRecord):
             return []
         document = self._document
         statement = SetAttrStatement(document, document.tokens(index))
-        return read_strings(document, [token.text for token in statement.values])
+        return read_strings(document, statement.values)
 
     def set_aliases(self, pairs: list[str]) -> None:
         document = self._document
@@ -1063,7 +1070,7 @@ class MaNode(NodeRecord):
         texts = [word for face in faces for word in face]
         words: list[str] = []
         for _, _, statement in found:
-            words += [token.text for token in statement.values]
+            words += statement.values
         if words == texts:
             self._sets_before_geometry()
             return
@@ -1164,8 +1171,8 @@ class MaNode(NodeRecord):
                 continue
             statement = SetAttrStatement(document, document.tokens(index))
             if statement.name == "cc" and statement.value_type in _GEOMETRY_READERS:
-                texts = [token.text for token in statement.values]
-                return _GEOMETRY_READERS[statement.value_type](document, texts, linear)
+                read = _GEOMETRY_READERS[statement.value_type]
+                return read(document, statement.values, linear)
             found = mesh.add(statement) or found
         return mesh.mesh(document, linear) if found else None
 
@@ -1191,9 +1198,7 @@ class MaNode(NodeRecord):
         index = found[0]
         text = " ".join(addattr_words(attr))
         self._storage.check_text(text, False)
-        old = document.statement(index)
-        lead = old[: old.index("addAttr")]
-        document.replace(index, f"{lead}addAttr {document.encode(text)};")
+        document.replace_run(index, 0, -1, f"addAttr {document.encode(text)}")
 
     def remove_attributes(self, long_names: Collection[str]) -> None:
         document = self._document
@@ -1406,7 +1411,7 @@ class MaReference(ReferenceRecord):
         tokens = self._document.tokens(self._index)
         for token, value in zip(tokens, tokens[1:]):
             if _is_flag(token, "-shd"):
-                shared.append(SHARED_NODES.index(self._document.read(value.text)))
+                shared.append(SHARED_NODES.index(self._document.read(value)))
         return ReferenceChunk(
             self.depth,
             self.path,
@@ -1434,13 +1439,12 @@ class MaReference(ReferenceRecord):
         for text in (value.path, value.namespace, value.node, value.options):
             self._storage.check_text(text, False)
         for index in [self._index, *self._top_statements()]:
-            start = document.tokens(index)[0].start
             words = document.encode(reference_words(value, index == self._index))
-            document.replace(index, f"{document.statement(index)[:start]}{words};")
+            document.replace_run(index, 0, -1, words)
 
     @property
     def path(self) -> str:
-        return self._document.read(self._document.tokens(self._index)[-1].text)
+        return self._document.read(self._document.tokens(self._index)[-1])
 
     def set_path(self, value: str) -> None:
         indices = [self._index, *self._top_statements()]
@@ -1485,9 +1489,7 @@ class MaReference(ReferenceRecord):
 
 
 def _rfn(document: Document, index: int) -> str:
-    tokens = document.tokens(index)
-    position = _flag_value(tokens, "-rfn")
-    return "" if position is None else document.read(tokens[position].text)
+    return _flag_text(document, document.tokens(index), "-rfn") or ""
 
 
 class MaConnection(ConnectionRecord):
@@ -1499,7 +1501,7 @@ class MaConnection(ConnectionRecord):
 
     def _strings(self) -> list[int]:
         tokens = self._document.tokens(self._index)
-        found = [i for i, t in enumerate(tokens) if t.text.startswith('"')][:2]
+        found = [i for i, t in enumerate(tokens) if t.startswith('"')][:2]
         if len(found) < 2:
             raise ValueError("connectAttr with no destination")
         return found
@@ -1507,13 +1509,13 @@ class MaConnection(ConnectionRecord):
     @property
     def source(self) -> str:
         return self._document.read(
-            self._document.tokens(self._index)[self._strings()[0]].text
+            self._document.tokens(self._index)[self._strings()[0]]
         )
 
     @property
     def destination(self) -> str:
         return self._document.read(
-            self._document.tokens(self._index)[self._strings()[1]].text
+            self._document.tokens(self._index)[self._strings()[1]]
         )
 
     @property
@@ -1527,7 +1529,7 @@ class MaConnection(ConnectionRecord):
         position = _flag_value(self._document.tokens(self._index), "-l")
         if position is None:
             return False
-        return bool(number(self._document.tokens(self._index)[position].text))
+        return bool(number(self._document.tokens(self._index)[position]))
 
     def set_plugs(self, source: str, destination: str) -> None:
         first, second = self._strings()
@@ -1541,17 +1543,15 @@ class MaConnection(ConnectionRecord):
 
     def set_next_available(self, value: bool) -> None:
         document = self._document
-        words = [token.text for token in document.tokens(self._index)]
-        words = [word for word in words if word not in ("-na", "-nextAvailable")]
+        words = [t for t in document.tokens(self._index) if not _is_flag(t, "-na")]
         if value:
             words.append("-na")
         document.replace(self._index, f"{document.newline}{' '.join(words)};")
 
     def set_locked(self, value: bool) -> None:
         document = self._document
-        tokens = document.tokens(self._index)
-        words = [token.text for token in tokens]
-        position = _flag_value(tokens, "-l")
+        words = list(document.tokens(self._index))
+        position = _flag_value(words, "-l")
         if position is not None:
             del words[position - 1 : position + 1]
         if value:
@@ -1571,17 +1571,17 @@ class MaInstance(InstanceRecord):
 
     def _strings(self) -> list[int]:
         tokens = self._document.tokens(self._index)
-        return [i for i, t in enumerate(tokens) if t.text.startswith('"')][-2:]
+        return [i for i, t in enumerate(tokens) if t.startswith('"')][-2:]
 
     @property
     def child(self) -> str:
         tokens = self._document.tokens(self._index)
-        return self._document.read(tokens[self._strings()[0]].text)
+        return self._document.read(tokens[self._strings()[0]])
 
     @property
     def parent(self) -> str:
         tokens = self._document.tokens(self._index)
-        return self._document.read(tokens[self._strings()[1]].text)
+        return self._document.read(tokens[self._strings()[1]])
 
     def set_names(self, child: str, parent: str) -> None:
         first, second = self._strings()
@@ -1608,7 +1608,7 @@ class MaRelationship(RelationshipRecord):
         tokens = self._document.tokens(self._index)
         if len(tokens) < 3:
             raise ValueError("relationship with no node")
-        return [self._document.read(t.text) for t in tokens[1:]]
+        return [self._document.read(t) for t in tokens[1:]]
 
     @property
     def kind(self) -> str:
@@ -1714,8 +1714,8 @@ class MaScene(SceneStorage):
     def version(self) -> str:
         for index in self._requires:
             tokens = self._document.tokens(index)
-            if len(tokens) > 2 and tokens[1].text == "maya":
-                return self._document.read(tokens[2].text)
+            if len(tokens) > 2 and tokens[1] == "maya":
+                return self._document.read(tokens[2])
         return ""
 
     @property
@@ -1727,7 +1727,7 @@ class MaScene(SceneStorage):
         for flag, field in (("-l", "linear"), ("-a", "angle"), ("-t", "time")):
             position = _flag_value(tokens, flag)
             if position is not None:
-                text = self._document.read(tokens[position].text)
+                text = self._document.read(tokens[position])
                 names[field] = short_unit_name(text)
         return Units(**names)
 
@@ -1737,7 +1737,7 @@ class MaScene(SceneStorage):
         self.check_text(value, False)
         literal = document.encode(raw_literal(value))
         for index in self._file_info:
-            if _raw(document, document.tokens(index)[1].text) == key:
+            if _raw(document, document.tokens(index)[1]) == key:
                 document.replace_tokens(index, {2: literal})
                 return
         if not self._file_info:
@@ -1749,7 +1749,7 @@ class MaScene(SceneStorage):
     def remove_file_info(self, key: str) -> None:
         document = self._document
         for index in list(self._file_info):
-            if _raw(document, document.tokens(index)[1].text) == key:
+            if _raw(document, document.tokens(index)[1]) == key:
                 document.remove(index)
                 self._file_info.remove(index)
 
@@ -1760,9 +1760,7 @@ class MaScene(SceneStorage):
             tokens = self._document.tokens(index)
             if len(tokens) < 3:
                 raise ValueError("fileInfo with no value")
-            info[_raw(self._document, tokens[1].text)] = _raw(
-                self._document, tokens[2].text
-            )
+            info[_raw(self._document, tokens[1])] = _raw(self._document, tokens[2])
         return info
 
     @property
@@ -1774,19 +1772,19 @@ class MaScene(SceneStorage):
             tokens = self._document.tokens(index)
             if len(tokens) < 3:
                 raise ValueError("requires with no plugin version")
-            if tokens[1].text == "maya":
+            if tokens[1] == "maya":
                 continue
             node_types = [
-                self._document.read(tokens[i + 1].text)
+                self._document.read(tokens[i + 1])
                 for i, t in enumerate(tokens[:-1])
                 if _is_flag(t, "-nt")
             ]
             plugins.append(
                 Plugin(
-                    self._document.read(tokens[-2].text),
-                    self._document.read(tokens[-1].text),
+                    self._document.read(tokens[-2]),
+                    self._document.read(tokens[-1]),
                     node_types,
-                    "".join(" " + t.text for t in tokens[1:-2]),
+                    "".join(" " + t for t in tokens[1:-2]),
                 )
             )
         self._plugins = plugins
@@ -1811,7 +1809,7 @@ class MaScene(SceneStorage):
                 continue
             for index in self._requires:
                 tokens = document.tokens(index)
-                if document.read(tokens[-2].text) == plugin.name:
+                if document.read(tokens[-2]) == plugin.name:
                     document.replace(index, text)
         self._plugins = None
 
@@ -2049,8 +2047,7 @@ class MaScene(SceneStorage):
         if self._metadata is None:
             return None
         tokens = self._document.tokens(self._metadata)
-        position = _flag_value(tokens, "-v")
-        return None if position is None else self._document.read(tokens[position].text)
+        return _flag_text(self._document, tokens, "-v")
 
     def set_metadata(self, text: str) -> None:
         assert self._metadata is not None  # only called after metadata() found a table
@@ -2081,14 +2078,14 @@ class MaScene(SceneStorage):
         pending: dict[int, dict[int, str]] = {}
 
         def store(index: int, position: int, text: str) -> None:
-            token = document.tokens(index)[position].text
+            token = document.tokens(index)[position]
             if text != document.read(token):
                 self.check_text(text, False)
                 literal = _literal(document, text, token.startswith('"'))
                 pending.setdefault(index, {})[position] = literal
 
         def swap(index: int, position: int, rule: Callable[[str], str]) -> str:
-            new = rule(document.read(document.tokens(index)[position].text))
+            new = rule(document.read(document.tokens(index)[position]))
             store(index, position, new)
             return new
 
@@ -2098,7 +2095,7 @@ class MaScene(SceneStorage):
                 raise ValueError("fileInfo with no value")
             # Keys and values are stored with their escapes, in both formats
             for position in (1, 2):
-                old = _raw(document, tokens[position].text)
+                old = _raw(document, tokens[position])
                 new = replacer.text(old)
                 if new != old:
                     self.check_text(new, False)
@@ -2114,7 +2111,7 @@ class MaScene(SceneStorage):
                     swap(index, position, replacer.text)
             position = _flag_value(tokens, "-typ")
             if position is not None:
-                file_type = document.read(tokens[position].text)
+                file_type = document.read(tokens[position])
                 store(index, position, file_type_for(path, file_type))
         nodes = cast(List[MaNode], self._nodes)
         value_types: Collection[str] = _VALUE_TYPES
@@ -2133,7 +2130,7 @@ class MaScene(SceneStorage):
                     continue
                 parts = SetAttr(document, document.tokens(index))
                 value_type, positions = parts.value()
-                texts = [parts.tokens[p].text for p in positions]
+                texts = [parts.tokens[p] for p in positions]
                 if value_type == "string":
                     if not positions:
                         raise ValueError(f"no value in setAttr {parts.name}")
@@ -2200,7 +2197,7 @@ class SetAttrStatement:
     """A `setAttr` statement. Its value type is the one of the range it
     continues when it states none."""
 
-    def __init__(self, document: Document, tokens: list[Token]) -> None:
+    def __init__(self, document: Document, tokens: list[str]) -> None:
         parts = SetAttr(document, tokens)
         if parts.unknown:
             raise NotImplementedError(f"setAttr {parts.unknown[0]}")
@@ -2209,12 +2206,12 @@ class SetAttrStatement:
         self.keyable = parts.state("-k")
         self.channel_box = parts.state("-cb")
         size = parts.flags.get("-s")
-        self.size = None if size is None else int(tokens[size].text)
+        self.size = None if size is None else int(tokens[size])
         self.name = parts.name
         self.value_type, positions = parts.value()
         self.values = [tokens[p] for p in positions]
 
-    def first(self) -> Token:
+    def first(self) -> str:
         """The first word of the value."""
         if not self.values:
             raise ValueError(f"no value in setAttr {self.name}")
@@ -2254,7 +2251,7 @@ class MeshStatements:
         """The numbers of a ranged attribute (`vt[0:165]`, ...), by element index."""
         found: dict[int, list[float]] = {}
         for statement in self.statements.get(base, []):
-            values = [number(t.text) for t in statement.values]
+            values = [number(t) for t in statement.values]
             found[first_index(statement)] = values[: len(values) - len(values) % size]
         count = 0
         for first, values in found.items():
@@ -2270,12 +2267,12 @@ class MeshStatements:
         for base, statements in self.statements.items():
             match = re.fullmatch(pattern, base)
             if match:
-                found[int(match.group(1))] = document.read(statements[-1].first().text)
+                found[int(match.group(1))] = document.read(statements[-1].first())
         return found
 
     def text(self, document: Document, name: str) -> str | None:
         statement = self.by_name.get(name)
-        return None if statement is None else document.read(statement.first().text)
+        return None if statement is None else document.read(statement.first())
 
     def block(self, name: str, kind: int) -> geo.ComponentData | None:
         """A `dataPolyComponent` value, `Index_Data <component> <count>`, then
@@ -2283,7 +2280,7 @@ class MeshStatements:
         statement = self.by_name.get(name)
         if statement is None or not statement.values:
             return None
-        return read_component_data([t.text for t in statement.values], kind)
+        return read_component_data(statement.values, kind)
 
     def faces(
         self, uv_order: list[int], colour_order: list[int]
@@ -2292,7 +2289,7 @@ class MeshStatements:
         words: list[str] = []
         for statement in sorted(self.statements.get("fc", []), key=first_index):
             for token in statement.values:
-                words.append(token.text)
+                words.append(token)
         return read_poly_faces(words, uv_order, colour_order)
 
     @property
@@ -2322,7 +2319,7 @@ class MeshStatements:
         colour_sets = []
         for position, index in enumerate(colour_order):
             rprt = self.by_name.get(f"clst[{index}].rprt")
-            stated = number(rprt.first().text) if rprt else 4.0
+            stated = number(rprt.first()) if rprt else 4.0
             # Alpha, RGB or RGBA
             if stated not in (1.0, 3.0, 4.0):
                 raise ValueError(f"colour set representation {stated}")
@@ -2356,9 +2353,7 @@ class MeshStatements:
         for index in sorted(tag_names):
             statement = self.by_name.get(f"gtag[{index}].gtagcmp")
             texts = (
-                [document.read(t.text) for t in statement.values[1:]]
-                if statement
-                else []
+                [document.read(t) for t in statement.values[1:]] if statement else []
             )
             tags.append((tag_names[index], sc.encode_components(texts, True)))
         mesh = geo.Mesh(

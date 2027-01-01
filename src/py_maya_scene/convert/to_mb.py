@@ -74,7 +74,7 @@ from .common import (
 )
 
 if TYPE_CHECKING:
-    from ..ascii import Document, Token
+    from ..ascii import Document
     from ..storage.ma import MaScene
 
 # Data types whose empty value Maya leaves out when it saves either format
@@ -97,9 +97,6 @@ class _Builder:
         self.node_at = {node._index: node for node in nodes}
         # Paths of the top-level references, which the trailer lists
         self.top_paths: list[str] = []
-
-    def text(self, token: Token) -> str:
-        return self.document.read(token.text)
 
     def build(self) -> bytes:
         self.units.check()
@@ -166,7 +163,7 @@ class _Builder:
         write_mb(buffer, GroupChunk(b"FOR8", b"Maya", children))
         return buffer.getvalue()
 
-    def flag(self, tokens: list[Token], flag: str) -> str | None:
+    def flag(self, tokens: list[str], flag: str) -> str | None:
         return _flag_text(self.document, tokens, flag)
 
     def header(self) -> GroupChunk:
@@ -207,7 +204,7 @@ class _Builder:
 
     def reference(
         self,
-        tokens: list[Token],
+        tokens: list[str],
         record: MaReference,
         references: list[GroupChunk],
         top: list[GroupChunk],
@@ -227,17 +224,17 @@ class _Builder:
         else:
             raise NotImplementedError("file statements other than references")
 
-    def instance(self, tokens: list[Token], record: MaInstance) -> Chunk:
+    def instance(self, tokens: list[str], record: MaInstance) -> Chunk:
         known = ("-s", "-nc", "-r", "-add")
         flags: set[str] = set()
         for token in tokens[1:]:
-            if token.text.startswith("-"):
-                flags.add(next((f for f in known if _is_flag(token, f)), token.text))
+            if token.startswith("-"):
+                flags.add(next((f for f in known if _is_flag(token, f)), token))
         if flags != set(known):
             raise NotImplementedError(f"parent {' '.join(sorted(flags))}")
         return Chunk(b"PRNT", sc.encode_instance(2, record.child, record.parent))
 
-    def connection(self, tokens: list[Token]) -> Chunk:
+    def connection(self, tokens: list[str]) -> Chunk:
         flags = 0
         for position, token in enumerate(tokens[1:], 1):
             if _is_flag(token, "-na"):
@@ -245,10 +242,12 @@ class _Builder:
             elif _is_flag(token, "-l"):
                 if position + 1 == len(tokens):
                     raise ValueError("connectAttr -l with no value")
-                flags |= 2 if number(tokens[position + 1].text) else 0
-            elif token.text.startswith("-"):
-                raise NotImplementedError(f"connectAttr {token.text}")
-        source, destination = (self.text(t) for t in tokens if t.text.startswith('"'))
+                flags |= 2 if number(tokens[position + 1]) else 0
+            elif token.startswith("-"):
+                raise NotImplementedError(f"connectAttr {token}")
+        source, destination = (
+            self.document.read(t) for t in tokens if t.startswith('"')
+        )
         return Chunk(b"CWFL", sc.encode_connection(flags, source, destination))
 
     # Nodes
@@ -256,7 +255,7 @@ class _Builder:
     def node(self, node: MaNode) -> GroupChunk:
         document = self.document
         if node.is_default:
-            word = bare_word(document.tokens(node._index)[-1].text)
+            word = bare_word(document.tokens(node._index)[-1])
             first = Chunk(b"SLCT", encode_text(word))
             node_type = DEFAULT_NODES.get(node.name, "")
             form_type = b"SLCT"
@@ -346,8 +345,7 @@ class _Builder:
             return
         if statement.value_type != "nurbsTrimface" or name != f"tf[{len(faces)}]":
             raise ValueError(f"unexpected trim face statement {name}")
-        texts = [t.text for t in statement.values]
-        faces.append(read_trim_face(texts, self.units.centimetres))
+        faces.append(read_trim_face(statement.values, self.units.centimetres))
 
     def crea(self, node: MaNode) -> sc.Crea:
         tokens = self.document.tokens(node._index)
@@ -365,7 +363,7 @@ class _Builder:
             lock_tokens = self.document.tokens(index)
             for flag, bit in (("-l", CREA_LOCKED), ("-lu", CREA_LOCKED_UNPUBLISHED)):
                 position = _flag_value(lock_tokens, flag)
-                if position is not None and number(lock_tokens[position].text):
+                if position is not None and number(lock_tokens[position]):
                     flags |= bit
         text = node.uuid
         raw = sc.parse_uuid(text) if text else uuid.uuid4().bytes
@@ -418,7 +416,7 @@ class _Builder:
     ) -> tuple[bytes, bytes]:
         name = statement.name
         value_type = statement.value_type
-        texts = [t.text for t in statement.values]
+        texts = statement.values
         where = f"{node_type}.{name}"
         if value_type is None:
             if is_sparse(specs, name):
@@ -436,7 +434,7 @@ class _Builder:
         if value_type == "string":
             if not texts:
                 raise ValueError(f"no value for {where}")
-            return b"STR ", sc.encode_string(self.text(statement.values[0]))
+            return b"STR ", sc.encode_string(self.document.read(statement.values[0]))
         if value_type in ("stringArray", "attributeAlias", "componentList"):
             strings = read_strings(self.document, texts)
             if value_type == "componentList":
@@ -469,7 +467,7 @@ class _Builder:
         if value_type == "pgYetiMayaData":
             if len(texts) != 1:
                 raise ValueError(f"{len(texts)} words for {where}")
-            text = self.text(statement.values[0])
+            text = self.document.read(statement.values[0])
             return _data_tag(value_type, where), sc.encode_text(text)
         if value_type == "pgYetiMayaStrandData":
             strands = read_strand_data(self.document, texts)
@@ -511,5 +509,5 @@ def _internal(value: float, kind: str | None, size: float) -> float:
     it, then once more after scaling it, even when it stores a double."""
     if kind in FLOAT_KINDS:
         single = sc.float32_or_infinity(value)
-        return sc.float32_or_infinity(single * size)
+        return single if size == 1 else sc.float32_or_infinity(single * size)
     return value * size

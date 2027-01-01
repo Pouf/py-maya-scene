@@ -6,6 +6,7 @@ import logging
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
+from ..collector import no_collection
 from ..resolvers.file_attributes import maya_year
 from . import (
     arguments,
@@ -115,7 +116,8 @@ class Commands:
         """The connections, which edit commands keep in step, read again
         after `Scene.replace_strings`."""
         if self._wiring is None or self._resets != self._scene._resets:
-            self._wiring = connections.Wiring(self._node_names(), self._wiring)
+            with no_collection():
+                self._wiring = connections.Wiring(self._node_names(), self._wiring)
             self._wiring.selected_keys = self._selection.keys
             self._resets = self._scene._resets
         return self._wiring

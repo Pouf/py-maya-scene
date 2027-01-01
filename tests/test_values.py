@@ -124,12 +124,12 @@ def test_values_write_back_maya_words(path: Path) -> None:
         value_type, positions = statement.value()
         if value_type is None:
             continue
-        texts = [statement.tokens[p].text for p in positions]
+        texts = [statement.tokens[p] for p in positions]
         written = _written(document, value_type, texts, linear, scene.version)
         if written is None:
             continue
         line = document.encode(f"setAttr {written};")
-        ours = [t.text for t in Document(line.encode("latin-1")).tokens(0)[1:]]
+        ours = Document(line.encode("latin-1")).tokens(0)[1:]
         assert _same(ours, texts), f"{statement.name} {value_type}"
 
 

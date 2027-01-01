@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Callable, Collection, Tuple
 from ..ascii.document import Document
 from ..attribute_paths import root_name
 from ..binary.scene_chunks import DEFAULT_NAMESPACE, NAMESPACE, ReferenceEdits
+from ..collector import no_collection
 from ..convert import in_format
 from ..dag_paths import last_name
 from ..data.node_types import DEFAULT_NODES
@@ -224,6 +225,7 @@ def load_all(
     return True
 
 
+@no_collection()
 def load(
     scene: Scene,
     node: Node,
@@ -654,7 +656,7 @@ class _Edits:
         text = f'addAttr -sn "{short}" -ln "{long}"{arguments};'
         document = Document(text.encode(CODEPAGE, "surrogateescape"))
         tokens = document.tokens(0)
-        kept = [t for t in tokens if t.text not in ("-e", "-edit")]
+        kept = [t for t in tokens if t not in ("-e", "-edit")]
         attr = attr_from_addattr(AddAttr(document, kept))
         if len(kept) < len(tokens):
             self.scene._edit_attribute(node, attr)

@@ -13,6 +13,7 @@ from ..attribute_paths import (
     root_name,
 )
 from ..binary.scene_chunks import Attr, ReferenceEdit, ReferenceEdits
+from ..collector import no_collection
 from ..commands import Commands
 from ..convert import in_format, node_in_format
 from ..dag_paths import last_name, names_path, path_parts
@@ -499,6 +500,7 @@ class Scene:
             return Scene(read_storage(data), None)
         return self._copy()[0]
 
+    @no_collection()
     def _copy(self) -> tuple[Scene, dict[int, Node]]:
         """The scene as its file holds it in a new scene, and there the node
         of each node of the file, by id."""
@@ -1833,6 +1835,7 @@ class Scene:
         self._forget_names()
         return changed + rows
 
+    @no_collection()
     def _convert(self, name: str) -> Scene:
         """This scene in the other format, as a new scene with no file.
 

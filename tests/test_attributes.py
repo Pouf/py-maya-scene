@@ -526,3 +526,12 @@ def test_clear_bit_on_data_record(ext: str) -> None:
     # Maya 2022 reports `aiImage.cs` keyable, its `.mb` record has the bit clear
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"deps.{ext}")
     assert scene.node("aiImage1").attr("cs").keyable
+
+
+@pytest.mark.parametrize("words", ['-typ "double3" ".t"', '".t" -typ "double3"'])
+def test_short_type_flag(tmp_path: Path, words: str) -> None:
+    path = tmp_path / "typed.ma"
+    path.write_bytes(
+        f'createNode transform -n "n";\n\tsetAttr {words} 1 2 3;\n'.encode()
+    )
+    assert py_maya_scene.parse(path).node("n").attr("t").value == (1.0, 2.0, 3.0)

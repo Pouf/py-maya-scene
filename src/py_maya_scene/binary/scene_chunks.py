@@ -206,23 +206,21 @@ def decode_numbers(
     start = 4 if flags & SIZE_FLAG else 0
     width = struct.calcsize(code)
     count = (len(value) - start) // width
-    if code != "d":
-        # Only doubles can hold times
+    kinds = kinds or (None,)
+    found = [kinds[position % len(kinds)] for position in range(count)]
+    if code != "d" or ("time" not in kinds and None not in kinds):
+        # Only doubles can hold times, and no kind here is one or unknown
         unpacked = struct.unpack_from(f">{count}{code}", value, start)
-        found = [kinds[p % len(kinds)] if kinds else None for p in range(count)]
         return [float(v) for v in unpacked], found
     numbers: list[float] = []
-    found = []
-    for position in range(count):
+    for position, kind in enumerate(found):
         at = start + position * width
-        kind = kinds[position % len(kinds)] if kinds else None
         (bits,) = _U64.unpack_from(value, at)
         if kind == "time" or (kind is None and is_ticks(bits)):
             numbers.append(float(_I64.unpack_from(value, at)[0]))
-            found.append("time")
-            continue
-        numbers.append(float(_DOUBLE.unpack_from(value, at)[0]))
-        found.append(kind)
+            found[position] = "time"
+        else:
+            numbers.append(float(_DOUBLE.unpack_from(value, at)[0]))
     return numbers, found
 
 

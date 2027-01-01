@@ -210,7 +210,7 @@ def test_a_renaming_prefix_stays_one(version: str) -> None:
         found = []
         for index in range(len(document)):
             if document.command(index) == "file":
-                found.append([t.text for t in document.tokens(index)])
+                found.append(list(document.tokens(index)))
         return found
 
     made = _binary(py_maya_scene.parse(text, load_references=False))
