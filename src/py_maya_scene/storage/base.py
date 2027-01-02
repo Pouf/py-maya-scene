@@ -321,6 +321,11 @@ class NodeRecord(ABC):
         records: a `MESH` chunk in a `.mb`, the geometry statements in a
         `.ma`. The indices are those of its sets in `uvst` and `clst`."""
 
+    def keep_tweaks(self) -> None:
+        """Store the mesh so that Maya adds the tweaks connections give,
+        which a `.ma` does as it is."""
+        return
+
     @abstractmethod
     def copy_records(self, source: NodeRecord) -> None:
         """Give the node a copy of every attribute record, added attributes

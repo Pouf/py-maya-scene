@@ -1891,11 +1891,15 @@ class Scene:
 
     def _write(self, target: Path, file_format: str) -> None:
         if file_format == self._storage.extension:
+            if self._edits:
+                self._keep_driven_tweaks()
             data = self._apart()
             if data is None:
                 data = self._copy()[0]._storage.to_bytes()
         else:
-            data = self._convert(target.name)._storage.to_bytes()
+            scene = self._convert(target.name)
+            scene._keep_driven_tweaks()
+            data = scene._storage.to_bytes()
         temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
         try:
             with temporary.open("xb") as f:
@@ -1906,6 +1910,17 @@ class Scene:
                 temporary.unlink()
         self._path = target
         self._format = file_format
+
+    def _keep_driven_tweaks(self) -> None:
+        """Have a `.mb` keep what connections give the tweaks of meshes."""
+        if self._storage.extension != ".mb":
+            return
+        for record in self._storage.connections():
+            if record.mentions(".pt["):
+                name, _, attribute = record.destination.partition(".")
+                node = self._known(name)
+                if node is not None and attribute.startswith("pt["):
+                    node._record.keep_tweaks()
 
     def __repr__(self) -> str:
         return f"Scene({self._path}, Maya {self.version}, {len(self._nodes)} nodes)"

@@ -1832,6 +1832,25 @@ def test_baked_mesh_keeps_its_tweaks_in_a_mb(tmp_path: Path) -> None:
     assert b"ci\x00" in mesh
 
 
+@pytest.mark.parametrize("deformed", [False, True])
+@pytest.mark.parametrize("extension", ["ma", "mb"])
+def test_connected_tweaks_are_kept_in_a_mb(
+    extension: str, deformed: bool, tmp_path: Path
+) -> None:
+    """A mesh whose tweaks are connected has the name Maya adds them with."""
+    scene = py_maya_scene.parse(SAMPLES / "maya2025" / f"points.{extension}")
+    scene.cmds.polyPlane(name="towel", constructionHistory=False)
+    scene.cmds.spaceLocator(name="hook")
+    scene.cmds.connectAttr("hook.ty", "towelShape.pnts[1].pnty")
+    if deformed:
+        scene.cmds.cluster("towel")
+    scene.save_as(tmp_path / "driven.mb")
+    data = (tmp_path / "driven.mb").read_bytes()
+    name = b"towelShapeOrig\x00" if deformed else b"towelShape\x00"
+    records = data[data.index(name) :]
+    assert b"ci\x00" in records[records.index(b"MESH") :][:40]
+
+
 def test_periodic_surface_points_repeat() -> None:
     """A surface closed along v stores its first three rows again at the
     end, which follow the points they repeat."""

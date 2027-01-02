@@ -523,6 +523,13 @@ class MbNode(NodeRecord):
         record = join_attribute(name, byte, geo.encode_mesh(mesh))
         self._group.chunks.append(Chunk(b"MESH", record))
 
+    def keep_tweaks(self) -> None:
+        for chunk in self._group.chunks[1:]:
+            if isinstance(chunk, Chunk) and chunk.tag == b"MESH":
+                name, flags, raw = split_attribute(chunk.data)
+                if name == "o":
+                    chunk.data = join_attribute("ci", flags, raw)
+
     def _has_tweaks(self) -> bool:
         for chunk in self._group.chunks[1:]:
             if isinstance(chunk, Chunk) and chunk.tag not in _NOT_VALUES:

@@ -416,10 +416,11 @@ probes and production twins. `getAttr` gives the composed 16-value matrix.
 ### Meshes
 
 A mesh shape stores its geometry in one `MESH` chunk, named `o`, or `ci`
-when the shape has `pt` tweaks. Maya loads either name the same, but for
-tweaks before a chunk named `o`, which it loses. `.ma` writes the geometry as
-the `vt`, `ed`, `n`, `fc` (with the faces' `mu` and `mc` lists), `cd`, `cvd`,
-`pd` and `hfd` statements. In order:
+when the shape has `pt` tweaks, stored or given by connections. Maya loads
+either name the same, but for tweaks before a chunk named `o` and for those of
+connections into such a mesh, which it loses. `.ma` writes the geometry as the
+`vt`, `ed`, `n`, `fc` (with the faces' `mu` and `mc` lists), `cd`, `cvd`, `pd`
+and `hfd` statements. In order:
 
 | Part | Layout |
 |---|---|
