@@ -55,6 +55,22 @@ _FPS = {
 _RATE = re.compile(r"([0-9]+(?:\.[0-9]+)?)fps")
 
 
+# The parts of a degree `convertUnit` knows, minutes and seconds of arc
+_ARCS = {"min": math.pi / 10800, "sec": math.pi / 648000}
+
+
+def unit_size(name: str) -> tuple[str, float] | None:
+    """The kind of a unit of length or angle, `linear` or `angle`, and its
+    size in centimetres or radians, None for another word."""
+    short = short_unit_name(name)
+    if short in _CENTIMETRES:
+        return "linear", _CENTIMETRES[short]
+    for table in (_RADIANS, _ARCS):
+        if short in table:
+            return "angle", table[short]
+    return None
+
+
 def short_unit_name(name: str) -> str:
     """The short name of a linear or angle unit given by either name (`meter` > `m`)."""
     for names in (LINEAR_NAMES, ANGLE_NAMES):
@@ -64,6 +80,29 @@ def short_unit_name(name: str) -> str:
     return name
 
 
+# A number with the unit it carries, as flags take it
+_MEASURED = re.compile(r"([-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[-+]?[0-9]+)?)([a-z]*)")
+
+
+def measured(units: Units, text: str, kind: str) -> float | None:
+    """`text` (`5cm`, `1sec` or a plain number) in scene units, `kind` being
+    `linear`, `angle` or `time`, None when it is no such measure."""
+    match = _MEASURED.fullmatch(text)
+    if match is None:
+        return None
+    number, unit = float(match.group(1)), match.group(2)
+    if not unit:
+        return number
+    if kind == "time":
+        if unit not in _FPS:
+            return None
+        return number / _FPS[unit] * frames_per_second(units.time)
+    size = unit_size(unit)
+    if size is None or size[0] != kind:
+        return None
+    return number * size[1] / units.size(kind)
+
+
 def scene_value(value: float, kind: str | None, size: float) -> float:
     """`value` from internal units to the scene's, `size` being `Units.size(kind)`.
     Maya multiplies lengths and angles by the inverse of their unit, which can
@@ -71,6 +110,16 @@ def scene_value(value: float, kind: str | None, size: float) -> float:
     if kind == "time":
         return value / size
     return value * (1 / size)
+
+
+# Conversion nodes count time in these ticks a second
+CONVERSION_TICKS = 6000
+
+
+def round_half_away(number: float) -> int:
+    """`number` rounded as Maya rounds it to a whole number, a half away
+    from zero."""
+    return int(math.copysign(math.floor(abs(number) + 0.5), number))
 
 
 def frames_per_second(time_unit: str) -> float:
@@ -128,3 +177,10 @@ class Units(NamedTuple):
         if kind == "time":
             return self.ticks_per_frame
         return 1.0
+
+    def conversion_size(self, kind: str | None) -> float:
+        """`size` as conversion nodes count it, a time in `CONVERSION_TICKS`."""
+        size = self.size(kind)
+        if kind == "time":
+            size *= CONVERSION_TICKS / TICKS_PER_SECOND
+        return size

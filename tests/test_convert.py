@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 from pathlib import Path
 from typing import Callable, Iterator
@@ -14,7 +15,7 @@ from py_maya_scene.binary import Chunk, GroupChunk, read_mb, walk
 from py_maya_scene.binary import geometry as geo
 from py_maya_scene.binary import scene_chunks as sc
 from py_maya_scene.binary.plugin_data import StrandChannel, StrandData
-from py_maya_scene.convert.common import AT_CODES, DT_TAGS, MESH_ATTRIBUTES, is_mesh
+from py_maya_scene.convert.common import is_mesh
 from py_maya_scene.data.attribute_specs import ATTRIBUTE_SPECS
 from py_maya_scene.data.node_types import (
     ATTRIBUTE_NAMES,
@@ -25,6 +26,7 @@ from py_maya_scene.data.node_types import (
 from py_maya_scene.mel import check_words
 from py_maya_scene.models import Scene
 from py_maya_scene.resolvers import schema
+from py_maya_scene.storage.ma import AT_CODES, DT_TAGS, MESH_ATTRIBUTES
 from py_maya_scene.storage.mb import MbScene
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples" / "models"
@@ -175,7 +177,7 @@ def _state(scene: Scene) -> dict[str, object]:
 
 
 def _convert(path: Path) -> tuple[Scene, Scene]:
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     return scene, scene._convert("out.ma" if path.suffix == ".mb" else "out.mb")
 
 
@@ -208,14 +210,16 @@ def test_a_renaming_prefix_stays_one(version: str) -> None:
         found = []
         for index in range(len(document)):
             if document.command(index) == "file":
-                found.append([t.text for t in document.tokens(index)])
+                found.append(list(document.tokens(index)))
         return found
 
-    made = _binary(py_maya_scene.parse(text))
+    made = _binary(py_maya_scene.parse(text, load_references=False))
     assert references(made) == references(binary.read_bytes())
-    converted = py_maya_scene.parse(binary)._convert("out.ma")
+    converted = py_maya_scene.parse(binary, load_references=False)._convert("out.ma")
     assert "-rpr" in statements(converted)[0]
-    assert statements(converted) == statements(py_maya_scene.parse(text))
+    assert statements(converted) == statements(
+        py_maya_scene.parse(text, load_references=False)
+    )
 
 
 @pytest.mark.parametrize("path", MB_FILES, ids=_id)
@@ -254,10 +258,24 @@ def test_round_trip_keeps_the_geometry(path: Path) -> None:
             # `.ma` to `.mb` puts them in the geometry too
             assert isinstance(again, geo.Mesh)
             again = again._replace(sections=b"")
+        if isinstance(value, geo.Mesh):
+            assert isinstance(again, geo.Mesh)
+            value = value._replace(sections=_no_kind(value.sections))
+            again = again._replace(sections=_no_kind(again.sections))
         if isinstance(value, geo.NurbsSurface) and isinstance(again, geo.NurbsSurface):
             # Trim curve points take a unit change, to the last bit
             value, again = _trims(value), _trims(again)
         assert _same(list(again), list(value)), key  # ty: ignore[invalid-argument-type]
+
+
+def _no_kind(sections: bytes) -> bytes:
+    """Component tags with those of no component as `.ma` writes them, which
+    does not say what kind they were of."""
+    tags = []
+    for name, components in geo.decode_tags(sections):
+        empty = re.fullmatch(rb"\x00{3}\x01CMD.\x00{4}", components)
+        tags.append((name, bytes(4) if empty else components))
+    return geo.encode_tags(tags)
 
 
 def _trims(surface: geo.NurbsSurface) -> tuple[geo.NurbsSurface, list[geo.TrimFace]]:
@@ -552,6 +570,15 @@ ADDED_TYPES = [
             "745f6d617472697841727261790000000000"
         ),
     ),
+    # An enum under a compound, its parent comes before its enum names
+    (
+        'addAttr -ci true -sn "picksA" -ln "picksA" -min 0 -max 1 -en "x:y" -at "enum" -p "picks"',
+        (
+            "61454e4d00f8026e00000001000000007069636b7341007069636b7341007069"
+            "636b7300783a79000000000000000000000000003ff000000000000044424c45"
+            "0000000000000000"
+        ),
+    ),
 ]
 
 
@@ -606,8 +633,9 @@ def test_added_attribute_kinds_match_in_both_formats(tmp_path: Path) -> None:
     for added in binary.node("holder")._record.added_attributes():
         binary_kinds[added.long_name] = added.kind
     assert binary_kinds == kinds
-    assert kinds["dt_float3"] == kinds["dt_floatArray"] == "data"
+    assert kinds["dt_float3"] == kinds["dt_matrixArray"] == "data"
     assert kinds["dt_doubleArray"] == "doubleArray"
+    assert kinds["dt_floatArray"] == "floatArray"
     assert kinds["at_reflectance"] == "float3"
 
 
@@ -968,12 +996,12 @@ def test_convert_reads_and_writes_mesh_values(text: bytes, tmp_path: Path) -> No
     assert mesh.vertex_creases == geo.ComponentData(3, [3], [0.5])
     assert mesh.invisible_faces == geo.ComponentData(1, [0], None)
     assert mesh.pins == [geo.ComponentData(2, [0, 1], [1.0, 0.5])]
-    tags = geo.decode_mesh_tags(mesh.sections)
+    tags = geo.decode_tags(mesh.sections)
     assert [(n, sc.decode_components(c)) for n, c in tags] == [
         ("corner", ["vtx[0:1]", "vtx[3]"])
     ]
     with pytest.raises(ValueError, match="cut short"):
-        geo.decode_mesh_tags(mesh.sections[:-4])
+        geo.decode_tags(mesh.sections[:-4])
     assert b'"verts" 4 0 0 0 10 0 0 10 10 0 0 10 0' in written
 
 

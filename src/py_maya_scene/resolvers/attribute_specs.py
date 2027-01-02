@@ -12,7 +12,7 @@ from ..data.attribute_specs import (
     ATTRIBUTE_SPECS,
     ATTRIBUTE_SPECS_ABSENT,
 )
-from .file_attributes import type_chain
+from .file_attributes import changes_for, type_chain
 
 if TYPE_CHECKING:
     from ..binary.scene_chunks import AddedAttribute
@@ -96,12 +96,7 @@ def _declared(node_type: str, changes: str | None) -> dict[str, AttributeSpec]:
 def _changes_for(version: str) -> str | None:
     """The older Maya version whose spec changes apply to a file saved by
     `version` (`2022`, `2018ff09` for Maya 2019): the first at or after it."""
-    if not version[:4].isdigit():
-        return None
-    for changes in sorted(ATTRIBUTE_SPEC_CHANGES):
-        if int(version[:4]) <= int(changes):
-            return changes
-    return None
+    return changes_for(ATTRIBUTE_SPEC_CHANGES, version)
 
 
 @lru_cache(maxsize=None)
@@ -128,6 +123,9 @@ def added_attribute_specs(added: list[AddedAttribute]) -> dict[str, AttributeSpe
         # `.ma` leaves a default of 0 out
         if default is None and attribute.kind in NUMBER_KINDS:
             default = 0.0
+        if default is not None and attribute.kind in INT_KINDS:
+            # Maya cuts a default with decimals
+            default = float(int(default))
         parent = attribute.parent
         specs[attribute.short_name] = AttributeSpec(
             attribute.short_name,

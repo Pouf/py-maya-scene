@@ -5,14 +5,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..ascii.values import (
-    component_data_words,
+    NUMBERS_PER_STATEMENT,
+    array_words,
     curve_words,
     edits_words,
     int64_words,
     lattice_words,
     matrix_words,
+    mesh_statements,
     mesh_words,
-    poly_faces_words,
     sparse_words,
     strand_data_words,
     strings_words,
@@ -31,16 +32,19 @@ from ..binary.scene_chunks import (
     CREA_SHARED,
 )
 from ..data.node_types import DEFAULT_NODES, TYPE_NAMES
-from ..mel import bare_word, check_words, float_literal, number_literal, quote
+from ..mel import (
+    bare_word,
+    check_words,
+    quote,
+    raw_literal,
+)
 from ..resolvers.schema import DATA_TYPE_IDS
+from ..storage.ma import DT_NAMES, addattr_words, reference_words
 from ..storage.mb import MbAttribute
 from ..units import ANGLE_NAMES, LINEAR_NAMES, scene_value
 from .common import (
-    DT_NAMES,
-    NUMBERS_PER_STATEMENT,
     TAG_TYPES,
     Specs,
-    addattr_words,
     check_count,
     check_numbers,
     element_kinds,
@@ -53,19 +57,28 @@ from .common import (
 )
 
 if TYPE_CHECKING:
-    from ..storage.mb import MbScene
+    from ..storage.mb import MbNode, MbScene
+    from ..units import Units
 
 
-def to_ma(mb: MbScene, name: str) -> bytes:
-    """A `.ma` file holding the scene of `mb`, `name` its file name."""
-    return _Writer(mb, name).write()
+def to_ma(mb: MbScene, name: str, units: Units | None = None) -> bytes:
+    """A `.ma` file holding the scene of `mb`, `name` its file name, in the
+    units of the scene or in others."""
+    return _Writer(mb, name, units or mb.units).write()
+
+
+def node_statements(node: MbNode, units: Units) -> list[str]:
+    """The statements of one node, in some units."""
+    writer = _Writer(node._storage, "", units)
+    writer.node(node._group)
+    return writer.lines
 
 
 class _Writer:
-    def __init__(self, mb: MbScene, name: str) -> None:
+    def __init__(self, mb: MbScene, name: str, units: Units) -> None:
         self.mb = mb
         self.name = name
-        self.units = mb.units
+        self.units = units
         self.version = mb.version
         self.lines: list[str] = []
 
@@ -104,7 +117,8 @@ class _Writer:
             f"currentUnit -l {LINEAR_NAMES[units.linear]} -a {ANGLE_NAMES[units.angle]} -t {units.time}"
         )
         for key, value in self.mb.file_info.items():
-            self.add(f"fileInfo {quote(key)} {quote(value)}")
+            # Stored with their escapes, which `.ma` writes as they are
+            self.add(f"fileInfo {raw_literal(key)} {raw_literal(value)}")
         header, trailer = self.mb._header, self.mb._trailer
         for group in groups:
             if (
@@ -138,18 +152,7 @@ class _Writer:
         chunk = group.chunks[0]
         assert isinstance(chunk, Chunk)
         ref = sc.decode_reference_chunk(chunk.data, with_depth)
-        words = ["file", f"-rdi {ref.depth}" if with_depth else "-r"]
-        if ref.flag == sc.RENAMING_PREFIX:
-            words.append(f"-dns -rpr {quote(ref.namespace)}")
-        else:
-            words.append(f"-ns {quote(ref.namespace)}")
-        if ref.deferred:
-            words.append("-dr 1")
-        words.append(f"-rfn {quote(ref.node)}")
-        if ref.options:
-            words.append(f"-op {quote(ref.options)}")
-        words += [f"-typ {quote(ref.file_type)}", quote(ref.path)]
-        self.add(" ".join(words))
+        self.add(reference_words(ref, with_depth))
 
     def instances(self, group: GroupChunk) -> None:
         for chunk in group.chunks:
@@ -281,16 +284,9 @@ class _Writer:
         elif tag in (b"I32#", b"DBL#", b"PNT#", b"VEC#", b"MAT#"):
             data = sc.decode_data(tag, raw)
             assert isinstance(data, list)
-            numbers = []
-            for item in data:
-                numbers += list(item) if isinstance(item, tuple) else [item]
-            text = [
-                str(int(n)) if tag == b"I32#" else number_literal(n) for n in numbers
-            ]
-            value = " ".join([str(len(data))] + text)
+            value = array_words(sc.DATA_TYPES[tag], data)
         elif tag == b"FLT#":
-            floats = sc.decode_floats(raw)
-            value = " ".join([str(len(floats))] + [float_literal(f) for f in floats])
+            value = array_words("floatArray", sc.decode_floats(raw))
         elif tag == b"MATR":
             matrix = sc.decode_data(b"MATR", raw)
             assert matrix is not None
@@ -417,62 +413,9 @@ class _Writer:
         colour_indices = [set_names["clst"].get(n) for n, _, _, _ in mesh.colour_sets]
         if None in uv_indices or None in colour_indices:
             raise ValueError(f"UV or colour set with no uvst or clst record in {name}")
-        linear = self.units.centimetres
-        statements = []
-
-        def ranged(
-            attribute: str,
-            items: list[list[str]],
-            per: int,
-            extra: str = "",
-            capacity: int | None = None,
-        ) -> None:
-            head = f"-s {len(items)} "
-            if capacity is not None:
-                head += f"-ch {capacity} "
-            for start in range(0, len(items), per):
-                part = items[start : start + per]
-                target = quote(
-                    f".{attribute}{index_text(start, start + len(part) - 1)}"
-                )
-                texts: list[str] = []
-                for item in part:
-                    texts += item
-                size = head if start == 0 else ""
-                statements.append(
-                    " ".join(words) + f" {size}{target}{extra} " + " ".join(texts)
-                )
-
-        points = [
-            [float_literal(v / linear) for v in mesh.points[i : i + 3]]
-            for i in range(0, len(mesh.points), 3)
-        ]
-        ranged("vt", points, NUMBERS_PER_STATEMENT // 3)
-        edges = []
-        for i in range(0, len(mesh.edges), 2):
-            first, second = mesh.edges[i], mesh.edges[i + 1]
-            hard = bool(first & geo.HARD)
-            edges.append([str(first & ~geo.HARD), str(second), "0" if hard else "1"])
-        ranged("ed", edges, NUMBERS_PER_STATEMENT // 3)
-        if mesh.normals:
-            normals = [
-                [float_literal(v) for v in mesh.normals[i : i + 3]]
-                for i in range(0, len(mesh.normals), 3)
-            ]
-            ranged("n", normals, NUMBERS_PER_STATEMENT // 3, ' -type "float3"')
-        faces = poly_faces_words(mesh, uv_indices, colour_indices)
-        ranged("fc", faces, 500, ' -type "polyFaces"', len(mesh.faces))
-        for attribute, label, block in (
-            ("cd", "Edge", mesh.edge_creases),
-            ("cvd", "Vertex", mesh.vertex_creases),
-        ):
-            statements.append(_component_data(words, attribute, label, block))
-        pins: list[geo.ComponentData | None] = list(mesh.pins)
-        for index in range(max(len(uv_indices), 1)):
-            block = pins[index] if index < len(pins) else None
-            statements.append(_component_data(words, f"pd[{index}]", "UV", block))
-        statements.append(_component_data(words, "hfd", "Face", mesh.invisible_faces))
-        return statements
+        return mesh_statements(
+            words, mesh, self.units.centimetres, uv_indices, colour_indices
+        )
 
 
 def _set_indices(group: GroupChunk) -> dict[str, dict[str, int]]:
@@ -486,11 +429,3 @@ def _set_indices(group: GroupChunk) -> dict[str, dict[str, int]]:
                     index = int(name[len(attribute) + 1 : name.index("]")])
                     found[attribute][sc.decode_string(raw)] = index
     return found
-
-
-def _component_data(
-    words: list[str], attribute: str, label: str, block: geo.ComponentData | None
-) -> str:
-    target = quote(f".{attribute}")
-    value = component_data_words(label, block)
-    return " ".join(words + [target, '-type "dataPolyComponent"', value])

@@ -68,19 +68,19 @@ def _view(scene: Scene) -> dict:
 
 @pytest.mark.parametrize("path", SCENE_FILES, ids=_id)
 def test_identity_keeps_every_byte(path: Path) -> None:
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     assert scene.replace_strings(lambda text: text) == 0
     assert scene._storage.to_bytes() == path.read_bytes()
 
 
 @pytest.mark.parametrize("path", SCENE_FILES, ids=_id)
 def test_names_change_everywhere_alike(path: Path, tmp_path: Path) -> None:
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     rename = _renamer(scene)
     before = _view(scene)
     assert scene.replace_strings(rename) > 0
     scene.save_as(tmp_path / path.name)
-    after = _view(py_maya_scene.parse(tmp_path / path.name))
+    after = _view(py_maya_scene.parse(tmp_path / path.name, load_references=False))
 
     assert after["nodes"] == [
         ([rename(p) for p in paths], attributes)
@@ -147,7 +147,7 @@ def test_long_string_values_change(path: Path, tmp_path: Path) -> None:
 def test_ma_refuses_a_bare_word_it_cannot_write() -> None:
     """Maya 2022 writes the node of an addAttr edit with no quotes."""
     path = SAMPLES / "maya2022" / "refedits.ma"
-    scene = py_maya_scene.parse(path)
+    scene = py_maya_scene.parse(path, load_references=False)
     with pytest.raises(ValueError):
         scene.replace_strings(lambda text: text.replace("refCube", "ref Cube"))
     assert scene._storage.to_bytes() == path.read_bytes()

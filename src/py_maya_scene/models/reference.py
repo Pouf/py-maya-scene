@@ -45,6 +45,12 @@ class Reference:
         return self._record.namespace
 
     @property
+    def prefixed(self) -> bool:
+        """True for a reference made with no namespace, whose `namespace` is
+        the prefix its nodes are renamed with."""
+        return self._record.prefixed
+
+    @property
     def node(self) -> str:
         """Name of the reference node (`childRN`, `deps:childRN` when nested)."""
         return self._record.node

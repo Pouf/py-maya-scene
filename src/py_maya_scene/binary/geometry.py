@@ -7,6 +7,7 @@ documented in `docs/file_format.md`.
 from __future__ import annotations
 
 import struct
+from collections import Counter
 from typing import Any, List, NamedTuple, Tuple
 
 from .scene_chunks import (
@@ -190,13 +191,56 @@ def encode_mesh(mesh: Mesh) -> bytes:
     return b"".join(parts)
 
 
-def decode_mesh_tags(sections: bytes) -> list[tuple[str, bytes]]:
-    """The tags of the `gtag` section of a `MESH`, as `encode_mesh_tags` takes them."""
+def edges_of(mesh: Mesh) -> list[tuple[int, int]]:
+    """The two vertices of each edge."""
+    ends = mesh.edges
+    return [(a & ~HARD, b) for a, b in zip(ends[::2], ends[1::2])]
+
+
+def faces_of(mesh: Mesh) -> list[list[list[int]]]:
+    """The vertices of each loop of each face, in the face's order."""
+    edges = edges_of(mesh)
+    faces: list[list[list[int]]] = []
+    face: list[list[int]] = []
+    loop: list[int] = []
+    for word in mesh.faces:
+        edge = word & EDGE_INDEX
+        first, second = edges[edge]
+        loop.append(second if word & REVERSED else first)
+        if word & LOOP_END:
+            face.append(loop)
+            loop = []
+        if word & FACE_END:
+            faces.append(face)
+            face = []
+    return faces
+
+
+def corners_of(mesh: Mesh) -> list[list[int]]:
+    """The corners of each face, which UV and colour ids follow."""
+    found = []
+    corner = 0
+    for loops in faces_of(mesh):
+        size = sum(len(loop) for loop in loops)
+        found.append(list(range(corner, corner + size)))
+        corner += size
+    return found
+
+
+def border_edges(mesh: Mesh) -> set[int]:
+    """The edges a single face walks, and once."""
+    uses = Counter(word & EDGE_INDEX for word in mesh.faces)
+    return {edge for edge, count in uses.items() if count == 1}
+
+
+def decode_tags(sections: bytes) -> list[tuple[str, bytes]]:
+    """The component tags in the named sections of a geometry, as
+    `encode_tags` takes them."""
     if not sections:
         return []
     cursor = Cursor(sections)
     if cursor.string() != "gtag":
-        raise ValueError("unknown mesh section")
+        raise ValueError("unknown geometry section")
     tags = []
     for _ in range(cursor.u32()):
         name = cursor.string()
@@ -204,13 +248,13 @@ def decode_mesh_tags(sections: bytes) -> list[tuple[str, bytes]]:
         read_components(cursor)
         tags.append((name, sections[start : cursor.pos]))
     if cursor.pos != len(sections):
-        raise ValueError("unexpected bytes after the mesh tags")
+        raise ValueError("unexpected bytes after the component tags")
     return tags
 
 
-def encode_mesh_tags(tags: list[tuple[str, bytes]]) -> bytes:
-    """The `gtag` section of a `MESH`, with per component tag its name and a
-    component list laid out like a `CMP#` value."""
+def encode_tags(tags: list[tuple[str, bytes]]) -> bytes:
+    """The `gtag` section of a geometry, with per component tag its name and
+    a component list laid out like a `CMP#` value."""
     if not tags:
         return b""
     parts = [encode_string("gtag"), _U32.pack(len(tags))]
@@ -222,7 +266,7 @@ def encode_mesh_tags(tags: list[tuple[str, bytes]]) -> bytes:
 class NurbsCurve(NamedTuple):
     """`NRBC`, control points in centimetres, as many coordinates per point
     as the dimension, plus the weight when rational. Form 0 open, 1 closed,
-    2 periodic."""
+    2 periodic. `sections` as in a `Mesh`."""
 
     degree: int
     spans: int
@@ -231,6 +275,7 @@ class NurbsCurve(NamedTuple):
     dimension: int
     knots: list[float]
     points: list[float]
+    sections: bytes = b""
 
 
 def _read_flag(cursor: Cursor, what: str) -> bool:
@@ -255,9 +300,9 @@ def _read_curve(cursor: Cursor) -> NurbsCurve:
 def decode_nurbs_curve(value: bytes) -> NurbsCurve:
     cursor = Cursor(value)
     curve = _read_curve(cursor)
-    if cursor.pos != len(value):
-        raise ValueError("unexpected bytes after a NURBS curve")
-    return curve
+    sections = value[cursor.pos :]
+    decode_tags(sections)
+    return curve._replace(sections=sections)
 
 
 def encode_nurbs_curve(curve: NurbsCurve) -> bytes:
@@ -272,6 +317,7 @@ def encode_nurbs_curve(curve: NurbsCurve) -> bytes:
             _counted("d", curve.knots),
             _U32.pack(len(curve.points) // size),
             struct.pack(f">{len(curve.points)}d", *curve.points),
+            curve.sections,
         )
     )
 
@@ -279,7 +325,8 @@ def encode_nurbs_curve(curve: NurbsCurve) -> bytes:
 class NurbsSurface(NamedTuple):
     """`NRBS`, degree, spans and form in u and v, control points in
     centimetres (x y z, plus the weight when rational). `trim` is `N` for an
-    untrimmed surface, else `T` and the trim faces `decode_trim` reads."""
+    untrimmed surface, else `T` and the trim faces `decode_trim` reads.
+    `sections` as in a `Mesh`."""
 
     degree_u: int
     degree_v: int
@@ -293,6 +340,7 @@ class NurbsSurface(NamedTuple):
     knots_v: list[float]
     points: list[float]
     trim: bytes
+    sections: bytes = b""
 
 
 def decode_nurbs_surface(value: bytes) -> NurbsSurface:
@@ -306,9 +354,10 @@ def decode_nurbs_surface(value: bytes) -> NurbsSurface:
     knots_v = cursor.array("d", cursor.u32())
     count = cursor.u32() * (dimension + rational)
     points = cursor.array("d", count)
-    trim = value[cursor.pos :]
-    if trim[:1] not in (b"N", b"T"):
-        raise ValueError("unexpected end of a NURBS surface")
+    start = cursor.pos
+    _read_trim(cursor)
+    trim, sections = value[start : cursor.pos], value[cursor.pos :]
+    decode_tags(sections)
     degree_u, degree_v, spans_u, spans_v, form_u, form_v = numbers
     return NurbsSurface(
         degree_u,
@@ -323,6 +372,7 @@ def decode_nurbs_surface(value: bytes) -> NurbsSurface:
         knots_v,
         points,
         trim,
+        sections,
     )
 
 
@@ -342,6 +392,7 @@ def encode_nurbs_surface(surface: NurbsSurface) -> bytes:
             _U32.pack(len(surface.points) // size),
             struct.pack(f">{len(surface.points)}d", *surface.points),
             surface.trim,
+            surface.sections,
         )
     )
 
@@ -375,10 +426,18 @@ class TrimFace(NamedTuple):
 
 def decode_trim(trim: bytes) -> list[TrimFace]:
     """The trim faces of a surface's `trim` bytes, none when untrimmed."""
-    if trim == b"N":
-        return []
     cursor = Cursor(trim)
-    if cursor.take(1) != b"T":
+    faces = _read_trim(cursor)
+    if cursor.pos != len(trim):
+        raise ValueError("unexpected bytes after the trim faces")
+    return faces
+
+
+def _read_trim(cursor: Cursor) -> list[TrimFace]:
+    kind = cursor.take(1)
+    if kind == b"N":
+        return []
+    if kind != b"T":
         raise ValueError("unexpected end of a NURBS surface")
     faces = []
     for _ in range(cursor.u32()):
@@ -398,8 +457,6 @@ def decode_trim(trim: bytes) -> list[TrimFace]:
         faces.append(TrimFace(flipped, boundaries))
     if not faces:
         raise ValueError("trimmed NURBS surface with no trim face")
-    if cursor.pos != len(trim):
-        raise ValueError("unexpected bytes after the trim faces")
     return faces
 
 

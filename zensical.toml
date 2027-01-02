@@ -20,6 +20,7 @@ nav = [
         { "Node" = "api/node.md" },
         { "Attribute" = "api/attribute.md" },
         { "Reference" = "api/reference.md" },
+        { "Commands" = "api/commands.md" },
         { "Other" = [
             { "Attribute Spec" = "api/other/attribute_spec.md" },
             { "Xform" = "api/other/xform.md" },

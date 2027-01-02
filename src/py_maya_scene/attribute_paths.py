@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from typing import Optional, Tuple
+from typing import Container, Optional, Tuple
 
 # Attribute name and index range of each level of an attribute path
 Component = Tuple[str, Optional[Tuple[int, int]]]
@@ -18,6 +18,11 @@ _INDEX = re.compile(r"\[[^\]]*\]")
 def leaf_name(attribute: str) -> str:
     """The attribute itself, without indices or parents (`uvst[0].uvsn` > `uvsn`)."""
     return _INDEX.sub("", attribute).split(".")[-1]
+
+
+def root_name(attribute: str) -> str:
+    """The first attribute of a path, without its index (`uvst[0].uvsn` > `uvst`)."""
+    return attribute.partition("[")[0].partition(".")[0]
 
 
 def parse_path(name: str) -> list[Component]:
@@ -52,6 +57,15 @@ def path_name(path: list[Component]) -> str:
                 parts.append(name)
         else:
             parts.append(name + index_text(index[0], index[1]))
+    return ".".join(parts)
+
+
+def renamed_path(path: str, names: Container[str], new: str) -> str:
+    """`path` with each attribute on the way one of `names` called `new`."""
+    parts = []
+    for part in path.split("."):
+        name = part.partition("[")[0]
+        parts.append(new + part[len(name) :] if name in names else part)
     return ".".join(parts)
 
 

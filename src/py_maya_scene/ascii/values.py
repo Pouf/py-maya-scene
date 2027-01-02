@@ -6,11 +6,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Sequence
 
+from ..attribute_paths import index_text
 from ..binary import geometry as geo
 from ..binary import scene_chunks as sc
 from ..binary.plugin_data import STRAND_WIDTHS, StrandChannel, StrandData
 from ..mel import bare_word, float_literal, number, number_literal, quote
 from ..units import scene_value
+
+# The numbers Maya writes in one statement of a long list
+NUMBERS_PER_STATEMENT = 500
 
 if TYPE_CHECKING:
     from .document import Document
@@ -22,15 +26,6 @@ _MESH_BLOCKS = {
     '"creaseEdges"': ('"e"', 2),
     '"creaseVerts"': ('"v"', 3),
     '"holeFaces"': ('"f"', 1),
-}
-# Numbers per element of the array types
-ARRAY_SIZES = {
-    "doubleArray": 1,
-    "floatArray": 1,
-    "Int32Array": 1,
-    "pointArray": 4,
-    "vectorArray": 3,
-    "matrixArray": 16,
 }
 
 
@@ -118,6 +113,21 @@ def strings_words(strings: list[str], braces: bool = False) -> str:
     if braces:
         return "{" + ",".join(quote(t) for t in strings) + "}"
     return " ".join([str(len(strings))] + [quote(t) for t in strings])
+
+
+def array_words(value_type: str, data: Sequence[float | tuple[float, ...]]) -> str:
+    """The words of an array of numbers, vectors, points or matrices, its
+    count first."""
+    numbers: list[float] = []
+    for item in data:
+        numbers += list(item) if isinstance(item, tuple) else [item]
+    if value_type == "Int32Array":
+        texts = [str(int(n)) for n in numbers]
+    elif value_type == "floatArray":
+        texts = [float_literal(n) for n in numbers]
+    else:
+        texts = [number_literal(n) for n in numbers]
+    return " ".join([str(len(data))] + texts)
 
 
 # Matrices
@@ -229,9 +239,10 @@ def read_edits(
     """Reference edits, and the position of each string with whether it is quoted.
 
     `.ma` writes the groups of both sections in one list, without counts. The
-    first section ends with the owner's own group (seen in every fixture and
-    in production files). Maya 2018 to 2022 write the node of an addAttr edit
-    as a bare word (`1 |grp|ns:node "note" ...`).
+    first section names each reference node once, so the second starts with
+    the first node named again. With no node named twice the first section
+    ends with the owner's own group. Maya 2018 to 2022 write the node of an
+    addAttr edit as a bare word (`1 |grp|ns:node "note" ...`).
     """
     words = Words(texts, "reference edits")
     slots: list[tuple[int, bool]] = []
@@ -249,18 +260,17 @@ def read_edits(
         edits = []
         for _ in range(words.count()):
             kind = words.integer()
-            side = None
-            if kind == 5:
-                side = words.integer()
-                strings_count = 6 if side == 0 else 4
-            elif kind in sc.REFERENCE_EDIT_STRINGS:
-                strings_count = sc.REFERENCE_EDIT_STRINGS[kind]
-            else:
-                raise ValueError(f"unknown reference edit kind {kind} in {owner}")
-            strings = [string() for _ in range(strings_count)]
+            side = words.integer() if kind == 5 else None
+            strings = [string() for _ in sc.edit_roles(kind, side)]
             edits.append(sc.ReferenceEdit(kind, side, strings))
         groups.append((node, edits))
     split = next((i + 1 for i, (node, _) in enumerate(groups) if node == owner), 0)
+    seen = set()
+    for position, (node, _) in enumerate(groups):
+        if node in seen:
+            split = position
+            break
+        seen.add(node)
     return sc.ReferenceEdits(owner, [groups[:split], groups[split:]]), slots
 
 
@@ -321,11 +331,44 @@ def _read_curve(words: Words, linear: float) -> geo.NurbsCurve:
     return geo.NurbsCurve(degree, spans, form, rational, dimension, knots, points)
 
 
-def read_curve(texts: list[str], linear: float) -> geo.NurbsCurve:
+def read_curve(document: Document, texts: list[str], linear: float) -> geo.NurbsCurve:
     words = Words(texts, "nurbsCurve value")
     curve = _read_curve(words, linear)
+    return curve._replace(sections=_read_tags(document, words))
+
+
+def _read_tags(document: Document, words: Words) -> bytes:
+    """The component tags a curve or a surface value ends with, if any."""
+    if words.at_end():
+        return b""
+    words.expect('"gtag"')
+    tags = _tags(document, words)
     words.end()
-    return curve
+    return tags
+
+
+def _tags(document: Document, words: Words) -> bytes:
+    """What follows `"gtag"`, a count, then per tag its name, a count and
+    its components."""
+    tags = []
+    for _ in range(words.count()):
+        name = document.read(words.word())
+        components = [document.read(words.word()) for _ in range(words.count())]
+        tags.append((name, sc.encode_components(components, True)))
+    return geo.encode_tags(tags)
+
+
+def _tag_lines(sections: bytes) -> list[str]:
+    """The `"gtag"` line of a geometry, then a line per tag."""
+    tags = geo.decode_tags(sections)
+    if not tags:
+        return []
+    lines = [f'"gtag" {len(tags)}']
+    for name, raw in tags:
+        components = sc.decode_components(raw)
+        words = [quote(name), str(len(components))] + [quote(c) for c in components]
+        lines.append(" ".join(words))
+    return lines
 
 
 def curve_words(curve: geo.NurbsCurve, linear: float) -> str:
@@ -335,10 +378,12 @@ def curve_words(curve: geo.NurbsCurve, linear: float) -> str:
     words += [str(len(curve.knots))] + [number_literal(k) for k in curve.knots]
     words.append(str(len(curve.points) // size))
     words += _point_words(curve.points, size, curve.dimension, linear)
-    return " ".join(words)
+    return " ".join(words + _tag_lines(curve.sections))
 
 
-def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
+def read_surface(
+    document: Document, texts: list[str], linear: float
+) -> geo.NurbsSurface:
     """A surface with no trim face, `.ma` gives them as `tf[n]` statements."""
     words = Words(texts, "nurbsSurface value")
     degree_u, degree_v, form_u, form_v = words.integers(4)
@@ -346,7 +391,7 @@ def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
     knots_u = words.counted()
     knots_v = words.counted()
     points = _points(words.counted(3 + rational), 3 + rational, 3, linear)
-    words.end()
+    sections = _read_tags(document, words)
     return geo.NurbsSurface(
         degree_u,
         degree_v,
@@ -360,6 +405,7 @@ def read_surface(texts: list[str], linear: float) -> geo.NurbsSurface:
         knots_v,
         points,
         b"N",
+        sections,
     )
 
 
@@ -373,7 +419,7 @@ def surface_words(surface: geo.NurbsSurface, linear: float) -> str:
         words += [str(len(knots))] + [number_literal(k) for k in knots]
     words.append(str(len(surface.points) // size))
     words += _point_words(surface.points, size, surface.dimension, linear)
-    return " ".join(words)
+    return " ".join(words + _tag_lines(surface.sections))
 
 
 def read_trim_face(texts: list[str], linear: float) -> geo.TrimFace:
@@ -725,12 +771,7 @@ class _MeshValue(Words):
                     self.expect('"pin"')
                     pins.append(geo.ComponentData(2, indices, self.counted()))
             elif keyword == '"gtag"':
-                tags = []
-                for _ in range(self.count()):
-                    name = self.string()
-                    components = [self.string() for _ in range(self.count())]
-                    tags.append((name, sc.encode_components(components, True)))
-                sections = geo.encode_mesh_tags(tags)
+                sections = _tags(self.document, self)
             else:
                 raise NotImplementedError(f"mesh value word {keyword} in {self.where}")
         return geo.Mesh(
@@ -882,13 +923,9 @@ def _mesh_words(mesh: geo.Mesh, linear: float, where: str) -> str:
             lines += _wrapped(['"uv"', str(len(indices))], indices)
             literals = [float_literal(v) for v in block.values]
             lines += _wrapped(['"pin"', str(len(literals))], literals)
-    tags = geo.decode_mesh_tags(mesh.sections)
+    tags = _tag_lines(mesh.sections)
     if tags:
-        lines += ["", f'"gtag" {len(tags)}']
-        for name, raw in tags:
-            components = sc.decode_components(raw)
-            words = [quote(name), str(len(components))] + [quote(c) for c in components]
-            lines.append(" ".join(words))
+        lines += ["", *tags]
     return " \n" + "\n".join("\t\t" + line if line else line for line in lines)
 
 
@@ -946,3 +983,73 @@ def _old_mesh_words(mesh: geo.Mesh, linear: float, where: str) -> str:
             "\t\t" + "\t".join(['"lt"', str(len(loop))] + [str(i) for i in face_ids])
         )
     return " \n" + "\n".join(lines) + "\t"
+
+
+def mesh_statements(
+    words: list[str],
+    mesh: geo.Mesh,
+    linear: float,
+    uv_indices: list[int | None],
+    colour_indices: list[int | None],
+) -> list[str]:
+    """The `vt`, `ed`, `n`, `fc`, `cd`, `cvd`, `pd` and `hfd` statements of a
+    mesh shape's own mesh, in the order Maya writes them, each starting with
+    `words`. Points in centimetres, written in `linear` units."""
+    statements: list[str] = []
+
+    def ranged(
+        attribute: str,
+        items: list[list[str]],
+        per: int,
+        extra: str = "",
+        capacity: int | None = None,
+    ) -> None:
+        head = f"-s {len(items)} "
+        if capacity is not None:
+            head += f"-ch {capacity} "
+        for start in range(0, len(items), per):
+            part = items[start : start + per]
+            target = quote(f".{attribute}{index_text(start, start + len(part) - 1)}")
+            texts: list[str] = []
+            for item in part:
+                texts += item
+            size = head if start == 0 else ""
+            statements.append(
+                " ".join(words) + f" {size}{target}{extra} " + " ".join(texts)
+            )
+
+    points = [
+        [float_literal(v / linear) for v in mesh.points[i : i + 3]]
+        for i in range(0, len(mesh.points), 3)
+    ]
+    ranged("vt", points, NUMBERS_PER_STATEMENT // 3)
+    edges = []
+    for i in range(0, len(mesh.edges), 2):
+        first, second = mesh.edges[i], mesh.edges[i + 1]
+        hard = bool(first & geo.HARD)
+        edges.append([str(first & ~geo.HARD), str(second), "0" if hard else "1"])
+    ranged("ed", edges, NUMBERS_PER_STATEMENT // 3)
+    if mesh.normals:
+        normals = [
+            [float_literal(v) for v in mesh.normals[i : i + 3]]
+            for i in range(0, len(mesh.normals), 3)
+        ]
+        ranged("n", normals, NUMBERS_PER_STATEMENT // 3, ' -type "float3"')
+    faces = poly_faces_words(mesh, uv_indices, colour_indices)
+    ranged("fc", faces, NUMBERS_PER_STATEMENT, ' -type "polyFaces"', len(mesh.faces))
+
+    def component_data(
+        attribute: str, label: str, block: geo.ComponentData | None
+    ) -> str:
+        target = quote(f".{attribute}")
+        value = component_data_words(label, block)
+        return " ".join(words + [target, '-type "dataPolyComponent"', value])
+
+    statements.append(component_data("cd", "Edge", mesh.edge_creases))
+    statements.append(component_data("cvd", "Vertex", mesh.vertex_creases))
+    pins: list[geo.ComponentData | None] = list(mesh.pins)
+    for index in range(max(len(uv_indices), 1)):
+        block = pins[index] if index < len(pins) else None
+        statements.append(component_data(f"pd[{index}]", "UV", block))
+    statements.append(component_data("hfd", "Face", mesh.invisible_faces))
+    return statements

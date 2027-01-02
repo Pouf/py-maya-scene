@@ -4,35 +4,101 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..attribute_paths import parse_path, path_name
+from ..attribute_paths import parse_path, path_name, root_name
+from ..dag_paths import below
 from ..resolvers.attribute_names import short_attribute_name
 from ..resolvers.attribute_specs import added_attribute_specs, attribute_specs
 from .attribute import Attribute, attribute_path, full_path
+from .loaded import Changes
+from .reference_values import check_edit, edit_name
 from .rename import rename_node
 
 if TYPE_CHECKING:
     from ..attribute_paths import Component
+    from ..binary.scene_chunks import AddedAttribute, Attr
     from ..resolvers.attribute_specs import AttributeSpec
-    from ..storage.base import AttributeRecord, NodeRecord
+    from ..storage.base import AttributeRecord, NodeRecord, RecordFlags
+    from .loaded import Loaded
     from .scene import Scene
-
-
-def _below(path: str, shape: bool) -> str:
-    """`path` and the separator before its children, `->|` after a shape."""
-    return path + ("->|" if shape else "|")
 
 
 class Node:
     """A node the file creates, or a default node whose attributes it edits."""
 
     def __init__(self, _record: NodeRecord, scene: Scene) -> None:
-        self._record = _record
         self.scene = scene
+        self._read(_record)
+
+    def _read(self, record: NodeRecord) -> None:
+        """Take a record, with nothing read of it yet."""
+        self._record = record
         self._spec_cache: dict[str, AttributeSpec] | None = None
-        self._added_names: dict[str, str] = {}
+        # The attributes the file adds to the node, by short name, and their
+        # short names by long name, read with the specs
+        self._added_cache: dict[str, AddedAttribute] = {}
+        self._added_name_cache: dict[str, str] = {}
+        self._added_long_cache: dict[str, str] = {}
         self._paths_cache: dict[str, list[tuple[AttributeRecord, list[Component]]]]
         self._paths_cache = {}
+        # The sparse lists of records by record, None for a record of none
+        self._sparse_cache: dict[int, list[list[tuple[int, float]]] | None] = {}
+        self._plug_paths: dict[str, list[Component]] = {}
         self._paths_read = False
+        # The loaded reference that brings the node, None for one of the file
+        self._reference: Loaded | None = None
+        self._changes: Changes | None = None
+
+    def _changed(self) -> Changes | None:
+        """What the file keeps as edits of a referenced node, None for a
+        node of its own."""
+        if self._reference is None:
+            return None
+        if self._changes is None:
+            self._changes = Changes()
+        # The value a plug has already makes an edit too
+        self.scene._edits += 1
+        self.scene._unloaded = None
+        return self._changes
+
+    def _touch(self, attribute: Attribute, over: bool = False) -> None:
+        """Count the value of a plug as set by the file, `over` the curve or
+        the constraint that drives it."""
+        changes = self._changed()
+        if changes is None:
+            return
+        check_edit(attribute)
+        name = path_name(attribute._path)
+        changes.values[name] = changes.values.pop(name, False) or over
+        changes.unread.discard(edit_name(attribute))
+
+    def _own(self) -> None:
+        """Refuse a change of a referenced node no edit is known to hold."""
+        if self._reference is not None:
+            raise NotImplementedError(f"changing {self.name} of a referenced file")
+
+    @property
+    def is_referenced(self) -> bool:
+        """True for a node of a reference whose file is loaded."""
+        return self._reference is not None
+
+    def _note_flags(
+        self, attribute: Attribute, old: RecordFlags, new: RecordFlags
+    ) -> None:
+        """Count a plug of a referenced node as locked or unlocked. Its
+        other flags stay as its file has them."""
+        changes = self._changed()
+        assert changes is not None  # a referenced node has them
+        if (old.keyable, old.channel_box) != (new.keyable, new.channel_box):
+            added = [self._added_names.get(long) for long in changes.added]
+            if attribute._path[0][0] not in added:
+                raise ValueError(
+                    f"The attribute '{self.name}.{edit_name(attribute)}' is from a"
+                    " referenced file, thus the keyable state cannot be changed."
+                )
+        if old.locked != new.locked:
+            name = path_name(attribute._path)
+            changes.locks.pop(name, None)
+            changes.locks[name] = bool(new.locked)
 
     @property
     def is_default(self) -> bool:
@@ -96,6 +162,43 @@ class Node:
         return self.scene._find(parent_name)
 
     @property
+    def children(self) -> list[Node]:
+        """The nodes parented under this one, in file order. An instanced
+        node is a child of each of its parents."""
+        return self.scene._child_nodes(self)
+
+    def _stated_plugs(self) -> list[str]:
+        """The plugs locked, or with a keyable or channel box state other than
+        that of their attribute, in the order of the file."""
+        found: list[str] = []
+        if self.type == "reference":
+            # It has none, and its edits are long to split
+            return found
+        for record in self._record.attributes():
+            flags = record.flags
+            stated = bool(flags.locked)
+            if not stated and (flags.keyable, flags.channel_box) != (None, None):
+                spec = self.attr(record.name).spec
+                if spec is not None:
+                    stated = flags.keyable not in (None, spec.keyable)
+                    stated |= flags.channel_box not in (None, spec.channel_box)
+            if stated:
+                found.append(record.name)
+        return found
+
+    @property
+    def locked(self) -> bool:
+        """Whether `lockNode` locked the node. Maya does not store the
+        lock of a default node, setting it raises `NotImplementedError`."""
+        return self._record.locked
+
+    @locked.setter
+    def locked(self, value: bool) -> None:
+        if bool(value) != self.locked:
+            self.scene._before_edit()
+            self._record.set_locked(bool(value))
+
+    @property
     def is_dag(self) -> bool:
         return self._record.is_dag
 
@@ -127,7 +230,7 @@ class Node:
                 break
             if parent_name.startswith("|"):
                 # An absolute path is the parent's path already
-                prefix = _below(parent_name, self.scene._names_shape(parent_name))
+                prefix = below(parent_name, self.scene._names_shape(parent_name))
                 break
             parent = self.scene._find(parent_name, primary=True)
             if parent is None:
@@ -135,7 +238,7 @@ class Node:
                 prefix = f"|{parent_name}|"
                 break
             if "|" in parent_name or id(parent) in cache:
-                prefix = _below(parent.path, parent._is_shape)
+                prefix = below(parent.path, parent._is_shape)
                 break
             if len(chain) > len(self.scene._nodes):
                 raise ValueError(f"the parents of {self.name} form a loop")
@@ -147,7 +250,7 @@ class Node:
                 path = prefix + node.name
             cache[id(node)] = path
             if node is not self:
-                prefix = _below(path, node._is_shape)
+                prefix = below(path, node._is_shape)
         return cache[id(self)]
 
     @property
@@ -175,17 +278,18 @@ class Node:
                 stack += pending
                 continue
             stack.pop()
-            paths = []
+            # An instance may be under the world too
+            paths = [node.path] if node.parent_name is None else []
             for parent_name, parent in parents:
                 if parent is None:
                     absolute = parent_name.startswith("|")
                     prefix = parent_name if absolute else f"|{parent_name}"
                     shape = absolute and self.scene._names_shape(parent_name)
-                    paths.append(_below(prefix, shape) + node.name)
+                    paths.append(below(prefix, shape) + node.name)
                 else:
                     for parent_path in cache[id(parent)]:
-                        paths.append(_below(parent_path, parent._is_shape) + node.name)
-            cache[id(node)] = paths or [node.path]
+                        paths.append(below(parent_path, parent._is_shape) + node.name)
+            cache[id(node)] = paths
         return cache[id(self)]
 
     def _parents(self) -> list[tuple[str, Node | None]]:
@@ -227,10 +331,41 @@ class Node:
             self._paths_read = True
         return self._paths_cache.get(attribute, [])
 
+    def _plug_path(self, name: str) -> list[Component]:
+        """The full path of a plug as a connection names it, parsed once."""
+        path = self._plug_paths.get(name)
+        if path is None:
+            path = full_path(parse_path(name), self._specs())
+            self._plug_paths[name] = path
+        return path
+
+    def _swap_records(
+        self,
+        gone: list[AttributeRecord],
+        added: AttributeRecord,
+        path: list[Component],
+    ) -> None:
+        """Keep the records read in step with one added after the others in
+        place of those `gone`, all of one attribute."""
+        if not self._paths_read:
+            return
+        ids = {id(record) for record in gone}
+        held = self._paths_cache.get(path[0][0], [])
+        kept = [one for one in held if id(one[0]) not in ids]
+        self._paths_cache[path[0][0]] = [*kept, (added, path)]
+        self._sparse_cache = {}
+
     def _forget_records(self) -> None:
         """Read the records again after one was added."""
         self._paths_cache = {}
+        self._sparse_cache = {}
         self._paths_read = False
+
+    def _forget_attributes(self) -> None:
+        """Read the attributes again after one was added or removed."""
+        self._spec_cache = None
+        self._plug_paths = {}
+        self._forget_records()
 
     def _specs(self) -> dict[str, AttributeSpec]:
         """Specs of the node's attributes by short name, added ones included."""
@@ -239,8 +374,38 @@ class Node:
             specs = dict(attribute_specs(self.type, self.scene.version))
             specs.update(added_attribute_specs(added))
             self._spec_cache = specs
-            self._added_names = {a.long_name: a.short_name for a in added}
+            self._added_cache = {a.short_name: a for a in added}
+            self._added_name_cache = {a.long_name: a.short_name for a in added}
+            self._added_long_cache = {a.short_name: a.long_name for a in added}
         return self._spec_cache
+
+    @property
+    def _added_names(self) -> dict[str, str]:
+        """Short names of the attributes the file adds, by long name."""
+        self._specs()
+        return self._added_name_cache
+
+    @property
+    def _added_long_names(self) -> dict[str, str]:
+        """Long names of the attributes the file adds, by short name."""
+        self._specs()
+        return self._added_long_cache
+
+    def _added(self, short_name: str) -> AddedAttribute | None:
+        """The `addAttr` record of an attribute the file adds to the node."""
+        self._specs()
+        return self._added_cache.get(short_name)
+
+    def _added_attr(self, short_name: str) -> Attr | None:
+        """The whole `ATTR` of an attribute the file adds to the node."""
+        added = self._added(short_name)
+        return None if added is None else self._record.added_attr(added.long_name)
+
+    def _short_name(self, name: str) -> str:
+        """`name` with each long name the file's Maya version gives an
+        attribute of the node made short."""
+        version = self.scene.version
+        return short_attribute_name(self.type, name, self._added_names, version)
 
     def attr(self, name: str) -> Attribute:
         """The attribute named `name`, by short or long names with indices
@@ -251,8 +416,20 @@ class Node:
         records. Attributes of node types the schema misses go by their
         stored name only.
         """
-        self._specs()  # reads the added attribute names once
-        return Attribute(self, short_attribute_name(self.type, name, self._added_names))
+        short = self._short_name(name)
+        head = root_name(short)
+        if head not in self._specs() and "aal" in self._added_names.values():
+            # An alias a blend shape or a constraint gives one of its plugs
+            aliases = self.aliases()
+            if head in aliases:
+                return self.attr(aliases[head] + short[len(head) :])
+        return Attribute(self, short)
+
+    def aliases(self) -> dict[str, str]:
+        """The aliases of the node's plugs, `attributeAliasList`, alias then
+        attribute by long names."""
+        pairs = self._record.aliases()
+        return dict(zip(pairs[0::2], pairs[1::2]))
 
     def __repr__(self) -> str:
         return f"Node({self.path!r}, {self.type!r})"

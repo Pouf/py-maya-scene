@@ -21,6 +21,27 @@ def path_parts(path: str) -> list[str]:
     return _PARTS.split(path)
 
 
+def parent_path(path: str) -> str:
+    """The path of the parent, empty for a node of the world."""
+    parent = path.rpartition("|")[0]
+    return parent[:-2] if parent.endswith("->") else parent
+
+
+def below(path: str, shape: bool) -> str:
+    """`path` and the separator before its children, `->|` after a shape."""
+    return path + ("->|" if shape else "|")
+
+
+def names_path(name: str, path: str) -> bool:
+    """Whether `name`, a short name, a partial path or a full path, names
+    the node at `path`."""
+    if name.startswith("|"):
+        return path == name
+    if "->" in name:
+        return ends_with(path, name)
+    return "|" not in name or path.endswith(f"|{name}")
+
+
 def ends_with(path: str, name: str) -> bool:
     """Whether `path` ends with the partial name `name`, level by level
     across `->`. Maya names a node under a shape by the shape, `->` then its

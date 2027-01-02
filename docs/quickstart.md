@@ -48,6 +48,43 @@ attribute driven by a connection or an animation curve gives its stored
 static value, and setting a locked or connected attribute raises
 `ValueError`, as in Maya.
 
+## Ask like maya.cmds
+
+`scene.cmds` answers query commands of `maya.cmds` from the file, with the
+same arguments, flags by long or short name, and return values:
+
+```python
+cmds = scene.cmds
+for mesh in cmds.ls(type="mesh", long=True):
+    print(mesh, cmds.listRelatives(mesh, parent=True, fullPath=True))
+print(cmds.listConnections("box.translateX", plugs=True))
+print(cmds.nodeType("boxShape", inherited=True))
+```
+
+It edits too, with Maya's rules and errors:
+
+```python
+cmds.setAttr("box.translate", 1, 2, 3)
+cmds.setAttr("box.notes", "checked", type="string")
+cmds.setAttr("box.translateX", lock=True)
+print(cmds.rename("box", "crate"))  # crate, or crate1 when a sibling has the name
+cmds.addAttr("crate", longName="weight", attributeType="double", keyable=True)
+cmds.createNode("transform", name="lid", parent="crate")
+cmds.parent("lid", world=True, relative=True)
+cmds.connectAttr("crate.translateX", "lid.translateX")
+cmds.disconnectAttr("crate.translateX", "lid.translateX")
+cmds.delete("lid")
+cmds.lockNode("crate")
+cmds.fileInfo("status", "approved")
+scene.save_as("edited.ma")
+```
+
+Names come back as Maya gives them, the shortest that names one node
+(`grp|box` when two nodes are named `box`), and a command gives `None`
+where Maya does. A flag Maya has and py_maya_scene does not handle yet raises
+`NotImplementedError`. What a file cannot answer is listed in
+[Known Limitations](limitations.md).
+
 ## Inspect references
 
 ```python
@@ -58,6 +95,47 @@ for reference in scene.references:
 # References made by referenced files, as recorded in this file
 for reference in scene.nested_references:
     print(f"depth {reference.depth}: {reference.path}")
+```
+
+`parse()` loads the references Maya loads when it opens the scene. Their nodes
+are in `scene.nodes` with the scene's own:
+
+```python
+own = [node for node in scene.nodes if not node.is_referenced]
+```
+
+A reference whose file is missing stays unloaded, with a warning in the log.
+To read the one file and nothing else, which is faster and enough to list or
+remap paths:
+
+```python
+scene = py_maya_scene.parse("shot.mb", load_references=False)
+```
+
+What is done to a referenced node is saved as a reference edit. `scene.cmds`
+also loads, unloads and makes references:
+
+```python
+cmds = scene.cmds
+cmds.setAttr("prop:root.translateX", 5)
+cmds.file(loadReference="deferredRN")
+print(cmds.referenceQuery("propRN", editStrings=True))
+cmds.file("assets/lamp.ma", reference=True, namespace="lamp")
+scene.save_as("edited.ma")
+```
+
+Loading is no edit. A scene saved with nothing changed keeps the bytes of its
+file.
+
+## Export part of a scene
+
+`file -exportSelected` writes the selected nodes with what they need, such as
+their shading groups and their animation curves:
+
+```python
+cmds = scene.cmds
+cmds.select("lamp")
+cmds.file("lamp.ma", exportSelected=True, type="mayaAscii", force=True)
 ```
 
 ## List file dependencies

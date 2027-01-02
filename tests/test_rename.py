@@ -87,12 +87,15 @@ def test_rename_matches_maya(
     source = SAMPLES / version / f"{base}.{ext}"
     if not source.exists():
         pytest.skip(f"no {base} fixture for {version}")
-    scene = py_maya_scene.parse(source)
+    scene = py_maya_scene.parse(source, load_references=False)
     for old, new in renames:
         scene.node(old).name = new
     ours = _touched(scene, tokens)
     maya = _touched(
-        py_maya_scene.parse(SAMPLES / version / f"{expected}.{ext}"), tokens
+        py_maya_scene.parse(
+            SAMPLES / version / f"{expected}.{ext}", load_references=False
+        ),
+        tokens,
     )
     assert ours[0] == maya[0]
     assert ours[1] == maya[1]
@@ -198,10 +201,17 @@ def test_rename_refusals(ext: str, old: str, new: str, error: str) -> None:
 
 
 @pytest.mark.parametrize("ext", FORMATS)
-def test_rename_reference_node_is_not_supported(ext: str) -> None:
+def test_rename_reference_node(ext: str, tmp_path: Path) -> None:
     scene = py_maya_scene.parse(SAMPLES / "maya2024" / f"refs.{ext}")
-    with pytest.raises(NotImplementedError):
-        scene.node("aRN").name = "otherRN"
+    names = [reference.node for reference in scene.references]
+    assert "aRN" in names
+    scene.node("aRN").name = "otherRN"
+    out = tmp_path / f"renamed.{ext}"
+    scene.save_as(out)
+    again = py_maya_scene.parse(out, load_references=False)
+    expected = ["otherRN" if name == "aRN" else name for name in names]
+    assert [reference.node for reference in again.references] == expected
+    assert b"aRN" not in out.read_bytes()
 
 
 def test_deep_hierarchy(tmp_path: Path) -> None:

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..data.attribute_specs import ATTRIBUTE_SPECS
 from ..data.node_types import ATTRIBUTE_NAMES, FILE_ATTRIBUTES, PARENT_TYPES, TYPE_NAMES
-from . import attribute_names, attribute_specs, file_attributes
+from . import attribute_names, attribute_specs, file_attributes, type_details
 from .schema_dump import read_types, spec_text
 
 # Type name > type id, the reverse of TYPE_NAMES
@@ -68,5 +68,10 @@ def _clear_caches() -> None:
     attribute_specs.attribute_specs.cache_clear()
     attribute_specs._declared.cache_clear()
     attribute_names._short_names.cache_clear()
+    attribute_names._long_names.cache_clear()
+    type_details.attribute_order.cache_clear()
+    type_details.plugin_attributes.cache_clear()
+    type_details.attribute_details.cache_clear()
     file_attributes.file_attribute_long_names.cache_clear()
     file_attributes.file_attribute_names.cache_clear()
+    file_attributes.type_chain.cache_clear()

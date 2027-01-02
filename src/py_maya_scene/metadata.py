@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import re
 import zlib
+from typing import TYPE_CHECKING
 
 from .mel import quote, unquote
+
+if TYPE_CHECKING:
+    from typing import Collection
 
 # Maya computes `upathcrc` on the path in the system code page, also in `.mb`
 # files whose text is UTF-8 (measured on Maya 2018 to 2024, code page 1252)
@@ -102,3 +106,49 @@ class ContentTable:
     @property
     def text(self) -> str:
         return "\n".join(self._lines)
+
+    def add_reference(
+        self, node: str, path: str, resolved_path: str, codepage: str
+    ) -> ContentRow | None:
+        """Add the row of a reference after the others, None for a file with
+        no table."""
+        start = None
+        for index, line in enumerate(self._lines):
+            if line == f"structure {_TABLE}":
+                start = index + 1
+        if start is None:
+            return None
+        if self.rows:
+            start = self.rows[-1]._line + 1
+        tokens = [
+            quote(node),
+            '""',
+            quote(path),
+            str(path_crc(path, codepage)),
+            quote(resolved_path),
+            '"FileRef"',
+        ]
+        self._lines[start:start] = [str(len(self.rows)), " ".join(tokens)]
+        row = ContentRow(self, start + 1, tokens)
+        self.rows.append(row)
+        return row
+
+    def remove(self, rows: Collection[ContentRow]) -> None:
+        """Drop rows, each with the line of its number, and number the rows
+        left again."""
+        dropped = {id(row) for row in rows}
+        lines = set()
+        for row in self.rows:
+            if id(row) in dropped:
+                lines.update((row._line - 1, row._line))
+        self.rows = [row for row in self.rows if id(row) not in dropped]
+        kept = []
+        places = {}
+        for index, line in enumerate(self._lines):
+            if index not in lines:
+                places[index] = len(kept)
+                kept.append(line)
+        for number, row in enumerate(self.rows):
+            row._line = places[row._line]
+            kept[row._line - 1] = str(number)
+        self._lines = kept

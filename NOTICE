@@ -1,0 +1,7 @@
+py-maya-scene
+MIT License, see LICENSE.
+
+src/py_maya_scene/commands/animx.py is a Python port of the curve evaluation
+of AnimX (https://github.com/Autodesk/animx) by Autodesk, Inc., licensed under
+the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+The changes are listed at the top of that file.
